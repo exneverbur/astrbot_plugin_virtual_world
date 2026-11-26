@@ -9,6 +9,11 @@ from .state_vitals import StateVitalsSubsystem
 from .events_engine import EventsSubsystem
 from .sleep_dream import SleepDreamSubsystem
 from .topic_pipeline import TopicSubsystem
+from .meme_media import MemeMediaSubsystem
+from .reply_pipeline import ReplySubsystem
+from .outbound_context import OutboundContextSubsystem
+from .tick_schedule import TickScheduleSubsystem
+from .action_agent import ActionAgentSubsystem
 
 
 class EngineSubsystems:
@@ -20,6 +25,11 @@ class EngineSubsystems:
         self.events_engine = EventsSubsystem(engine)
         self.sleep_dream = SleepDreamSubsystem(engine)
         self.topic_pipeline = TopicSubsystem(engine)
+        self.meme_media = MemeMediaSubsystem(engine)
+        self.reply_pipeline = ReplySubsystem(engine)
+        self.outbound_context = OutboundContextSubsystem(engine)
+        self.tick_schedule = TickScheduleSubsystem(engine)
+        self.action_agent = ActionAgentSubsystem(engine)
 
 
 def subsystems_for(engine: Any) -> EngineSubsystems:
@@ -42,4 +52,9 @@ __all__ = [
     "EventsSubsystem",
     "SleepDreamSubsystem",
     "TopicSubsystem",
+    "MemeMediaSubsystem",
+    "ReplySubsystem",
+    "OutboundContextSubsystem",
+    "TickScheduleSubsystem",
+    "ActionAgentSubsystem",
 ]

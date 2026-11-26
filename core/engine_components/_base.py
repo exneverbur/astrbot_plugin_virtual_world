@@ -2381,10 +2381,14 @@ class EngineComponent:
             return object.__getattribute__(self, name)
         engine = object.__getattribute__(self, "_engine")
         if engine is not None:
+            eng_cls = _virtual_world_engine_cls()
             eng_dict = getattr(engine, "__dict__", None)
             if eng_dict is not None and name in eng_dict:
-                return eng_dict[name]
-            eng_cls = _virtual_world_engine_cls()
+                val = eng_dict[name]
+                if eng_cls is None or getattr(val, "__func__", None) is not getattr(
+                    eng_cls, name, None
+                ):
+                    return val
             if (
                 eng_cls is not None
                 and isinstance(engine, eng_cls)
