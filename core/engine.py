@@ -489,1359 +489,160 @@ from .generator import (
     parse_generated_nodes,
 )
 
-DEFAULT_TICK_SECONDS = 60.0
-
-# 用户 m11096 第 15 条：办不成时的口气只留一份。以前同一个意思有五六种说法
-# （"没做成"/"没办成"/"没跑成"，有的还让她念错误码），听起来像换了个机器人。
-FAILURE_HINT = (
-    "这件事没办成：用一句自然的话说清卡在哪一步，别道歉过头、别编、别念错误码。"
+from .engine_components import (
+    EngineSubsystems,
+    subsystems_for,
+    SessionSubsystem,
+    StateVitalsSubsystem,
+    EventsSubsystem,
+    SleepDreamSubsystem,
+    TopicSubsystem,
 )
-
-EXTENSION_LAYER_HEADING = "# ========== 扩展注入层： =========="
-"""预览里给扩展那一层起的小标题（调试页的分段索引按它列一段）。"""
-
-# 检索流水线：整条动作（多条查询 + 读正文 + 补查）一共最多花这么多秒
-SEARCH_BUDGET_SECONDS = 20.0
-# 同一台机器上同一句查询十分钟内只真搜一次（用户 m9296 的"速度"要求）：
-# 群里几个人前后脚问同一件事时，省下的是整段工具等待。
-SEARCH_CACHE_SECONDS = 600.0
-# 动作里的慢调用（指令 / 工具）没有一个自己的上限时，用这个兜底。
-# 2026-10-20 用户实机：网页搜索卡住不返回，等待没有超时 → 这条消息的回复管线
-# 永远不结束，后面的私聊消息全排在他后面，看起来就是「她不回话了」。
-CALL_TIMEOUT_SECONDS = 120.0
-# 这一轮回复最多等多久：硬上限交给 main.py 的 REPLY_HARD_SECONDS，
-# 这里只是「取消请求」的轮询窗口，不给它加更紧的刹车。
-REPLY_LLM_WAIT_SECONDS = 600.0
-SEARCH_RETRY_EXTRA_SECONDS = 15.0
-"""标准档"资料不够、又没说缺什么"时，再补一轮的额外预算（秒）。"""
-
-SEARCH_MODEL_SECONDS = 30.0
-"""搜索里那几次模型调用（定主题 / 补查 / 判定够不够+压缩）最多等多久。
-
-2026-10-21 实机：搜索工具几秒钟就回来了，卡住的是之后那次模型调用——它不设上限，
-一次挂住就把这条回复连同后面的 @ 一起拖死（用户看到的"搜完就不回了"）。
-超时只是这一段跳过（改用原始证据），不是让整件事失败。
-"""
-
-STATE_LOCK_WAIT_SECONDS = 180.0
-"""等会话世界状态锁最多等多久。
-
-以前是无限等待：只要有一个任务卡在模型调用里攥着锁，后面所有消息都静默排队，
-表现就是"@ 她没反应"。超时后报错，至少能落一条明确的日志。
-"""
-# 读回来的正文按链接缓存这么久，避免同一篇被反复抓
-READ_CACHE_SECONDS = 6 * 3600
-# 一篇正文最多留多少字给模型看
-READ_PASSAGE_CHARS = 4000  # 用户 m14731：质量优先，单篇正文别只留一千来字
-
-DELIVERY_MISS_TTL = 3600.0
-"""「刚才那句话没送到」这条旁白最多攒多久（秒）。
-
-攒着是为了让她下一轮自己看着说（用户 m00001），不是给她攒历史。一小时都没轮到
-她开口，这条就没意义了——下一次回复还翻出来说，用户会以为在翻旧账。
-"""
-
-# 「自上次回复以来收到的图」最多留几张：多留几张是为了让超出内联上限的旧图
-# 还能被转述成文字（只留上限张数的话，多出来的图除了丢掉没有别的出路）
-PENDING_IMAGE_KEEP = 12
-# E1 第 ④ 件：收图失败的内存流水最多留几条（只留失败；重启即清，不进库）
-MEDIA_CACHE_FAILURE_KEEP = 32
-# 调试回显的防抖窗口（秒）：同一工具的连续调用（例如一次检索并行查 4 条）
-# 只发第一条，别把群刷成一排一样的行
-DEBUG_ECHO_DEBOUNCE_SECONDS = 2.5
-_DEBUG_ECHO_TYPES = ("tool_call", "tool_result", "command_call", "command_result")
-# 只给排查用的类型：选「完整」才发到群里，选「精简」只留在日志页
-DEBUG_ONLY_ECHO_TYPES = ("incoming",)
-# 「会发消息」的类型：这些事不管落在哪个会话，日志里都要写清落点。
-# 别的类型维持旧行为——只有事情发生在别的会话时才记（免得一句闲聊都挂个「在 …」）。
-SEND_LIKE_EVENT_TYPES = frozenset(
-    {
-        "reply",
-        "bot_message",
-        "schedule",
-        "command_call",
-        "command_result",
-        "desire_push",
-        "miss_push",
-        "goodnight",
-        "goodmorning",
-        "action",
-        "action_start",
-        "action_done",
-        "skip",
-        "send_failed",
-        "event",
-        "event_choice",
-        "event_action",
-        "event_check",
-        "event_result",
-        "help",
-    }
+from .engine_components._base import (
+    AGENCY_UNMET_KINDS,
+    AGENCY_UNMET_MODES,
+    AGENCY_UNMET_THROTTLE_SECONDS,
+    AGENCY_VERBAL_ACTION_TYPES,
+    AGENT_READY_NOTE,
+    AGENT_SECTION_TASK_LIMIT,
+    ASK_ABOUT_CURIOSITY,
+    BANTER_GROUP_CAP,
+    BANTER_PRIVATE_CAP,
+    BANTER_WINDOW_MINUTES,
+    CALL_TIMEOUT_SECONDS,
+    CANCEL_LOCK_WAIT_SECONDS,
+    CANCEL_POLL_SECONDS,
+    CANCEL_REQUEST_TTL_SECONDS,
+    CAPABILITY_INSPECT_MAX_CHARS,
+    DEBUG_ECHO_DEBOUNCE_SECONDS,
+    DEBUG_ONLY_ECHO_TYPES,
+    DEFAULT_SEARCH_TOPIC,
+    DEFAULT_TICK_SECONDS,
+    DELIVERY_MISS_TTL,
+    DELIVERY_TARGET_THROTTLE_SECONDS,
+    DESIRE_TEASE_CEIL,
+    DESIRE_TEASE_FLOOR,
+    DIRECT_MERGE_MAX_SECONDS,
+    DIRECT_MERGE_WINDOW_SECONDS,
+    EVENT_HOOK_META_WORDS,
+    EVENT_NEUTRAL_HOOK,
+    EVENT_NEUTRAL_STAKE,
+    EVENT_QUALITY_FATAL,
+    EVENT_ROLL_MAX_GAP_HOURS,
+    EVENT_STAKE_CLICHES,
+    EXTENSION_LAYER_HEADING,
+    FAILURE_HINT,
+    HistoryLookupOutcome,
+    IDLE_SKIP_REASONS,
+    IDLE_SKIP_THROTTLE_SECONDS,
+    IMAGE_REACTION_LATE_GRACE_SECONDS,
+    INCOMING_DUPLICATE_WINDOW_SECONDS,
+    INTERRUPT_STREAK_MAX,
+    INTERRUPT_STREAK_WINDOW_SECONDS,
+    LAYERED_COMMAND_EVENT_KINDS,
+    LAYERED_COMMAND_QUIET_SECONDS,
+    LAYERED_SKIP_ACTIONS,
+    MAX_GROUP_IMAGES,
+    MEDIA_CACHE_FAILURE_KEEP,
+    MEMORY_REFUSAL_HINTS,
+    MERGE_MAX_RESTARTS,
+    MERGE_MAX_TEXTS,
+    MERGE_WINDOW_SECONDS,
+    MessageContext,
+    NEGATIVE_TONE_FRESH_HOURS,
+    NEGATIVE_TONE_STREAK_SCALE,
+    NEGATIVE_VALENCE_LOW_LINE,
+    NEGATIVE_VALENCE_ROUND_CAP,
+    NEGATIVE_VALENCE_ROUND_WINDOW,
+    OUTDOOR_HINT_HOURS,
+    PAUSE_MAX_TICKS,
+    PENDING_IMAGE_KEEP,
+    PROMPT_SNAPSHOT_KEEP,
+    READ_CACHE_SECONDS,
+    READ_PASSAGE_CHARS,
+    REPLY_GUARD_RETRIES,
+    REPLY_INTERRUPTED,
+    REPLY_LLM_WAIT_SECONDS,
+    REPLY_MUTED,
+    REPLY_REPAIR_SYSTEM,
+    REPLY_REPAIR_TIMEOUT,
+    REPLY_REPAIR_WARNING_MARKS,
+    ReplyOutcome,
+    SEARCH_BUDGET_SECONDS,
+    SEARCH_CACHE_SECONDS,
+    SEARCH_LOG_KEY,
+    SEARCH_LOG_MINUTES,
+    SEARCH_MODEL_SECONDS,
+    SEARCH_QUERY_RULES,
+    SEARCH_RETRY_EXTRA_SECONDS,
+    SEMANTIC_RECALL_SCAN_FACTOR,
+    SEMANTIC_RECALL_SCAN_LIMIT,
+    SEMANTIC_SCORE_BONUS_WEIGHT,
+    SEND_LIKE_EVENT_TYPES,
+    SOLO_ACTION_DENY_IDS,
+    STATE_LOCK_WAIT_SECONDS,
+    SleepReply,
+    TONE_INTIMACY_CEIL,
+    TONE_INTIMACY_FLOOR,
+    TickOutcome,
+    VARIATION_FAILED_WINDOW_SECONDS,
+    WEBCHAT_PLATFORMS,
+    _ARGUMENT_ERROR_MARKERS,
+    _BROKEN_TOOL_MARKERS,
+    _CN_DIGITS,
+    _DEBUG_ECHO_TYPES,
+    _DIGEST_MISS_MARKERS,
+    _DURATION_PATTERN,
+    _EVENT_RATE_DEFAULTS,
+    _MEME_FLAG_FALSE,
+    _MENTION_NUMBER_RE,
+    _PLAN_STEP_IDENTITY,
+    _PRIVATE_INTENT_RE,
+    _RELATIVE_WHEN,
+    _SCHEMA_RESERVED_KEYS,
+    _SEMANTIC_DEFAULT_CANDIDATE_LIMIT,
+    _SEMANTIC_DEFAULT_CONTEXT_LIMIT,
+    _SEMANTIC_DEFAULT_INDEX_REQUEST_TIMEOUT_SECONDS,
+    _SEMANTIC_DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    _SEMANTIC_DEFAULT_TOTAL_BUDGET_SECONDS,
+    _SEMANTIC_LOUD_REASONS,
+    _SEMANTIC_QUERY_MIN_BUDGET_SECONDS,
+    _SPOKEN_HOUR,
+    _as_float,
+    _clean_search_topic,
+    _clip_log,
+    _clip_text,
+    _digest_says_nothing,
+    _duration_number,
+    _echo_payload,
+    _guess_duration_seconds,
+    _latest_dream_time,
+    _local_path_from_ref,
+    _looks_like_argument_error,
+    _looks_like_tool_broken,
+    _meme_intent_flag,
+    _memory_text_hash,
+    _one_line_glued,
+    _pick_switch,
+    _registry_available_in,
+    _row_image_refs,
+    _same_text,
+    _semantic_number,
+    _share_content_hash,
+    _signed,
+    _spoken_hour,
+    _squash_name,
+    _summarize_batch,
+    _thought_text,
+    _to_int_or_default,
+    is_solo_action,
+    normalize_param_schema,
+    render_param_text,
 )
-# T15-S1：事件生成的质量闸。编出来的事要是"没有画面 / 跟地点对不上 / 跟此刻
-# 在做什么完全无关"，她会下一轮凭空演一件没头没尾的事——宁可重生成一次。
-# 这些词出现在 hook 里说明模型在写"系统说明/任务"，不是在写一件事。
-EVENT_HOOK_META_WORDS = ("选项", "判定", "概率", "事件", "系统", "提示", "骰子")
-# stake 的套话：写了等于没写（"失去一切"并不比留空更有信息量）。
-EVENT_STAKE_CLICHES = ("一切", "全部", "所有", "尊严", "面子", "命运", "未来", "很重要")
-# 两次都不过闸时用的最保守描述：地点 + 一个不指向任何具体因果的小动静。
-EVENT_NEUTRAL_HOOK = "{where}这边有点小动静，她停下来看了看"
-EVENT_NEUTRAL_STAKE = "这件事白费了工夫"
-# 硬闸：命中这些才值得再花一次模型调用；no_stake 之类只补中性值，不重生成。
-EVENT_QUALITY_FATAL = frozenset({"hook_too_short", "hook_meta", "place_mismatch", "no_link"})
-# 分层抽签不碰的两件事：睡/小睡由规则层按困意与精力决定（见 ``Decider`` 第 1 条规则），
-# 抽签只负责"还醒着的时候想做点什么"。少了这条，不困的她也会被抽中去睡觉。
-LAYERED_SKIP_ACTIONS = frozenset({"sleep", "nap"})
-# T20「无聊上网池」的冷却期护栏：池子里只允许"一个人也能做"的动作。这些 id 本质上
-# 还是对她/对群里开口，或者只是纯粹耗一拍的内心戏，不能拿来顶"独处活动"。
-SOLO_ACTION_DENY_IDS = frozenset(
-    {"say", "reply", "share", "think", "wait", "silence", "stay_silent"}
-)
-# ``idle_skip`` 的可见原因：池子没走通时至少留一条痕，不然"没走到"和"走到了但
-# 池子空"在日志里长得一模一样。``not_ready`` 指这一拍确实到了池子门口、但池子
-# 自己的门槛（动作冷却 / 全局间隔）把它挡住了，不是"无聊不够"。
-IDLE_SKIP_REASONS = frozenset(
-    {"not_ready", "pool_empty", "pick_none", "no_steps", "gated"}
-)
-# 同一个 session 的同一种 reason，10 分钟内只写一条（内存态，重启清零可接受）。
-IDLE_SKIP_THROTTLE_SECONDS = 600.0
-
-# 主动发言落点（用户 m00001，2026-10-26 线上报障）：这几个平台前缀算"WebUI 测试会话"。
-# 线上那回她 24 小时 35 段主动输出里 25 段落进了 ``webchat:FriendMessage:...``，
-# 主人在 QQ 上一条都没收到——主动发言默认不认这些平台当接收方。
-WEBCHAT_PLATFORMS = frozenset({"webchat", "web_chat", "webui"})
-# 落点被改道 / 指不出来时写 ``delivery_target`` / ``delivery_skipped``：
-# 同一个会话的同一条路径 10 分钟内只写一条，别把事件表刷满。
-DELIVERY_TARGET_THROTTLE_SECONDS = 600.0
-
-# T12 可观测：她「嘴上照做、手上不动」时补一条 ``agency_unmet``。
-# 只有"这一句确实在让她做事"才写：``task`` 是普通差事，``help`` / ``urgent`` 是
-# 必须照做的求助与急事——这三种他要的是**动作**，只回一句"好，我这就去"就是没兑现。
-AGENCY_UNMET_KINDS = frozenset({"task", "help", "urgent"})
-# 该"照做"的那两种写法：``comply`` 是常态；``rate_limited`` 目前是挂在 ``comply``
-# 上的 ``reason``（7 天名额用完 → 强制照做），两种写进来都不会误伤。
-AGENCY_UNMET_MODES = frozenset({"comply", "rate_limited"})
-# 这几个动作只是在说话 / 想事情 / 等一等，不产生任何实际动作。
-AGENCY_VERBAL_ACTION_TYPES = frozenset({"say", "think", "wait"})
-# 同一个 session 的同一种 reason，10 分钟内只写一条（内存态，重启清零可接受）。
-AGENCY_UNMET_THROTTLE_SECONDS = 600.0
-
-
-def is_solo_action(definition: Any) -> bool:
-    """这件动作算不算"一个人也能做"的（T20 冷却期护栏的纯函数）。
-
-    ``engagement`` 的冷却拦的是"她一直主动开口、没人回应"，不该拦"她一个人找点事
-    做"。所以池子构建时把**发言/内心戏**剔掉：``say`` / ``reply`` / ``share`` 冲着
-    人或群去，``think`` / ``wait`` / ``silence`` 只是耗一拍的纯发言动作。
-
-    判断只用 ``ActionDef`` 既有字段，不认扩展 id：
-
-    * ``target_type != "none"``：冲着某个人/某个群去的，本质上还是在说话；
-    * 再兜一层显式 id 名单，覆盖 ``wait`` / ``silence`` 这类没有专用字段的动作。
-
-    **不能按 ``llm_level`` 判**：扩展的动作常用 ``single``，只是为了"让模型现生成
-    一次参数/关键词"，动作本体并不是说话（比如先让模型编几个搜索词，再自己去翻）。
-    早先这里有一条 ``llm_level == "single"`` 就判非独处，结果线上 6 次 ``idle_pick``
-    全是 ``search_web``（``candidates=1``）：扩展动作明明声明了 ``idle_activity``，
-    却永远进不了池。冲着人开口的动作由 ``target_type`` 与 id 名单两层挡住，够了。
-    """
-
-    if definition is None:
-        return False
-    action_id = str(getattr(definition, "id", "") or "")
-    if action_id in SOLO_ACTION_DENY_IDS:
-        return False
-    target = str(getattr(definition, "target_type", "none") or "none")
-    if target != "none":
-        return False
-    return True
-
-
-# 抽签的「同类冷却」：指令型动作（拍照、拍腿、自拍、形象刷新…）都是"指挥外部插件做一件事"，
-# 刚指挥完一次紧接着又来一次会很怪（用户 m25880：一会儿拍腿、一会儿拍自己，连着三次）。
-# 这个窗口内不再抽任何指令型动作；用户可配（``action_selection.command_quiet_minutes``），
-# 写 0 = 关掉这一条。
-LAYERED_COMMAND_QUIET_SECONDS = 1800.0
-# 哪些事件算"真的指挥过一次"（抽签记录不算：没抽中、或者抽中又被复核否掉都不算）。
-LAYERED_COMMAND_EVENT_KINDS = frozenset({"action", "action_start", "action_done"})
-# 「先暂停，做完再回去」的上限（用户 m30124）：短动作（拍照、查一下这类）插进来时，
-# 她原本在做的持续动作先按下不表；新动作做完再接着做。搁太久（下面这么多拍）就不再
-# 捡回来——一件事中断一小时还硬接着做，比不做更怪。默认 60 拍（tick 60 秒 = 1 小时）。
-PAUSE_MAX_TICKS = 60
-#: 计划步骤里**由模型决定**的字段：登记与比对只看这些（执行期我们自己改的记账不算，
-#: 见 :meth:`VirtualWorldEngine._immutable_plan_step`）。
-_PLAN_STEP_IDENTITY = (
-    "type",
-    "action",
-    "content",
-    "messages",
-    "params",
-    "duration",
-    "intent",
-    "target",
-    "target_node",
-    "queries",
-    "search_depth",
-    "read_pages",
-    "generation_phase_id",
-    "generation_execution_id",
-)
-# 没写意图、也没配主题/模板时的兜底搜索主题（见 PromptBuilder 里那段说明）
-DEFAULT_SEARCH_TOPIC = "今天有什么新鲜事"
-# 「合并重启」：她还在调模型时又来了新消息，就把几条并成一次请求重新发起。
-# 只在**还没开始发送**的窗口里做，所以不会出现"说了半句又改口"。
-MERGE_WINDOW_SECONDS = 5.0
-# 被 @ 了（群里真的点她名）：安静期收短到这里——@ 的意思是"现在答我"。
-# 但不能一秒不等：@ 完紧跟着补一句"是问 XXX"是常态，等他这半句比答两遍体面。
-# 页面上可改（``ReplyStyle.mention_wait_seconds`` / ``mention_wait_max_seconds``），
-# 这两个常量只是字段缺失时的兜底。
-DIRECT_MERGE_WINDOW_SECONDS = 3.0
-# 他要是连着打字，被 @ 的那一轮最多也只多等这么久（有硬顶，不会一直刷新计时）
-DIRECT_MERGE_MAX_SECONDS = 10.0
-# 「合并重启」的次数上限与一次能并进来的条数上限
-MERGE_MAX_RESTARTS = 2
-MERGE_MAX_TEXTS = 8
-# 内容指纹兜底：同一句原文在上一条**已经答过**之后又进来一次，才算重复。
-# 上一条没答过（比如上一条还排着队）就照常入队——他说两遍就是真说了两遍。
-INCOMING_DUPLICATE_WINDOW_SECONDS = 30.0
-# 连续打断的保护：同一个人连着打断太多次时，先让她把这一轮说完，
-# 免得刷屏的人让她永远开不了口
-INTERRUPT_STREAK_MAX = 3
-INTERRUPT_STREAK_WINDOW_SECONDS = 180.0
-# 「取消通道」：点「中断动作」时先**立刻**记一条取消请求（不拿世界状态锁），
-# 正在跑的动作在检查点读到它就停下，等不动的慢调用也能马上放弃等待。
-CANCEL_POLL_SECONDS = 0.25
-"""等慢调用时多久看一眼有没有取消请求。"""
-CANCEL_REQUEST_TTL_SECONDS = 45.0
-"""取消请求的保鲜期：够正在跑的那一轮读到它（最多 0.25 秒一轮询），
-过了就当过期——没人认领的旧请求不该在她下一轮正常回话时把动作取消掉。"""
-CANCEL_LOCK_WAIT_SECONDS = 1.5
-"""点中断后愿意为"清状态"等世界状态锁多久：等不到就先回「已请求取消」。"""
-REPLY_INTERRUPTED = "被新消息打断：这一次生成作废"
-"""``handle_reply`` 的 ``error`` 标记：这轮被新消息打断，调用方不要再补一句。"""
-
-PROMPT_SNAPSHOT_KEEP = 3
-"""留几份"实际发出去的请求"（只读调试用，全在内存里）。"""
-
-REPLY_MUTED = "本小时被动回复已达上限：这一条不回"
-"""``handle_reply`` 的 ``error`` 标记：配额用尽，接管但静默（不落回主人格）。"""
-
-REPLY_GUARD_RETRIES = 3
-"""扩展判"这一轮是废的"（模型拒答）时最多重问几次；问满就这一轮不出声。"""
-
-REPLY_REPAIR_TIMEOUT = 20.0
-"""动作修正重写最多等几秒；超时就用第一次的解析结果，绝不让这一轮更差。"""
-
-REPLY_REPAIR_WARNING_MARKS = ("已丢弃", "不可用", "目标节点不存在", "不认识", "写成了一段文本")
-"""解析警告里出现这些字样＝这一轮的动作有硬伤，值得让模型重写一次 JSON。
-
-「写成了一段文本」＝模型把 ``actions`` 写成了字符串、被解析器降级成一句话：它本来
-要做的动作最后只变成了"说说"，跟"说了没做"是同一个病，所以同样要重写一次。
-"""
-
-REPLY_REPAIR_SYSTEM = (
-    "你是虚拟世界这个角色的动作修正器。只输出一个 JSON 对象（形如 "
-    '{"actions": [...]}），不要解释、不要 Markdown 代码块、不要写正文。'
-)
-"""修正重写用的短系统提示：不启用任何 json_schema / response_format。"""
-# 一轮里最多往群里贴几张工具 / 指令生成的图（批量出图时不至于刷屏）
-MAX_GROUP_IMAGES = 9
-# 「看图接话」窗口最后的多给一拍：窗口（``media.reaction_window_minutes``）刚好过去时，
-# 她多半正在忙别的事，那一拍只能干看着图过期。宽限期内只要她真的闲下来了，就放行**一次**，
-# 否则用户看到的是"她明明当时在线，却一句都没接"（真机 2026-10-23 15:41 私聊）。
-IMAGE_REACTION_LATE_GRACE_SECONDS = 60.0
-# B3：Agent 页那两块（任务 / 产物）最多列几条。只读观测，给最近的就够了——
-# 这页是"她刚才干了什么"，不是账目导出；真要看全量走 `/vw debug state` 或库。
-AGENT_SECTION_TASK_LIMIT = 10
-# 「开工条件」那段写在页面上的统一说明：用户最容易误会的是"是不是要在 AstrBot 里开
-# Agent"。不是——工具由插件直接调用宿主那套工具管理器，不需要任何宿主侧开关。
-AGENT_READY_NOTE = (
-    "不用在 AstrBot 里另开 Agent 或工具开关：这里放行的工具由插件直接调用，"
-    "只要求模型能按步骤回答。"
-)
-# 事件掷骰最多按这么久折算概率：tick 被拖慢时不该一次补出"必中"
-EVENT_ROLL_MAX_GAP_HOURS = 0.25
-# 事件频率的兜底值：**只从** ``core/models.py`` 的 ``EventConfig`` 取，别在这里再抄一份
-# 数字。以前这里的 ``getattr(config, "big_per_hour", 0.02)`` 写死 0.02，而模型默认是
-# 0.028——配置缺这个键时大事件频率悄悄差 40%，两套口径谁也说不清按哪个。
-_EVENT_RATE_DEFAULTS: dict[str, float] = {
-    name: float(EventConfig.model_fields[name].default)
-    for name in ("micro_per_hour", "small_per_hour", "big_per_hour")
-}
-# 最近一次检索记在 kv 里的键前缀与有效期（提示词里提醒她"刚查过什么"）
-SEARCH_LOG_KEY = "search.last"
-SEARCH_LOG_MINUTES = 60
-# 好奇高过这条线时，除了上网查，也会想去问人（和 decider 里"好奇→搜索"用同一条线）
-ASK_ABOUT_CURIOSITY = 0.7
-
-OUTDOOR_HINT_HOURS = 10.0
-"""在家待满这么久（或者压根没出过门）就提醒她一句"可以出去走走"。"""
-# 别人的负面口吻在她这儿有多重，按**亲密度**缩放：路人几乎不往心里去，
-# 特别的人一句话顶别人几句。曲线是 `floor + (ceil - floor) * (档位比例 ^ 1.6)`，
-# 七档时的实际值大约是：敌意 0.20 / 冷淡 0.27 / 客气 0.42 / 熟人 0.63 /
-# 朋友 0.88 / 亲近 1.17 / 特别的人 1.50。
-TONE_INTIMACY_FLOOR = 0.2
-TONE_INTIMACY_CEIL = 1.15
-"""负面口吻按亲密度放大到几倍：路人 0.2，最亲近的人 1.15。
-
-以前是 1.5——配合"一句话吃三笔账"（口吻脉冲 + 基线漂移 + 模型自评），
-特别亲近的人一句重话能掉 0.20 效价，冷脸挂半天，聊天体验很差。
-"""
-
-NEGATIVE_VALENCE_ROUND_CAP = 0.10
-"""一轮对话里，负面情绪**最多**把效价压低这么多（含基线连带的那部分）。"""
-
-NEGATIVE_VALENCE_ROUND_WINDOW = 30.0
-"""两条负面在这么多秒内算"同一轮"（回复管线里前后脚发生）。"""
-
-NEGATIVE_TONE_FRESH_HOURS = 24.0
-"""连着被伤超过这么久就不再递减（新的账重新从"最疼"算起）。"""
-
-NEGATIVE_TONE_STREAK_SCALE = (1.0, 0.6, 0.35)
-"""连着被伤时每一笔的倍率：第一次最疼，之后越来越麻木。"""
-
-# 「玩笑频率闸」：最近这么多分钟里她自己带刺的话到上限，这一轮就直答（见
-# :meth:`VirtualWorldEngine._banter_gate`）。群聊里挤对一句就够扎眼，私聊可以多一点。
-BANTER_WINDOW_MINUTES = 20
-BANTER_GROUP_CAP = 1
-BANTER_PRIVATE_CAP = 3
-
-VARIATION_FAILED_WINDOW_SECONDS = 900.0
-"""「失败回合」只认这么多秒内的失败。
-
-``bot_spoke`` 只在主动开口时写入，被动回复不写；若不加时间窗，一次失败之后
-只要她没主动开口，就会被永久当成「这一轮失败了」，变奏闸永远关着。
-"""
-
-NEGATIVE_VALENCE_LOW_LINE = 0.45
-"""效价已经低于这条线（正在冷脸）：这一轮不再往下压，只记一笔账。"""
-
-DESIRE_TEASE_FLOOR = 0.3
-DESIRE_TEASE_CEIL = 1.6
-"""被撩一下的加成倍数：路人撩她几乎没用，特别的人撩一下跳得最明显。"""
-# 生成搜索关键词时的额外要求：不写清楚，模型会给你一个"什么都要"的万能查询
-SEARCH_QUERY_RULES = (
-    "这次要填的是**搜索关键词**：写成能直接丢进搜索框的词（谁 / 什么时候 / 哪方面），"
-    "20 字以内；只查一件事，不要罗列多个主题，"
-    "不要写成「获取……的最新信息/实时更新」这种句子；"
-    "最近聊天里提到过的话题优先。"
-)
-
-
-def _clean_search_topic(reply: Any) -> str:
-    """把"想查什么"的那句回答洗干净；看起来不像话题（JSON、代码、空话）就用空串。"""
-
-    text = " ".join(str(reply or "").split()).strip().strip("「」\"'。!！?？")
-    if not text or len(text) > 40:
-        return ""
-    banned = ("{", "}", "query", "参数", "JSON", "json")
-    if any(item in text for item in banned):
-        return ""
-    return text
-
-
-# 搜索摘要把"材料里没写"当结论时会出现的说法。2026-10-20 用户反馈：问她某部剧完结
-# 没有，摘要里只写了「未提及」，而当时的判定只认「材料里没有」「没有直接答案」两句，
-# 于是这句空话被当成结论发给了用户（实际材料里明确写了已完结）。
-_DIGEST_MISS_MARKERS = (
-    "材料里没有",
-    "材料中没有",
-    "材料里未",
-    "材料未",
-    "没有直接答案",
-    "没有直接结果",
-    "未提及",
-    "未提到",
-    "没有提及",
-    "没有提到",
-    "未给出",
-    "没有给出",
-    "未包含",
-    "没有包含",
-    "未涉及",
-    "没有涉及",
-    "未说明",
-    "没有说明",
-    "无法确定",
-    "无法判断",
-    "无法确认",
-    "不能确定",
-    "不能确认",
-    "不足以判断",
-    "信息不足",
-    "材料不足",
-    "资料不足",
-    "没有相关信息",
-    "无相关信息",
-    "未找到相关",
-    "没有找到相关",
-)
-
-
-def _digest_says_nothing(text: Any) -> bool:
-    """这段压缩结果是不是"什么也没说"（空 / 只说材料里没写）。
-
-    只在**开头那句结论**就在推脱、或者整段很短时才判空：长摘要里顺带一句
-    「未提及续订」是正常的，别把有用的结论一起丢掉。
-    """
-
-    body = str(text or "").strip()
-    if not body:
-        return True
-    if not any(marker in body for marker in _DIGEST_MISS_MARKERS):
-        return False
-    head = body.splitlines()[0]
-    if any(marker in head for marker in _DIGEST_MISS_MARKERS):
-        return True
-    return len(body) < 200
-
-
-def _echo_payload(
-    event_type: str, detail: dict[str, Any], enabled: set[str]
-) -> bool:
-    """这条事件要不要发到群里。
-
-    调试回显是为了补上"群里本来看不见的东西"（决定、耗时、工具调用、被跳过的动作），
-    所以她自己说过的话不再重复发一遍：可见动作的文本已经作为普通消息发出去了，
-    而想事情这类静默动作（visible=False）的文本从不出现在群里，照旧回显。
-    """
-
-    if event_type not in enabled:
-        return False
-    if event_type == "action":
-        return not (bool(detail.get("visible")) and bool(detail.get("messages")))
-    return True
-# 写记忆时模型偶尔会"反过来问人名"。出现这些字样就不是记忆，改用兜底文案。
-MEMORY_REFUSAL_HINTS = (
-    "捏造",
-    "没有出现对方",
-    "没出现对方",
-    "对方是谁",
-    "对方的名字",
-    "告诉我对方",
-    "请告诉",
-    "需要你告诉",
-    "无法确定对方",
-    "给不出",
-)
-
-@dataclass
-class TickOutcome:
-    """一次 tick 对某个会话产生的可见结果。"""
-
-    session_id: str
-    messages: list[str] = field(default_factory=list)
-    confirmed_live_receipts: list[SendReceipt] = field(default_factory=list)
-    confirmed_live_segment_ids: list[str] = field(default_factory=list)
-    confirmed_live_records: list[dict[str, Any]] = field(default_factory=list)
-    routed: dict[str, list[str]] = field(default_factory=dict)
-    """要说给**别的会话**的话：``{session_id: [文本…]}``。
-
-    一个人可以在几个地方同时说话（群里应付一句、私聊里再吐槽一句），
-    所以"说给谁"是逐句的，不能只挂在整轮的 session 上。
-    """
-
-    routed_images: dict[str, list[str]] = field(default_factory=dict)
-    """同上，按会话分开的图片。"""
-
-    broadcast_targets: list[str] = field(default_factory=list)
-    """日程一次执行后，默认文本和图片还要复制到的具体会话。"""
-
-    locked_targets: list[str] = field(default_factory=list)
-    """日程这一轮的「允许落点」全集：勾了具体会话 = 那几个；勾了会话组 = 组里全部成员。
-
-    只有日程（``run_schedules`` / ``run_schedule_now``）会设置它。锁上之后，动作模型
-    写的 ``send_to`` 必须落在集合里，否则这句话不发（见 ``_speech_target``）——不然
-    「只勾了一个私聊」的日程会被那句 ``send_to`` 改发到没勾的会话去。
-    空 list = 没锁 = 普通回复 / 事件 / 主动开口照旧，不受任何落点限制。
-    """
-
-    quote_index: dict[str, str] = field(default_factory=dict)
-    """这一批的编号 -> 平台消息 id：她写 ``quote: 3`` 时引的就是第 3 条。"""
-
-    quote_log: dict[str, Any] = field(default_factory=dict)
-    """这一轮引用的记账（用户 m10689/m14293）：她写的编号或摘要、对上了哪条、
-    那条是谁说的什么。写进 ``reply`` 日志，日志页能一眼看出「引用对不对」。"""
-
-    at_targets: list[str] = field(default_factory=list)
-    """这一轮 ``say`` 动作指定的要 @ 的用户 id 列表（v3.1.0）。"""
-
-    at_log: dict[str, Any] = field(default_factory=dict)
-    """这一轮 ``at`` 解析记账：原始值与对上的 user_id。"""
-
-    speech_home: str = ""
-    """这一轮"她正在跟谁说话"：没写 ``send_to`` 的话（动作文案、续说）默认落这儿。
-
-    动作是"在哪个会话里被安排的就回到哪儿"——私聊里起的做饭，做完那句续说回私聊，
-    不会跑到群里去。空 = 就用 ``session_id``。
-    """
-
-    incoming_text: str = ""
-    """触发这一轮的那句话（用户 m27236：追问时当上下文，知道对方问了什么才判得准）。
-
-    只有回话那一轮会填；自主行动、日程、事件那些轮次留空。
-    """
-
-    requester_user: str = ""
-    """这一轮是谁在说话（user_id）。主人裁决要用它（用户 m31581）。
-
-    拿不到就是空串——空串按"不知道是谁"处理，不因此为难任务。
-    """
-
-    expects_reply: bool | None = None
-    """她这一轮那句话**发出去之后还会等对方回音吗**（用户 m28281：让模型自己写在 JSON 里）。
-
-    ``None`` = 模型没给（老提示词 / 老模型），调用方按字面兜底。
-    """
-
-    addressed_user: str = ""
-    """这一轮她在跟**谁**说话（``ctx.user_id``）：群里只有这个人回话才算"回她了"。"""
-
-    round_started_at: float = 0.0
-    """这一轮**开始处理**的时刻（引擎时钟）：写失败提示只认这之后发生的失败。
-
-    0 = 没有起点信息（测试直接构造 / 老调用方）：投递层不补提示——宁可少发一条，
-    也不拿"历史上失败过"当"这一轮没记住"（用户要求按本轮时间窗判断）。
-    """
-
-    meme_images: list[dict[str, Any]] = field(default_factory=list)
-    """这一轮**真正交给模型**的图（M2）：每张一条 ``{label, url, media_id, seq,
-    index, tier, replenish, collected, usable, entry_id, name, state,
-    occurrence_id, phase_id, claim_ok, claim_reason}``。
-
-    只有在这里的图才有 ``图N`` 编号、才记展示（方案 §4）；``collect_meme`` 的
-    ``image_ref`` 也**只能**照抄这里的 ``label``——没进请求的图根本没有编号。
-    """
-
-    meme_collected: list[dict[str, Any]] = field(default_factory=list)
-    """这一轮真的收下来的收藏（M2）：``{label, entry_id, media_id, created, name}``。
-
-    给"收藏之后马上要用新编号发"的续接用（方案 §7：只收藏=一次调用、**不强制续接**，
-    有待处理意图时下一次续接才需要它）。M3 又多了 ``send_after``：模型在
-    ``collect_meme`` 的 params 里写了"收完就发"，那才允许续接一次。
-    """
-
-    meme_candidates: list[dict[str, Any]] = field(default_factory=list)
-    """M3：``find_meme`` 这一轮查出来的候选（``{entry_id, label, name, why, media_id,
-    size_bytes, …}``）。
-
-    ``label``（``图N``）只给"预览图真的进了续接请求"的那几条（方案 §4）；其余候选
-    靠真实编号 ``meme_0xx`` 指认。``send_meme`` 的 ``meme_id`` 可以照抄这里的编号
-    ——这是**代码给出的清单**，模型自己编的编号一律拒绝。
-    """
-
-    meme_sent: list[dict[str, Any]] = field(default_factory=list)
-    """M3：这一轮**真的发出去**的表情包（``{entry_id, media_id, name, status}``）。
-
-    带 ``status`` 是因为 ``accepted`` ≠ ``delivered``（方案 §6）：只有 accepted /
-    delivered 才进这里，``failed`` / ``unknown`` 不进来（没发出去就不算发过）。
-    它同时是"这一轮发过几张"的计数依据（``max_send_per_reply``）。
-    """
-
-    meme_search_rounds: int = 0
-    """M3：这一轮已经用过几次 ``find_meme``（§7 的续接上限吃它）。"""
-
-    meme_coverage: dict[str, Any] = field(default_factory=dict)
-    """M3：上一次检索的 coverage（候选怎么筛出来的、有没有被截断）。
-
-    它进提示词的候选块（"还有 N 条没列出来"要如实说），也是排查"为什么没找到"的
-    第一手材料——**不许拿它编覆盖率**。
-    """
-
-    meme_continuations: int = 0
-    """M3：这一轮已经续接过几次（**最多一次**，方案 §7）。
-
-    放在 ``outcome`` 上而不是局部变量里：续接是由 ``_maybe_continue_meme`` 统一发起
-    的，而它跑在 ``_execute_actions`` 之后——用局部变量就得一路透传，还会被
-    ``_llm_followup`` 里的 ``_execute_actions`` 再进一次而算不清。
-    """
-
-    capability_lookups: list[str] = field(default_factory=list)
-    """A6：这一轮她**真的查过**哪些动作的详细说明（按 id，去重保序）。
-
-    放在 ``outcome`` 上：调试输出与"她为什么选了这个动作"的排查都读它；查过的
-    详情本身进 ``notes``（那是续接与日志共用的通道）。
-    """
-
-    capability_continuations: int = 0
-    """A6：``inspect_capability`` 这一轮续接过几次（**最多一次**）。
-
-    与 ``meme_continuations`` 同一个理由：续接会从 ``_execute_actions`` 里再进一次
-    ``_llm_followup``，用局部变量算不清，而且必须**有界**——一次只读查询不值得
-    展开成一串来回。
-    """
-
-    def home(self) -> str:
-        """默认落点：没有"正在说的会话"时就是这一轮的会话。"""
-
-        return str(self.speech_home or self.session_id)
-    def take_messages(self) -> list[str]:
-        """取走"还没发出去"的几句话（调用方负责真的发出去）。"""
-
-        taken = [str(item) for item in self.messages if str(item).strip()]
-        self.messages = []
-        return taken
-
-    def said_messages(self) -> list[str]:
-        """这一轮她**说过**的全部话：已经即时发出去的 + 还没发的。"""
-
-        return [*self.live_messages, *self.messages]
-
-    notes: list[str] = field(default_factory=list)
-    target_notes: list[dict[str, Any]] = field(default_factory=list)
-    """这一轮模型写的 ``send_to`` 最后落到哪（用户 m14293：日志里要能看见）。
-
-    每条 ``{raw, target, label, home, ok}``：``raw`` 是模型原话（名字 / 号码 / 会话 id），
-    ``target`` 是解析出的会话（``""`` = 没对上），``ok`` 是这一句到底发不发。
-    """
-
-    cancelled: bool = False
-    """这一轮的动作执行被「中断」取消过：正在等的那一步作废，后面的动作也不再做。
-
-    点「中断动作」时网页先发一条取消请求（不拿世界状态锁），正在跑的动作读到它就
-    立刻放弃等待（模型 / 工具 / 指令都可能还没返回）；迟到的结果**不写回状态**，
-    免得旧动作的结果推进了新动作。
-    """
-
-    meme_images: list[dict[str, Any]] = field(default_factory=list)
-    """这一轮真正进模型请求的图片清单（M2，与 ``MessageContext.meme_images`` 同构）。
-
-    回复路径把它从 ``MessageContext`` 抄进来，``collect_meme`` 按它解析 ``image_ref``：
-    **编号的唯一来源是代码**，模型只能照抄（方案 §5）。空 = 这一轮没有可收的图，
-    或表情包功能关着。
-    """
-
-    llm_calls: int = 0
-    auto_travel: list[str] = field(default_factory=list)
-    """插件替她补的移动目的地（她想去别处做某事时）。"""
-
-    live_messages: list[str] = field(default_factory=list)
-    """已经**当场发出去**的那几句（慢动作之前先说的）。收尾时不再重复发。"""
-
-    narration: str = ""
-    """动作自带的旁白（「（她伸了个懒腰）」这种模板文本）。
-
-    ④（自主流）：以前它直接当一条独立消息发出去，于是「（她伸了个懒腰）」
-    和真正的那句话并排成两条；现在先攒在这儿，投递前若这一拍还有别的话，
-    就并进第一句，不单独成条。
-    """
-
-    narration_target: str = ""
-
-    debug_messages: list[str] = field(default_factory=list)
-    """开启「把动作发到群里」时，这些行会作为普通消息发出去（不计入"她说了话"）。"""
-
-    debug_positions: list[int] = field(default_factory=list)
-    """与 ``debug_messages`` 一一对应：记下它产生时 ``messages`` 里已经有多少条。
-
-    发送时按这个下标把两类消息重新插回真实顺序——她先调了工具、拿到结果才说话，
-    群里也该是这个次序，而不是"话发完再补一句我刚查了天气"。
-    """
-
-    echoed_event_ids: set[int] = field(default_factory=set)
-    """已经在发生的当下插好位置的事件 id：收尾那次批量回显要跳过它们，不然会重复发。"""
-
-    speech_kind: str = ""
-    """这一轮发言的性质（``""`` = 正常回复，``event`` = 事件/求助）。
-
-    事件里的求助不算「她主动找人聊天」：不该吃无人回应保护，也不该把她的冷却期拖长。
-    """
-
-    source_id: str = ""
-    """这一轮说的这件事的来源身份（阶段C）。
-
-    动作续说填 episode/来源 id，谈资轮填 ``topic_id``：它和
-    ``information_revision`` 一起决定「这个会话说没说过这一版」（见
-    ``core/experience.py::decide_share``）。空 = 不是某件事的续说（普通回复）。
-    """
-
-    information_revision: int = 0
-    """来源这一轮的版本号（阶段C）：新事实涨一版，换个句式不算新信息。"""
-
-    place: str = ""
-    """这一轮**发生在哪个会话**（被搭话就是那个群 / 私聊；自主轮留空）。
-
-    一个会话组里的几个群、私聊共用一份状态与一册日志（她的日志挂在组代表会话名下），
-    所以要单独记下"这件事发生在哪儿"，不然私聊里说的话看起来像是群里说的。
-    """
-
-    images: list[str] = field(default_factory=list)
-    """这一轮要发到群里的图片（工具 / 指令生成的结果图）。
-
-    和她的话分开排队：先说内容、再把图贴上去，群里读起来才顺。
-    """
-
-    operation_id: str = ""
-    """产品分配的执行身份；旧调用构造时允许为空，由生产入口绑定。"""
-
-    topic_delivery: ReplyOutcome | None = None
-    decision_id: str = ""
-    """这一拍是为哪一轮决策跑的：引用编号表按它取（用户 m09933）。"""
-    live_segment_counter: int = 0
-    generated_speech: list[GeneratedSpeechSegment] = field(default_factory=list)
-    pending_speech_bindings: dict[str, list[GeneratedSpeechSegment | None]] = field(default_factory=dict)
-    requires_generation_bindings: bool = False
-    trusted_delivery: bool = False
-
-    image_media: dict[str, str] = field(default_factory=dict)
-    """图片地址 → 本机资产库的 media id（阶段 B3）。
-
-    发出去的时候只顺手登记了地址，而 share 里要记的是"到底发了哪几张图"：
-    地址会过期、media id 不会。这里把两者对上，投递登记时就能写进 share。
-    """
-
-    def add_debug(self, line: str) -> None:
-        """记一条调试回显，并记住它落在哪两条正式回复之间。"""
-
-        if not str(line).strip():
-            return
-        self.debug_messages.append(str(line))
-        self.debug_positions.append(len(self.messages))
-
-    def add_speech(self, text: str, session_id: str = "", *, generation_context: GenerationTopicContext | None = None, delivery_decision_id: str = "", execution_id: str = "") -> None:
-        """记一句她要说的：没说给谁就是这一轮的会话，说了就投到那个会话去。
-
-        ``session_id`` 传 ``None`` 表示"她想去的地方根本不存在"：这句话丢掉，
-        免得本该私下说的内容当众说出来。
-        """
-
-        body = str(text or "").strip()
-        if not body:
-            return
-        if session_id is None:
-            return
-        target = str(session_id or "").strip()
-        binding = None
-        if generation_context is not None:
-            self.requires_generation_bindings = True
-            binding = GeneratedSpeechSegment(
-                segment_id=f"{execution_id or generation_context.decision_id}:phase:{generation_context.phase_id}:{sum(row.delivery_decision_id == delivery_decision_id for row in self.generated_speech) if execution_id else len(self.generated_speech)}",
-                context=generation_context, target_session_id=target or self.session_id, text=body,
-                delivery_decision_id=delivery_decision_id)
-            self.generated_speech.append(binding)
-        self.pending_speech_bindings.setdefault(target or self.session_id, []).append(binding)
-        if not target or target == str(self.session_id):
-            self.messages.append(body)
-            return
-        self.routed.setdefault(target, []).append(body)
-
-    def add_images(self, images: list[str], session_id: str = "") -> None:
-        """按会话分开记图片（和 ``add_speech`` 配套）。"""
-
-        target = str(session_id or "").strip()
-        for item in images or []:
-            ref = str(item or "").strip()
-            if not ref:
-                continue
-            if not target or target == str(self.session_id):
-                if ref not in self.images:
-                    self.images.append(ref)
-                continue
-            bucket = self.routed_images.setdefault(target, [])
-            if ref not in bucket:
-                bucket.append(ref)
-
-    def ordered_messages(self) -> list[str]:
-        """正式回复 + 调试回显，按实际发生的先后排好。"""
-
-        if not self.debug_messages:
-            return list(self.messages)
-        buckets: dict[int, list[str]] = {}
-        for index, line in enumerate(self.debug_messages):
-            position = (
-                self.debug_positions[index]
-                if index < len(self.debug_positions)
-                else len(self.messages)
-            )
-            buckets.setdefault(min(position, len(self.messages)), []).append(line)
-        result: list[str] = []
-        for slot in range(len(self.messages) + 1):
-            result.extend(buckets.get(slot, []))
-            if slot < len(self.messages):
-                result.append(self.messages[slot])
-        return result
-
-
-@dataclass
-class MessageContext:
-    """处理一条用户消息需要的上下文。"""
-
-    session_id: str
-    user_id: str = ""
-    user_name: str = ""
-    text: str = ""
-    is_wake: bool = False
-    is_mentioned: bool = False
-    """这条消息是不是真的 @ 了她（或私聊）。
-
-    和 ``is_wake`` 分开是因为：意图路由这类插件会把 ``is_wake`` 置 True
-    （它标记的是"这条消息要交给大模型"，不等于"有人在跟她说话"）。
-    """
-    is_private: bool = False
-    persona_id: str = ""
-    other_context: str = ""
-    is_group_lively: bool = False
-    mood_signal: str = ""
-    group_name: str = ""
-    """平台给的群名（拿不到就是空串）。她名册里的名字优先用编辑器里的备注。"""
-
-    is_soft_wake: bool = False
-    """这条消息是**语义上**冲着她说的（意图路由放行），但原话里没人 @ 她。
-
-    路由插件为了让消息重新走通管道会补一个 @，那会让她以为"群里有人点名找我"；
-    有这个标记时按"顺着话题对她说"处理。
-    """
-
-    image_urls: list[str] = field(default_factory=list)
-    """这次要直接交给多模态主模型的图片地址（没配转述模型时才用）。"""
-
-    chat_images: list[str] = field(default_factory=list)
-    """这条消息带的图片地址（不管转述成没成功都留着）。
-
-    存进聊天留档用：聊天记录里出现过的图，可以按配置把最近几张直接交给
-    多模态主模型看，并在记录里标上「图1 / 图2」方便对照。
-    """
-
-    chat_media_ids: list[str] = field(default_factory=list)
-    """这条消息的图片在本地资产库里的 id（与 ``chat_images`` 一一对应，没收进来的是空串）。
-
-    有它才不依赖平台地址：图床链接过期、协议端中转文件被清掉之后，
-    留档里那行仍然能翻出当初那张图（见 core/media_store.py）。
-    """
-
-    image_marks: dict[str, str] = field(default_factory=dict)
-    """这一轮真的附给主模型的聊天记录图片：``地址 -> 图N``（提示词里标「（见图N）」）。"""
-
-    meme_images: list[dict[str, Any]] = field(default_factory=list)
-    """这一轮真正进模型请求的图片清单（M2）：``图N`` → 内容身份 + 收藏状态。
-
-    由 ``main._reply_images`` 给：每条是 ``{"label","url","media_id","seq","index",
-    "tier","replenish","collected","usable","entry_id","name","state",
-    "occurrence_id","phase_id","claim_ok"}``。**编号只能由这里给**——模型不许自己
-    编 meme 编号，``collect_meme`` 也按这份清单解析 ``image_ref``（方案 §5）。
-    空 list = 这一轮没有图，或者表情包功能关着（那时提示词里什么都不出现）。
-    """
-
-    at_targets: list[dict] = field(default_factory=list)
-    """这条消息 @ 了谁：``[{"id": "42", "name": "小明", "self": False}]``（含她自己在内）。
-
-    渲染聊天记录时用它写清"这句是冲谁说的"：光看正文分不清别人话里的「你」
-    指的是谁，尤其是一条消息同时 @ 了两个人的时候。
-    """
-
-    reply_to: dict = field(default_factory=dict)
-    """这条消息引用/回复的是谁：``{"id": "42", "name": "小明"}``；没引用就是空的。"""
-
-    addressing: str = ""
-    """这句是冲谁说的：``me``（点了她）/ ``others``（在叫别人）/ 空（看不出来）。"""
-
-    router: dict = field(default_factory=dict)
-    """意图路由交过来的**事前**判定：``{"policy": ..., "batch": [...]}``（空 = 没有）。
-
-    ``batch`` 里每条是 ``{"sender", "sender_id", "message_id", "text", "released",
-    "worth", "directed", "to", "reply_score", "reason"}``，按到达顺序列出这一批的
-    **每一条**（含被合并成一次回复、正文没进请求的那几条），``directed`` 就是路由
-    判断模型答的「这句是不是冲她说的」。
-
-    和 ``addressing`` 的区别：``addressing`` 是主模型**回完之后**自己标的（只认
-    结构化的 @ 与引用），这个在收到消息的那一刻就有，所以能提前给被合并掉的那几条
-    作证；两边都不覆盖对方，记录里各占一个字段。
-    """
-
-    raw_text: str = ""
-    """注解**之前**的原文（``text`` 是注解之后、真正给模型看的文本）。
-
-    事件身份认的是这条消息本身，不认正文：图片说明 / @ / 转发摘要都会改
-    ``text``，改不动 ``raw_text``，也改不动下面两个 id。
-    """
-
-    message_id: str = ""
-    """平台给的消息 id（拿得到就用它认"是不是同一个事件"）。"""
-
-    event_id: str = ""
-    """平台不给 message_id 时，由监听侧生成、存在 event extra 里的稳定内部 id。"""
-
-    timeline_marker: Any = None
-    """可选：给这条回复的时间线打点用的回调（``marker(name)``）。
-
-    引擎不认宿主的事件对象，所以由插件侧把"往这一条消息的 extra 里追加一个打点"
-    包成一个无参名字的回调传进来；没传就是纯引擎调用（自主 tick、测试），不打点。
-    回调抛异常一律吞掉（打点不能影响回复）。
-    """
-
-    @property
-    def event_key(self) -> str:
-        """这条消息的事件身份键（两样 id 都没有时是空串）。"""
-
-        return chat_event_key(self.session_id, self.message_id, self.event_id)
-
-
-@dataclass
-class SleepReply:
-    """她在睡觉时对一条消息的处理结果。
-
-    ``mode``：
-
-    - ``template``：用配置的固定文案回一句（``messages`` 就是要发的内容）；
-    - ``silent``：什么都不发，也不要交给主人格。
-
-    （能把她叫醒的消息不会走到这里——那种情况返回 ``None``，交回正常回复路径。）
-    """
-
-    mode: str
-    messages: list[str] = field(default_factory=list)
-    reason: str = ""
-
-
-@dataclass
-class ReplyOutcome:
-    """一次「接管回复」的结果。"""
-
-    ok: bool
-    messages: list[str] = field(default_factory=list)
-    live_messages: list[str] = field(default_factory=list)
-    """已经**当场发出去**的几句（慢动作之前先说的）：调用方别再发一遍。"""
-
-    live_sent: bool = False
-    """这一轮是不是已经即时发过话了：收尾那条就不用再引用她的消息。"""
-
-    reasoning: dict[str, str] = field(default_factory=dict)
-    warnings: list[str] = field(default_factory=list)
-    debug_messages: list[str] = field(default_factory=list)
-    """开启「把动作发到群里」时，决定/动作/工具调用的说明行。"""
-    debug_positions: list[int] = field(default_factory=list)
-    """与 ``debug_messages`` 一一对应：产生时 ``messages`` 里已有多少条。"""
-    tail: str = ""
-    """JSON 之后留下的短尾巴（例如别的插件要求模型追加的 `[好感度 持平]`）。
-
-    只交给「回复钩子」那一步，让靠标记工作的插件还能读到；不会跟着她的话发出去。
-    """
-    leading_text: str = ""
-    """JSON 之前先写出来的那段话（模型不听话时的「前置正文」）。
-
-    和 ``tail`` 走同一条路交给回复钩子链：靠前缀标记工作的插件要能读到。
-    """
-    error: str = ""
-
-    raw_text: str = ""
-    """模型这一轮的原始输出（用户 m00001）。
-
-    失败时（"模型没有给出任何动作"之类）透传给调用方写事件日志：线上只有一句
-    「既不是 JSON 也不是一句话」，看不到模型到底给了什么。成功路径的原文由
-    ``reply`` 事件自己记，这里不重复占体积。
-    """
-
-    finish_reason: str = ""
-    """这一次模型调用的完成原因（``stop`` / ``length`` / …）。
-
-    只有调用层拿得到；拿不到就是空串，写进 ``detail`` 时按 ``null`` 记（不编）。
-    """
-
-    parse_repaired: str = ""
-    """这一轮的 JSON 是靠**修复**才读出来的（用户 m00001）。
-
-    取值见 ``core/json_actions.py`` 的 ``REPAIR_*``：``control_chars`` / ``keys`` /
-    ``both``，没修过就是空串。失败路径由 ``takeover_failed`` 带进事件 detail；
-    成功路径记在 ``reply`` 事件里（字段同名），两边能对着看。
-    """
-
-    in_string_newlines: int = 0
-    """为修这个 JSON，字符串里换掉了几个裸换行（``\\r\\n`` 记 1）。
-
-    上游中转把输出按显示宽度折行是**间歇性**的，这个数就是"今天撞上折行节点几次"。
-    """
-
-    quote_hint: str = ""
-    """已废弃（用户 m09933）：引用不再按档位默认带，只认她自己写的编号。"""
-
-    quote_message_id: str = ""
-    """她自己在 ``say`` 里指定了要引用哪句时，那条消息的平台 id（用户 m07419 方案 B）。"""
-
-    at_targets: list[str] = field(default_factory=list)
-    """她自己在 ``say`` 里指定要 @ 的群友 id 列表（v3.1.0）。"""
-
-    images: list[str] = field(default_factory=list)
-    """工具 / 指令这一轮生成出来的图片，跟着她的话一起发到群里。"""
-
-    routed: dict[str, list[str]] = field(default_factory=dict)
-    """说给**别的会话**的话：``{session_id: [文本…]}``。
-
-    回复里也可以有一句"只想单独跟某人说"，那几句不走 ``messages``（当前会话），
-    而是按会话分开放，由发送方逐条投递。
-    """
-
-    routed_images: dict[str, list[str]] = field(default_factory=dict)
-    """同上，按会话分开的图片。"""
-
-    silenced: bool = False
-    """她这一轮**回过话**，但一个字都没发出去。
-
-    两种来源：扩展的 ``reply_replace`` 把她的话收了，或者**她自己**写了
-    ``response: false``（是不是她自己的主意看 ``silent_by_model``）。
-    调用方要照常推进「回过话」的水位线 / 已读游标，也不能落回主人格——
-    不然世界以为这批消息没被回过，下一轮会原样再喂一遍。
-    """
-
-    silent_reason: str = ""
-    """这一轮静默是**她自己选的**（模型写了 ``"response": false``）时，为什么不接。
-
-    只有这种情况才有值：扩展静默（``silenced`` 且这里为空）是别的插件定的，
-    不记原因。它只进日志，不会发到群里。
-    """
-
-    silent_by_model: bool = False
-    """静默是不是"她自己决定的"（``"response": false``）——只看这个判断归属。
-
-    扩展静默（H 模式的 ``reply_replace``）也置 ``silenced``，但这一项是假：
-    调用方据此决定日志与时间线怎么说这件事。
-    """
-
-    decision_id: str = ""
-    input_event_ids: list[str] = field(default_factory=list)
-    topic_snapshot: list[dict[str, Any]] = field(default_factory=list)
-    used_topic_ids: list[str] = field(default_factory=list)
-    topic_source_snapshot: dict[str, str] = field(default_factory=dict)
-    topic_request_text: str = ""
-    topic_request_event_id: str = ""
-    incoming_text: str = ""
-    """触发这一轮的那句话（用户 m27236）：追问时当上下文，知道对方问了什么才判得准。"""
-
-    expects_reply: bool | None = None
-    """她这句话**发出去之后还会等对方回音吗**（用户 m28281）：模型写在回话的 JSON 里。
-
-    ``None`` = 模型没给（老提示词 / 老模型），调用方按字面兜底。
-    """
-
-    addressed_user: str = ""
-    """这一轮她在跟**谁**说话（``ctx.user_id``）：群里只有这个人回话才算"回她了"。"""
-    topic_communicative_act: str = "reference"
-    pending_speech_bindings: dict[str, list[GeneratedSpeechSegment | None]] = field(default_factory=dict)
-    requires_generation_bindings: bool = False
-    trusted_delivery: bool = False
-    replied_sessions: list[str] = field(default_factory=list)
-    """这一轮算"回过话"的会话（静默时用：水位线按它推进）。"""
-
-    def routed_sessions(self) -> list[str]:
-        """这一轮额外说到了哪些会话。"""
-
-        return [
-            str(item)
-            for item in list(self.routed or {}) + list(self.routed_images or {})
-            if str(item)
-        ]
-
-    def ordered_messages(self) -> list[str]:
-        """正式回复 + 调试回显，按实际发生的先后排好。"""
-
-        if not self.debug_messages:
-            return list(self.messages)
-        buckets: dict[int, list[str]] = {}
-        for index, line in enumerate(self.debug_messages):
-            position = (
-                self.debug_positions[index]
-                if index < len(self.debug_positions)
-                else len(self.messages)
-            )
-            buckets.setdefault(min(position, len(self.messages)), []).append(line)
-        result: list[str] = []
-        for slot in range(len(self.messages) + 1):
-            result.extend(buckets.get(slot, []))
-            if slot < len(self.messages):
-                result.append(self.messages[slot])
-        return result
-
-
-@dataclass
-class HistoryLookupOutcome:
-    """一次「翻聊天记录」的结果（**agent 工具与内置动作共用**的那一份）。
-
-    为什么要有这个类型：同一个查询有两个入口——agent 档里的只读工具
-    ``vw_history_lookup``（要开「开启Agent功能」）和世界动作表里的内置动作
-    ``lookup_history``（用户 2026-10-26 要的"随时能翻"）。两个入口的返回外形不同
-    （工具要 :class:`ToolResult` 信封、内置动作要一段"给她看"的文本 + 续说），
-    但**查库与成文必须只有一份实现**，否则两边会慢慢长歪（一边夹 30 天、另一边夹 7 天
-    这种事最难查）。所以 :meth:`VirtualWorldEngine._history_lookup_text` 出这个类型，
-    两边各取所需。
-
-    三种结局互斥、各有对应的说话方式：
-
-    * ``failed`` —— 参数是垃圾 / 真出错：``reason`` 是给日志与她看的那句话；
-    * ``reason`` 非空但 ``failed=False`` —— **被拒**（没由头 / 没会话），这不是故障；
-    * ``ok`` —— ``text`` 是渲染好的那段（"在…里找到 N 条：" + 每条时间/人/正文），
-      没查到也在 ``text`` 里（"（在…里没找到）"），与 agent 工具的老文案逐字一致。
-    """
-
-    ok: bool = False
-    text: str = ""
-    """渲染好的那段正文（``ok=True`` 时才有；与 ``history_lookup.render`` 逐字一致）。"""
-
-    reason: str = ""
-    """被拒 / 失败的原因（``ok=False`` 时非空）。被拒时这句话原样就是老文案。"""
-
-    failed: bool = False
-    """是**故障**（参数解析炸了）而不是"被拒"：两种都不抛，但日志级别不一样。"""
-
-    request: Any = None
-    """这次夹取之后的 :class:`core.history_lookup.LookupRequest`（留给她看"查了哪块"）。"""
-
-    result: dict[str, Any] = field(default_factory=dict)
-    """``history_lookup.format_rows`` 的产物：``items`` / ``count`` / ``note`` / …。"""
-
-    query_error: str = ""
-    """查库那一步报的错（空串 = 没出错）。原样保留给调用方决定怎么告诉她。"""
-
-    started: float = 0.0
-    finished: float = 0.0
-
-
-_CN_DIGITS = {
-    "零": 0,
-    "一": 1,
-    "二": 2,
-    "两": 2,
-    "三": 3,
-    "四": 4,
-    "五": 5,
-    "六": 6,
-    "七": 7,
-    "八": 8,
-    "九": 9,
-}
-
-_DURATION_PATTERN = re.compile(
-    r"(?P<num>\d+(?:\.\d+)?|[零一二两三四五六七八九十]+|半)\s*"
-    r"(?P<unit>个?\s*小时|个?\s*钟头|分钟|分)"
-)
-
-# 日程里读「什么时候」用的两条：相对时间（十分钟后）与口语钟点（晚上八点半）
-_RELATIVE_WHEN = re.compile(
-    r"(?P<num>\d+|[零一二两三四五六七八九十]+|半)\s*个?\s*"
-    r"(?P<unit>小时|钟头|分钟|分)"
-)
-_SPOKEN_HOUR = re.compile(
-    r"(?P<period>凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里|半夜)?\s*"
-    r"(?P<num>\d{1,2}|[零一二两三四五六七八九十]+)\s*(?:点|点钟)\s*"
-    r"(?:(?P<half>半)|(?P<minutes>\d{1,2})\s*分?)?"
-)
-
-
-def _local_path_from_ref(value: str) -> str:
-    """``file:///C:/…`` → ``C:/…``（Windows 上直接切掉 ``file://`` 会剩一个前导斜杠）。
-
-    2026-10-20 真机：SnowLuma/OneBot 送来的图都是 ``file:///C:/…/data/temp/*.png``，
-    旧写法把路径读成 ``/C:/…``，于是每一张都判"取不到"，看图整条链全空。
-    """
-
-    text = str(value or "")
-    prefix = "file://"
-    if not text.startswith(prefix):
-        return text
-    tail = text[len(prefix) :]
-    try:
-        from urllib.parse import unquote
-        from urllib.request import url2pathname
-
-        path = url2pathname(unquote(tail))
-    except Exception:
-        path = unquote(tail)
-    if re.match(r"^[/\\][A-Za-z]:", path):
-        path = path[1:]
-    return path
-
-
-def _spoken_hour(text: str) -> tuple[int, int] | None:
-    """「晚上八点」「下午三点半」→ (时, 分)；读不出来返回 None。"""
-
-    match = _SPOKEN_HOUR.search(str(text or ""))
-    if not match:
-        return None
-    value = _duration_number(match.group("num"))
-    if value is None:
-        return None
-    hour = int(value)
-    minutes = 30 if match.group("half") else int(match.group("minutes") or 0)
-    period = str(match.group("period") or "")
-    if period in ("下午", "傍晚", "晚上", "夜里") and hour < 12:
-        hour += 12
-    elif period == "中午" and hour < 11:
-        hour += 12
-    if not (0 <= hour <= 23) or not (0 <= minutes <= 59):
-        return None
-    return hour, minutes
-
-
-def _duration_number(token: str) -> float | None:
-    """时长里的数字：阿拉伯数字、汉字数字、还有「半」。"""
-
-    text = str(token or "").strip()
-    if not text:
-        return None
-    if text == "半":
-        return 0.5
-    try:
-        return float(text)
-    except ValueError:
-        pass
-    if text == "十":
-        return 10.0
-    if text.startswith("十") and len(text) > 1:
-        return float(10 + _CN_DIGITS.get(text[1], 0))  # 十二 → 12
-    if text.endswith("十") and text[:-1] in _CN_DIGITS:
-        return float(_CN_DIGITS[text[:-1]] * 10)  # 二十 → 20
-    if len(text) == 1 and text in _CN_DIGITS:
-        return float(_CN_DIGITS[text])
-    return None
-
-
-def _guess_duration_seconds(text: str) -> int:
-    """从她自己的话里读时长（「小睡三小时」「半小时」「20 分钟」），读不出返回 0。
-
-    模型经常把"睡多久"写在 intent 或台词里，却忘了 duration 字段；这一层只做兜底，
-    真正的上下限仍然由动作配置的 duration_min / duration_max 夹住。
-    """
-
-    body = str(text or "")
-    if not body:
-        return 0
-    # 「一个半小时 / 一小时半」先单独认，免得被后面的「一小时」抢走
-    if re.search(r"(?:一|1)\s*个?\s*半\s*(?:小时|钟头)", body) or re.search(
-        r"(?:一|1)\s*个?\s*(?:小时|钟头)\s*半", body
-    ):
-        return 5400
-    for match in _DURATION_PATTERN.finditer(body):
-        value = _duration_number(match.group("num"))
-        if value is None:
-            continue
-        unit = match.group("unit")
-        per_unit = 3600 if ("小时" in unit or "钟头" in unit) else 60
-        seconds = int(round(value * per_unit))
-        if seconds > 0:
-            return seconds
-    return 0
-
-
-# ---------------------------------------------------------------------------
-# 阶段B1（WP3）：向量语义候选召回
-#
-# 铁律（写在常量旁边，改之前先读一遍）：
-#   * **embedding 只排序、不授权**——向量只用来"把候选找回来 + 排序"，能不能真的
-#     说出去仍然只由 :func:`core.topic_policy.authorize` 决定；
-#   * **未配置 = 与 A 逐字节相同**——没注入适配器/队列（或队列 ``configured`` 为假）
-#     时，``query_topic_candidates`` 不查向量表、不问宿主、不添新覆盖键。
-# ---------------------------------------------------------------------------
-
-SEMANTIC_RECALL_SCAN_LIMIT = 1000
-"""一次语义召回最多扫多少条谈资（scope / 状态 / 有效期都在 SQL 里先过滤）。"""
-
-SEMANTIC_RECALL_SCAN_FACTOR = 40
-"""候选上限的放大倍数：``candidate_limit=12`` → 先扫 480 条再取余弦前 12。"""
-
-SEMANTIC_SCORE_BONUS_WEIGHT = 0.35
-"""主动路径里语义相似度的加分权重（加法钩子，只改排序；权重 0 = 关闭）。"""
-
-_SEMANTIC_DEFAULT_CANDIDATE_LIMIT = 12
-_SEMANTIC_DEFAULT_CONTEXT_LIMIT = 2
-_SEMANTIC_DEFAULT_TOTAL_BUDGET_SECONDS = 6.0
-_SEMANTIC_DEFAULT_REQUEST_TIMEOUT_SECONDS = 5.0
-_SEMANTIC_DEFAULT_INDEX_REQUEST_TIMEOUT_SECONDS = 20.0
-"""读不到 ``world.topics.retrieval`` 时的兜底值：与 ``core/models.py`` 的
-:class:`TopicRetrievalConfig` 默认值一致（12 / 2 / 6.0 / 5.0 / 20.0）。
-
-召回的两个秒数是为**云端供应商**定的：api.openlux.ai 上的
-``text-embedding-3-small`` 一次调用实测 3.5~4.3 秒，旧默认（2.0 / 0.8）会让语义召回
-每次都 provider_timeout——功能等于没开。后台索引那个 20 秒不占回复路径。"""
-
-_SEMANTIC_QUERY_MIN_BUDGET_SECONDS = 0.005
-"""预算取下限：比这还小的配置照旧夹到这里，免得把 0 当成"不限"。"""
-
-_SEMANTIC_LOUD_REASONS = frozenset(
-    {'provider_disabled', 'provider_timeout', 'provider_error', 'dim_mismatch', 'no_vectors'})
-"""值得写进 ``coverage['reason']`` 的原因。``no_query_text`` 不在这里——查询文本为空是
-"安静回退"（只有寒暄/短句），覆盖键不该因此变个样子。"""
-
-
-def _semantic_number(value: Any, default: float = 0.0) -> float:
-    """语义重排用的数字兜底：坏值（NaN/Inf/非数字）当默认值，绝不抛异常。"""
-
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return default
-    if number != number or number in (float('inf'), float('-inf')):
-        return default
-    return number
-
-
-def _latest_dream_time(rows: Mapping[str, Any], target: str) -> float:
-    """来源表里属于 ``target`` 的"梦"里最新的一次（没有就是 0）。纯函数，不查库。"""
-
-    return max((float(row.get('occurred_at') or 0) for row in rows.values()
-                if row.get('origin_session_id') == target and row.get('event_kind') == 'dream'
-                and row.get('reality_kind') == 'fiction'), default=0.0)
-
-
-#: 明确表示"不要"的那几个写法（其余非空取值都当"要"）——见 :func:`_meme_intent_flag`
-_MEME_FLAG_FALSE = frozenset({"", "0", "false", "no", "n", "off", "none", "null", "不", "否", "别"})
-
-CAPABILITY_INSPECT_MAX_CHARS = 700
-"""``inspect_capability`` 返回的说明**最多**多少字。
-
-为什么有这个上限：这份说明是走"动作结果交回给模型"那条路回去的，而那条路在
-``_clip_followup`` 上有 800 字硬顶——超了会被从中间截断。与其让系统截，不如自己
-在**句读**上收住，并明确告诉她"还想要更多就再问细一点"。
-"""
-
-
-def _pick_switch(value: Any) -> bool:
-    """世界配置里的开关：**只有 ``True`` 才算开**。
-
-    为什么不用 ``bool(value)``：手改过的 world.json 里 ``"false"`` / ``"0"`` / ``1``
-    都可能出现，而 ``bool("false")`` 是 ``True``——那等于把用户明确关掉的能力悄悄打开。
-    认不出就是关（与 ``core/agent_tools.allowed_tools`` 的 ``is True`` 同一套口径）。
-    """
-
-    return value is True
-
-
-def _registry_available_in(entry: Any, node_id: str) -> bool:
-    """``ActionEntry.available_in`` 的容错调用（坏条目 / 坏输入一律 ``False``）。"""
-
-    checker = getattr(entry, "available_in", None)
-    if not callable(checker):
-        return False
-    try:
-        return bool(checker(str(node_id or "")))
-    except Exception:
-        return False
-
-
-def _meme_intent_flag(value: Any) -> bool:
-    """模型写的"有没有这个意图"参数 → 真值。
-
-    为什么宽松：这类参数没有 schema 兜着，模型经常写成一段说明
-    （``send_after: "想拿这张回敬他"``）而不是布尔。把说明一律当"不要"会让
-    §7 的"收藏后马上用新编号发"永远触发不了；只有它明说不要（false/不/空）才算不要。
-    """
-
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return False
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value) != 0.0
-    return str(value).strip().lower() not in _MEME_FLAG_FALSE
-
-
-def _memory_text_hash(text: str) -> str:
-    """向量化文本的短指纹（模块级，纯函数）：文本一改，缓存自然失效，不用手动失效。"""
-
-    import hashlib
-
-    return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()[:16]
 
 
 class VirtualWorldEngine:
-    """世界状态机。"""
+    """世界状态机（Facade + 领域子系统组合委托）。"""
 
     def __init__(
         self,
@@ -2281,10 +1082,6 @@ class VirtualWorldEngine:
 
         self.reload_config()
 
-    # ================= 配置 =================
-
-    # ---------------- 扩展挂载点 ----------------
-
     def _apply_extension_actions(self, world: Any) -> None:
         """把扩展包注册的动作合进动作库。
 
@@ -2501,1195 +1298,6 @@ class VirtualWorldEngine:
             self.consolidator.set_world(world)
         return warnings
 
-    # ================= 会话 =================
-
-    def is_enabled(self, session_id: str) -> bool:
-        if not session_id:
-            return False
-        session = self._sessions_index.get(session_id)
-        if session is None or not session.enabled:
-            return False
-        blocked = set(self.world.content_safety.session_blocklist or [])
-        return session_id not in blocked
-
-    def session_block_reason(self, session_id: str) -> str:
-        """这个会话为什么没启用（给日志/页面用的一句人话）。"""
-
-        if not session_id:
-            return "没有会话 id"
-        session = self._sessions_index.get(session_id)
-        if session is None:
-            return "会话列表里没有这个会话（可能还没添加，或者平台前缀不一样）"
-        if not session.enabled:
-            return "这个会话在「会话」页里没勾上"
-        blocked = set(self.world.content_safety.session_blocklist or [])
-        if session_id in blocked:
-            return "在内容安全的会话黑名单里"
-        return "已启用"
-
-    def enabled_session_ids(self) -> list[str]:
-        return [item.session_id for item in self.sessions.sessions if self.is_enabled(item.session_id)]
-
-    def session_config(self, session_id: str) -> SessionDef | None:
-        return self._sessions_index.get(session_id)
-
-    # ---------------- 临时会话（她私聊出去的陌生人，用户 m00001） ----------------
-    #
-    # 规则一句话：**她成功发出一条到某个还没启用的 umo** → 自动登记并接管，30 分钟
-    # 或 20 轮先到即止；到期不主动说话，等他再开口就收尾；收尾说完就 ended，之后
-    # 他的消息由她吞掉。熟人及以上不参与到期，长期保留。
-    #
-    # 状态：``active`` → ``expired``（到期，等他开口）→ ``ended``（收尾完，消息吞掉）。
-
-    async def load_temp_sessions(self, *, force: bool = False) -> dict[str, dict[str, Any]]:
-        """把临时会话表读进内存（读一次就够，``force`` 时重读）。
-
-        顺手自愈一列（用户 m00001 追加需求）：早先接管时把 ``origin`` 写成了**这条
-        临时会话自己的 umo**（``origin=umo``），那是"自己指自己"，``state_key`` 无从
-        映射。读到这种行就当"来源未知"：把它改写成空串并写回一次（只动 origin，
-        不碰 state / 轮数 / 摘要）。读一次做一次，不改表结构、不新建表。
-        """
-
-        if self._temp_loaded and not force:
-            return self.temp_sessions
-        rows: list[dict[str, Any]] = []
-        try:
-            rows = list(await self.db.call("list_temp_sessions", limit=1000) or [])
-        except Exception as exc:  # noqa: BLE001 - 读不出来就当没有，不能拖垮 tick
-            self._log("warning", f"临时会话没读出来：{exc}")
-        table: dict[str, dict[str, Any]] = {}
-        healed = 0
-        for row in rows:
-            try:
-                item = dict(row)
-            except Exception:  # noqa: BLE001
-                continue
-            umo = str(item.get("umo") or "")
-            if not umo:
-                continue
-            if str(item.get("origin") or "") == umo:
-                # 历史数据：自己指自己 → 来源未知。内存里先当空串，落库再补一次；
-                # 写不进去也不影响这一轮（内存已经是对的，下次重启再试）。
-                item["origin"] = ""
-                try:
-                    await self.db.call("set_temp_session_origin", umo=umo, origin="")
-                    healed += 1
-                except Exception as exc:  # noqa: BLE001
-                    self._log("debug", f"临时会话来源自愈失败（{umo}）：{exc}")
-            table[umo] = item
-        self.temp_sessions = table
-        self._temp_loaded = True
-        if healed:
-            self._log("info", f"临时会话：{healed} 条历史记录的来源指向自己，已按“未知来源”改写")
-        return table
-
-    def temp_session(self, session_id: str) -> dict[str, Any] | None:
-        """这条会话是不是临时会话（不是就 None）。"""
-
-        return self.temp_sessions.get(str(session_id or "")) or None
-
-    def temp_state_of(self, session_id: str) -> str:
-        row = self.temp_session(session_id)
-        return str(row.get("state") or "") if row else ""
-
-    def temp_ended(self, session_id: str) -> bool:
-        """``ended`` 之后由她吞掉：不回复、不注入、不写档、不交宿主（需求 5）。"""
-
-        return self.temp_state_of(session_id) == "ended"
-
-    def temp_active(self, session_id: str) -> dict[str, Any] | None:
-        """还接管着的临时会话行（``active`` / ``expired``），否则 ``None``。
-
-        ``ended`` 与 ``released`` 都不算：前者在吞消息，后者是用户点了「解除
-        接管」——那一行只剩历史记录，记忆闸、收尾提示、轮数都该当普通会话走
-        （审查 H2：解除接管后不能还被临时会话的规则绑着）。
-        """
-
-        row = self.temp_session(session_id)
-        if not row:
-            return None
-        return row if str(row.get("state") or "") in {"active", "expired"} else None
-
-    def temp_user_id(self, session_id: str) -> str:
-        """从 umo 尾巴上认人（``aiocqhttp:FriendMessage:2692047521`` → ``2692047521``）。
-
-        临时会话的 umo 就是"她私聊出去的那个地址"，尾巴是平台用户号；认不出来
-        （webchat 那种 ``webchat!xxx``）就返回空，交给调用方用别的手段。
-        """
-
-        tail = str(session_id or "").rsplit(":", 1)[-1]
-        return tail if tail.isdigit() else ""
-
-    def _person_temp_relation(
-        self, user_id: str, *, familiar_level: int | None = None
-    ) -> str:
-        """按**人**判关系阶段（审查 H1）：查他**在别的会话里**已经有的档案与羁绊。
-
-        为什么不能拿临时会话自己的 session_id 去查：``_temp_skip_memory`` 不给
-        临时会话新建任何档案，所以 ``self.profiles.profile(umo, uid)`` 恒为 None
-        → 永远 stranger → ``familiar_keep`` 是死开关。这里改成跨会话**只读**：
-        ``profile_rows_for_user`` 拿到他在所有会话的档案，再按每条的 group 查
-        ``user_bond``（``ProfileStore.cards_across_groups`` 已有同样先例）。
-        不新建、不更新任何一行；查不到（或 umo 认不出用户号）返回空串，交给
-        调用方回落 ``relation_at_end``。
-        """
-
-        uid = str(user_id or "").strip()
-        if not uid:
-            return ""
-        db = getattr(self.profiles, "db", None)
-        if db is None:
-            return ""
-        threshold = int(
-            self.VARIATION_FAMILIAR_LEVEL
-            if familiar_level is None
-            else familiar_level
-        )
-        best = ""
-        try:
-            rows = list(db.profile_rows_for_user(user_id=uid, limit=50) or [])
-        except Exception:  # noqa: BLE001 - 查不出来就当没档案，回落上次记的关系
-            return ""
-        for row in rows:
-            try:
-                profile = dict(row)
-            except Exception:  # noqa: BLE001
-                continue
-            key = str(profile.get("group_id") or "")
-            names: list[str] = []
-            negative = False
-            familiar = False
-            if key:
-                try:
-                    bonds = list(
-                        db.list_user_bonds(
-                            group_id=key, user_id=uid, statuses=["current"], limit=50
-                        )
-                        or []
-                    )
-                except Exception:  # noqa: BLE001
-                    bonds = []
-                for bond_row in bonds:
-                    try:
-                        bond_data = dict(bond_row)
-                    except Exception:  # noqa: BLE001
-                        continue
-                    name = str(bond_data.get("type") or "")
-                    if not name:
-                        continue
-                    names.append(name)
-                    bond = self.world.profile.bond_by_name(name)
-                    if bond is None:
-                        continue
-                    if bool(getattr(bond, "negative", False)):
-                        negative = True
-                    if int(getattr(bond, "floor", 0) or 0) >= 3:
-                        familiar = True
-            if negative:
-                # 敌对关系不算熟人；跳过这一条，别让它把别的会话里的"朋友"盖掉
-                continue
-            level = int(
-                self.world.profile.level_index(float(profile.get("affinity") or 0.0))
-            )
-            if familiar or level >= threshold:
-                return "familiar"
-            if level >= 2 or int(profile.get("message_count") or 0) > 1 or names:
-                best = "acquaintance"
-        return best
-
-    def temp_relation(self, session_id: str, user_id: str = "") -> str:
-        """跟这个人的关系阶段（``stranger`` / ``acquaintance`` / ``familiar``）。
-
-        先按**人**跨会话查（H1），查不到（webchat 那种 umo 尾巴不是数字、认不出
-        用户号）才退回这条临时会话上次记下的 ``relation_at_end``。
-        """
-
-        row = self.temp_session(session_id)
-        if not row:
-            return ""
-        cfg = getattr(self.world, "temp_session", None)
-        level = int(
-            getattr(cfg, "familiar_level", self.VARIATION_FAMILIAR_LEVEL)
-            or self.VARIATION_FAMILIAR_LEVEL
-        )
-        # 到期扫描这种"手上只有 umo"的路径也得能认出熟人，否则熟人会被 TTL 掐掉
-        uid = str(user_id or "") or self.temp_user_id(session_id)
-        relation = self._person_temp_relation(uid, familiar_level=level) if uid else ""
-        if relation:
-            return relation
-        return str(row.get("relation_at_end") or "")
-
-    def temp_familiar(self, session_id: str, user_id: str = "") -> bool:
-        """熟人及以上：不参与到期、长期保留、上下文持续注入（需求 6）。"""
-
-        row = self.temp_session(session_id)
-        if not row:
-            return False
-        cfg = getattr(self.world, "temp_session", None)
-        if cfg is not None and not bool(getattr(cfg, "familiar_keep", True)):
-            return False
-        return self.temp_relation(session_id, user_id) == "familiar"
-
-    def _temp_skip_memory(self, session_id: str, user_id: str = "") -> bool:
-        """临时会话且还没到 familiar → 不写记忆、不动档案（需求 7）。
-
-        挂给 ``MemoryEngine`` 当总闸（``skip_session=``），也在这里被两条画像路径
-        复用。**已存在的关系不删**：这里只决定"要不要新增/更新"。判"是不是临时
-        会话"用 ``temp_active``：``released`` 之后他回到宿主默认路由，记忆也该
-        照常写，不能被一条只剩记录的行继续关着（审查 H2）。
-        """
-
-        if self.temp_active(session_id) is None:
-            return False
-        return not self.temp_familiar(session_id, user_id)
-
-    def temp_closing(self, session_id: str) -> bool:
-        """这一轮是不是"该收尾了"（需求 4）：已经到期，或者这轮说完就到上限。"""
-
-        row = self.temp_active(session_id)
-        if not row:
-            return False
-        state_name = str(row.get("state") or "")
-        if state_name == "expired":
-            return True
-        cfg = getattr(self.world, "temp_session", None)
-        max_rounds = max(1, int(getattr(cfg, "max_rounds", 20) or 20))
-        return int(row.get("rounds") or 0) + 1 >= max_rounds
-
-    def _temp_reply_note(self, session_id: str, user_id: str = "") -> str:
-        """这一轮要不要给提示词加临时的两句（需求 4 / 9）。
-
-        - 该收尾了（``expired``，或这一轮就是最后一轮）→ 收尾提示；
-        - 刚（重新）接管上的第一轮 → 把上次的摘要注回去。
-        其余情况什么都不加：正常聊天里塞"你俩上次聊到…"很出戏。
-        """
-
-        row = self.temp_active(session_id)
-        if not row:
-            return ""
-        parts: list[str] = []
-        if self.temp_closing(session_id):
-            parts.append(self.prompts.temp_closing_note())
-        elif int(row.get("rounds") or 0) <= 0:
-            parts.append(self.temp_summary_note(session_id))
-        return "\n".join(item for item in parts if item)
-
-    def temp_summary_note(self, session_id: str) -> str:
-        """重新找到他时注回提示词的那一句（需求 9）：上次聊到哪儿了。"""
-
-        row = self.temp_session(session_id)
-        if not row:
-            return ""
-        summary = str(row.get("summary") or "").strip()
-        if not summary:
-            return ""
-        return (
-            "（上次你跟他聊过一阵，后来收住了。当时聊到："
-            f"{summary}。别从头问一遍，接着那儿往下说。）"
-        )
-
-    def refresh_sessions(self) -> None:
-        """只重建会话索引（临时会话刚绑定时用）。
-
-        为什么不直接 ``reload_config()``：那条路会把世界 / 日程 / 记忆 / 提示词
-        全部重造一遍，而这里只是"白名单多了一行"。所以只重读 sessions.json，
-        并按 ``reload_config`` 里那五行逐字重建三张反查表。
-        """
-
-        try:
-            sessions = self.store.load_sessions()
-        except Exception as exc:  # noqa: BLE001 - 读失败就保持旧索引，下一条消息照常
-            self._log("warning", f"会话列表没重读出来：{exc}")
-            return
-        self.sessions = sessions
-        self._sessions_index = {item.session_id: item for item in sessions.sessions}
-        self.session_groups = list(getattr(sessions, "groups", None) or [])
-        self._group_index: dict[str, Any] = {item.id: item for item in self.session_groups}
-        self._group_of: dict[str, str] = {}
-        for group in self.session_groups:
-            for member in group.sessions or []:
-                self._group_of[str(member)] = group.id
-
-    async def _adopt_temp_session(
-        self, target: str, receipt: SendReceipt, *, origin: str = ""
-    ) -> None:
-        """刚给一个"还没配过"的地方发成功 → 登记并接管这条会话（需求 1）。
-
-        调用点就在 ``_deliver`` 里 ``_record_dm_send`` 旁边：那里已经按
-        "目标未启用 + 回执被平台收下"筛过一遍了，这里不再重复判断**要不要**接管。
-
-        ``origin``：发起这次投递的**原会话 umo**（``outcome.session_id``）。临时
-        会话要共用它的状态与画像（用户 m00001 追加需求）——不然私聊里会"长出另一个
-        她"：独立时钟、独立孤独，新档案 affinity=0 趴在客气档，想念永远攒不起来，
-        主动额度也永远是 0。空串（不知道来源）和"指回自己"一律按未知处理。
-        """
-
-        umo = str(target or "").strip()
-        if not umo:
-            return
-        # 来源会话：空串 = 不知道；等于自己 = 等于不知道（自己指自己映射不出任何东西）
-        source_session = str(origin or "").strip()
-        if source_session == umo:
-            source_session = ""
-        # 只接管私聊（审查 H3）：群会话永远不登记——"她在一个没启用的群里说了
-        # 一句话"不该把整个群吞掉，更不该把那个群的档案/记忆闸关掉。判定口径
-        # 与 main.py 的 ``_scope_kind_for_session`` 一致：群消息 umo 带 ":GroupMessage:"。
-        if ":GroupMessage:" in umo:
-            self._log("debug", f"临时会话：{umo} 是群会话，不接管")
-            return
-        cfg = getattr(self.world, "temp_session", None)
-        if cfg is None or not bool(getattr(cfg, "enabled", True)):
-            return
-        # 用户自己关掉的会话（白名单里 enabled=False、也不是临时行）：不自动接管。
-        # ``add_session`` 也不会把它重新打开（审查 P2：不覆盖用户意图）。
-        existing = self.session_config(umo)
-        if (
-            existing is not None
-            and not bool(existing.enabled)
-            and not bool(existing.temporary)
-        ):
-            self._log("debug", f"临时会话：{umo} 被用户手工停用了，不接管")
-            return
-        # 来源：走没走"群临时会话"那条发送路（main.py 的 _send_temp_session）
-        source = "group_temp" if bool(getattr(receipt, "via_temp", False)) else "private"
-        if source == "group_temp" and not bool(getattr(cfg, "group_temp", True)):
-            return
-        await self.load_temp_sessions()
-        row = self.temp_session(umo)
-        now = self._now()
-        ttl = max(0, int(getattr(cfg, "ttl_minutes", 30) or 0))
-        expires_at = (int(now) + ttl * 60) if ttl > 0 else 0
-        relation = str((row or {}).get("relation_at_end") or "")
-        try:
-            fresh = await self.db.call(
-                "upsert_temp_session",
-                umo=umo,
-                # origin = 发起这条临时会话的原会话 umo：状态与画像都归到它名下
-                # （``state_key`` 会顺着这一列回去），空串表示"不知道来源"
-                origin=source_session,
-                source=source,
-                state="active",
-                created_at=now,
-                expires_at=expires_at,
-                rounds=0,
-                relation=relation,
-            )
-        except Exception as exc:  # noqa: BLE001
-            self._log("warning", f"临时会话没登记上（{umo}）：{exc}")
-            return
-        if fresh:
-            self.temp_sessions[umo] = dict(fresh)
-        # 白名单补一行（``temporary`` 标记，编辑器里能看出来）：宿主那边它就是个
-        # 普通私聊会话，她回话仍走同一条管线。
-        try:
-            self.store.add_session(
-                umo,
-                session_type="private",
-                note="临时会话" if not row else "临时会话·再次找到他",
-                temporary=True,
-                temp_origin=source_session,
-                temp_source=source,
-                snapshot=False,
-            )
-        except Exception as exc:  # noqa: BLE001 - 写不进去也别影响这条消息的投递
-            self._log("warning", f"临时会话没加进会话列表（{umo}）：{exc}")
-        self.refresh_sessions()
-        self._log("info", f"临时会话：接管 {umo}（{source}，{ttl} 分钟 / 需求 2）")
-
-    async def sweep_temp_sessions(self, *, now: float = 0.0) -> int:
-        """到点的临时会话置 ``expired``（需求 3）。
-
-        **只改状态，不发消息**：到期不是"她该说点什么"，而是"这条会话先搁着"。
-        熟人及以上不参与到期（需求 6），把期限往后推一轮。
-        """
-
-        cfg = getattr(self.world, "temp_session", None)
-        if cfg is None or not bool(getattr(cfg, "enabled", True)):
-            return 0
-        await self.load_temp_sessions()
-        stamp = float(now or self._now())
-        try:
-            rows = list(await self.db.call("list_due_temp_sessions", now=stamp, limit=50) or [])
-        except Exception as exc:  # noqa: BLE001
-            self._log("warning", f"临时会话到期扫描失败：{exc}")
-            return 0
-        ttl = max(0, int(getattr(cfg, "ttl_minutes", 30) or 0))
-        changed = 0
-        for row in rows:
-            try:
-                item = dict(row)
-            except Exception:  # noqa: BLE001
-                continue
-            umo = str(item.get("umo") or "")
-            if not umo:
-                continue
-            if self.temp_familiar(umo):
-                if ttl > 0:
-                    try:
-                        await self.db.call(
-                            "extend_temp_session", umo=umo, expires_at=int(stamp) + ttl * 60
-                        )
-                        if umo in self.temp_sessions:
-                            self.temp_sessions[umo]["expires_at"] = int(stamp) + ttl * 60
-                    except Exception:  # noqa: BLE001
-                        pass
-                continue
-            relation = str(item.get("relation_at_end") or "")
-            try:
-                fresh = await self.db.call(
-                    "finish_temp_session",
-                    umo=umo,
-                    state="expired",
-                    ended_at=stamp,
-                    end_reason="ttl",
-                    relation=relation,
-                )
-            except Exception as exc:  # noqa: BLE001
-                self._log("warning", f"临时会话置 expired 失败（{umo}）：{exc}")
-                continue
-            if fresh:
-                self.temp_sessions[umo] = dict(fresh)
-                changed += 1
-            else:
-                # 没改到行：她这一轮刚好说完最后一句（并发把状态推到 ended）或者
-                # 用户刚解除接管。以 DB 为准刷新镜像，别把手里这份 active 旧行写
-                # 回去——那会造出"内存 active / DB ended"的假活口（审查 P2）。
-                await self._refresh_temp_row(umo)
-        return changed
-
-    async def note_temp_round(
-        self,
-        session_id: str,
-        *,
-        user_id: str = "",
-        last_lines: list[str] | None = None,
-    ) -> None:
-        """她这一轮回复**真的发出去了**：记一轮，该收尾就收尾（需求 2 / 4 / 8）。
-
-        轮数按"会话轮"算：一条消息 + 一句回复 = 1 轮，她分几段也只算 1 轮——
-        所以这个函数一次调用只加 1，调用点在"回复已投递成功"之后。
-
-        ``last_lines`` 是刚发出去的那几句（main.py 传 ``live_lines + pending_lines``）：
-        它们通常还没进 ``recent_chat``，收尾摘要要把最后一句算进去，否则她记住的
-        永远是"说到一半"（审查 P2）。
-
-        计数走 ``rounds = rounds + 1`` 的原子自增（审查 H3）：``_reply_turn`` 等锁
-        超时后两条回复可以并发进来，读-改-写会丢轮；"到没到上限"也只认 DB 返回
-        的那一行。内存镜像一律从 DB 的行更新。
-        """
-
-        umo = str(session_id or "")
-        if not umo:
-            return
-        await self.load_temp_sessions()
-        row = self.temp_active(umo)
-        if not row:
-            return
-        state_name = str(row.get("state") or "")
-        cfg = getattr(self.world, "temp_session", None)
-        max_rounds = max(1, int(getattr(cfg, "max_rounds", 20) or 20))
-        relation = self.temp_relation(umo, user_id) or str(row.get("relation_at_end") or "")
-        if state_name == "expired":
-            # 到期后再开口这一轮就是收尾轮：不再计数（自增只动 active），直接收尾
-            rounds = int(row.get("rounds") or 0) + 1
-            closing = True
-        else:
-            try:
-                fresh = await self.db.call(
-                    "bump_temp_session_rounds", umo=umo, relation=relation
-                )
-            except Exception as exc:  # noqa: BLE001
-                self._log("warning", f"临时会话轮数没记上（{umo}）：{exc}")
-                return
-            if not fresh:
-                # 没改到行：并发的收尾 / 解除接管先到了。以 DB 为准刷新后就别再动它
-                await self._refresh_temp_row(umo)
-                return
-            self.temp_sessions[umo] = dict(fresh)
-            rounds = int(fresh.get("rounds") or 0)
-            closing = rounds >= max_rounds
-        if not closing:
-            return
-        # 收尾：刚刚那一句就是最后一句，发完立刻 ended（需求 4）
-        summary = await self._temp_summarize(umo, extra_lines=last_lines)
-        reason = "closing" if state_name == "expired" else "max_rounds"
-        try:
-            fresh = await self.db.call(
-                "finish_temp_session",
-                umo=umo,
-                state="ended",
-                ended_at=self._now(),
-                end_reason=reason,
-                summary=summary or None,
-                relation=relation,
-            )
-        except Exception as exc:  # noqa: BLE001
-            self._log("warning", f"临时会话收尾没写进去（{umo}）：{exc}")
-            return
-        if fresh:
-            self.temp_sessions[umo] = dict(fresh)
-        else:
-            await self._refresh_temp_row(umo)
-        self._log("info", f"临时会话：{umo} 收尾了（{reason}，{rounds} 轮）")
-
-    async def fail_temp_session(self, session_id: str, *, reason: str = "undeliverable") -> None:
-        """这条临时会话发不出去 → 直接结束，**不加冷却**（需求 10）。
-
-        发不出去说明这条路根本走不通，留着"等 3 分钟再试"没意义；而且冷却会
-        让她反复重试、把同一句失败刷进日志。
-        """
-
-        umo = str(session_id or "")
-        if not umo:
-            return
-        await self.load_temp_sessions()
-        row = self.temp_active(umo)
-        if not row:
-            return
-        summary = await self._temp_summarize(umo)
-        try:
-            fresh = await self.db.call(
-                "finish_temp_session",
-                umo=umo,
-                state="ended",
-                ended_at=self._now(),
-                end_reason=reason,
-                summary=summary or None,
-                relation=str(row.get("relation_at_end") or ""),
-            )
-        except Exception as exc:  # noqa: BLE001
-            self._log("warning", f"临时会话结束没写进去（{umo}）：{exc}")
-            return
-        if fresh:
-            self.temp_sessions[umo] = dict(fresh)
-        else:
-            await self._refresh_temp_row(umo)
-        self._log("info", f"临时会话：{umo} 结束（{reason}）")
-
-    async def _refresh_temp_row(self, umo: str) -> dict[str, Any] | None:
-        """内存镜像以 DB 为准重读一行（``finish`` 返回 None 时用）。"""
-
-        try:
-            current = await self.db.call("get_temp_session", umo=umo)
-        except Exception:  # noqa: BLE001 - 读不到就保留旧镜像，别抛给调用方
-            return None
-        if not current:
-            return None
-        item = dict(current)
-        self.temp_sessions[umo] = item
-        return item
-
-    async def _temp_summarize(
-        self, session_id: str, *, extra_lines: list[str] | None = None
-    ) -> str:
-        """给这条临时会话压一次摘要（需求 8：复用现成的压缩管线）。
-
-        取的是**这条会话自己的**聊天留档（他的消息 + 她的回复都在里面），并补上
-        ``extra_lines``——刚发出去、还没来得及进留档的最后几句。收尾那一轮要是
-        漏了她最后一句，摘要就永远停在"说到一半"（审查 P2）。
-
-        摘要还要写回 ``state.chat_summaries[umo]``：``_summarize_chat`` 靠
-        ``chat_summary_for`` 取"更早的摘要"往下续，不回写的话第二次收尾时
-        ``previous`` 是空的，上一段经历会被整段覆盖。
-        """
-
-        umo = str(session_id or "")
-        if not umo or self.context_llm is None:
-            return ""
-        now = self._now()
-        summary = ""
-        try:
-            async with self.session_state(umo) as state:
-                # 状态是共享的（``state_key`` 把临时会话指回发起它的那一份），
-                # ``recent_chat`` 里混着别的会话说过的话：摘要只该收这条会话自己的。
-                # 认不出来源（老数据没有 ``origin``）才退回整窗——宁可混一点，
-                # 也别把这条临时会话的摘要做成空的。
-                rows = [
-                    dict(item)
-                    for item in list(state.recent_chat)
-                    if isinstance(item, dict)
-                ]
-                mine = [
-                    item for item in rows if self._chat_origin(item, state) == umo
-                ]
-                history = mine[-40:] if mine else rows[-40:]
-                for line in extra_lines or []:
-                    text = str(line or "").strip()
-                    if text:
-                        history.append({"text": text, "is_self": True, "name": ""})
-                if not history:
-                    return ""
-                summary = await self._summarize_chat(state, history, session_id=umo)
-                if summary:
-                    summaries: dict[str, dict[str, Any]] = {
-                        str(key): dict(info)
-                        for key, info in dict(getattr(state, "chat_summaries", None) or {}).items()
-                        if isinstance(info, dict)
-                    }
-                    summaries[umo] = {"text": summary, "at": now}
-                    state.chat_summaries = summaries
-        except Exception as exc:  # noqa: BLE001
-            self._log("warning", f"临时会话摘要没生成（{umo}）：{exc}")
-            return ""
-        return summary
-
-    async def release_temp_session(self, session_id: str) -> bool:
-        """解除接管（审查 H2）：状态置 ``released``，白名单那一行关掉、摘掉临时标记。
-
-        这是 ``ended`` 的唯一人工出口：``ended`` 之后她的两个宿主钩子会吞掉这个
-        umo 的所有消息，而自动化里唯一能把它推回 ``active`` 的路径只有"她再次
-        成功私聊出去"。用户在这里点一下，消息就回到宿主默认路由（其它插件 /
-        默认 LLM 照常回），摘要记录留着给编辑器看。
-        """
-
-        umo = str(session_id or "").strip()
-        if not umo:
-            return False
-        await self.load_temp_sessions()
-        row = self.temp_session(umo)
-        if not row:
-            return False
-        fresh: dict[str, Any] | None = None
-        if str(row.get("state") or "") in {"active", "expired", "ended", "released"}:
-            try:
-                fresh = await self.db.call(
-                    "finish_temp_session",
-                    umo=umo,
-                    state="released",
-                    ended_at=self._now(),
-                    end_reason="released",
-                    relation=str(row.get("relation_at_end") or ""),
-                )
-            except Exception as exc:  # noqa: BLE001
-                self._log("warning", f"临时会话解除接管没写进去（{umo}）：{exc}")
-                return False
-        # 白名单：关掉 + 摘掉"临时会话"标记；行本身留着（编辑器里还能看到记录）
-        try:
-            self.store.release_temp_session(umo)
-        except Exception as exc:  # noqa: BLE001 - 会话列表没写进去也要把状态落库
-            self._log("warning", f"临时会话解除接管没改会话列表（{umo}）：{exc}")
-        if fresh:
-            self.temp_sessions[umo] = dict(fresh)
-        else:
-            await self._refresh_temp_row(umo)
-        self.refresh_sessions()
-        self._log("info", f"临时会话：解除接管 {umo}（消息回到宿主默认路由）")
-        return True
-
-    async def revive_temp_sessions(self, session_ids: list[str] | None = None) -> int:
-        """用户重新启用会话后，把 ``ended`` / ``expired`` 的临时会话复位成 ``active``。
-
-        审查 H2 的第二个出口：编辑器 / ``/vw session enable`` 只改 sessions.json 的
-        ``enabled``，不碰 ``temp_sessions``——不跟着复位就会"启用着但消息被吞"
-        （ended）或"启用着却一直要收尾"（expired）。复位保留 ``summary``：他又
-        回来了，第一轮该接着上次说（需求 9）。``released`` 不复位：那是用户明确
-        解除接管的终态，要她回来得她再私聊出去一次。
-        """
-
-        await self.load_temp_sessions()
-        cfg = getattr(self.world, "temp_session", None)
-        ttl = max(0, int(getattr(cfg, "ttl_minutes", 30) or 0))
-        ids = [
-            str(item)
-            for item in (
-                session_ids if session_ids is not None else self.enabled_session_ids()
-            )
-            if str(item)
-        ]
-        changed = 0
-        for umo in ids:
-            row = self.temp_session(umo)
-            if not row:
-                continue
-            if str(row.get("state") or "") not in {"ended", "expired"}:
-                continue
-            now = self._now()
-            try:
-                fresh = await self.db.call(
-                    "upsert_temp_session",
-                    umo=umo,
-                    # 空串 = 不知道来源，原样保留（别折回 umo 自己：那是"自己指自己"）
-                    origin=str(row.get("origin") or ""),
-                    source=str(row.get("source") or "private"),
-                    state="active",
-                    created_at=now,
-                    expires_at=(int(now) + ttl * 60) if ttl > 0 else 0,
-                    rounds=0,
-                    relation=str(row.get("relation_at_end") or ""),
-                )
-            except Exception as exc:  # noqa: BLE001
-                self._log("warning", f"临时会话复位失败（{umo}）：{exc}")
-                continue
-            if fresh:
-                self.temp_sessions[umo] = dict(fresh)
-                changed += 1
-        if changed:
-            self.refresh_sessions()
-        return changed
-
-    # ---------------- 会话组 ----------------
-
-    def group_of(self, session_id: str) -> Any | None:
-        """这个会话属于哪个组（没分组返回 None）。"""
-
-        group_id = self._group_of.get(str(session_id or ""))
-        return self._group_index.get(group_id) if group_id else None
-
-    def member_sessions(self, session_id: str) -> list[str]:
-        """同组的其它会话（不含自己）。"""
-
-        group = self.group_of(session_id)
-        if group is None:
-            return []
-        return [str(item) for item in (group.sessions or []) if str(item) != str(session_id)]
-
-    def group_by_id(self, group_id: str) -> Any | None:
-        """按组 id 找组（编辑器选的可能就是组）。"""
-
-        return self._group_index.get(str(group_id or ""))
-
-    def scope_session(self, value: str) -> str:
-        """编辑器里的选择换成"真正要操作的会话"。
-
-        选的可能是会话、也可能是会话组；是组就落到它的代表会话上
-        （她的状态、日志、日程都挂在那儿）。
-        """
-
-        text = str(value or "").strip()
-        if not text:
-            return ""
-        if text in self._group_index:
-            group = self._group_index[text]
-            members = [str(item) for item in (group.sessions or [])]
-            if not members:
-                return text
-            main = str(group.main_session or members[0])
-            if self.is_enabled(main):
-                return main
-            for member in members:
-                if self.is_enabled(member):
-                    return member
-            return main
-        return text
-
-    def group_sessions(self, session_id: str) -> list[str]:
-        """同组的全部会话（含自己；没分组就只有自己）。"""
-
-        group = self.group_of(session_id)
-        if group is None:
-            return [str(session_id)]
-        members = [str(item) for item in (group.sessions or [])]
-        return members or [str(session_id)]
-
-    def scope_id(self, session_id: str) -> str:
-        """共享作用域的 id：分过组就是组 id，记忆和聊天上下文都按它存。"""
-
-        group = self.group_of(session_id)
-        return str(group.id) if group is not None else str(session_id)
-
-    def main_session(self, session_id: str) -> str:
-        """她这一组的"主会话"；没分组就是它自己。"""
-
-        group = self.group_of(session_id)
-        if group is None:
-            return str(session_id)
-        return str(group.main_session or session_id)
-
-    def _group_state_key(self, session_id: str) -> str:
-        """分组口径的状态键（``state_key`` 的老逻辑，不含临时会话的映射）。"""
-
-        group = self.group_of(session_id)
-        if group is None:
-            return str(session_id)
-        main = str(group.main_session or session_id)
-        if self.is_enabled(main):
-            return main
-        for member in group.sessions or []:
-            if self.is_enabled(str(member)):
-                return str(member)
-        return main
-
-    def _temp_origin_of(self, session_id: str) -> str:
-        """这条临时会话是在哪份状态里发起的（空串 = 不知道 / 就是它自己）。"""
-
-        text = str(session_id or "")
-        if not text:
-            return ""
-        row = self.temp_session(text)
-        if not row:
-            return ""
-        origin = str(row.get("origin") or "")
-        # 空串 = 不知道来源；等于自己 = 历史数据（早先写的 origin=umo），当作不知道
-        if not origin or origin == text:
-            return ""
-        return origin
-
-    def state_key(self, session_id: str) -> str:
-        """她的状态存在哪个会话名下。
-
-        分过组就是同一个她：位置、数值、计划、事件都存一份，几个群 / 私聊共用。
-        主会话要是被停用了，就退到组里第一个可用的成员，免得她"住在"一个不响应的会话里。
-
-        临时会话（用户 m00001 追加需求）共用**发起它的那份**状态：接管时记下的
-        ``origin`` 就是那会儿的会话 umo。不这么映射的话，私聊里会"长出另一个她"——
-        独立时钟、独立孤独；新档案 affinity=0 落在默认羁绊（客气档）上，低于
-        ``miss_min_level``，想念永远攒不起来，主动额度也永远是 0。
-        """
-
-        text = str(session_id or "")
-        first = self._group_state_key(text)
-        # 顺着 ``origin`` 往回走到"不是临时会话"的那一份为止。
-        #
-        # 为什么是"走到底"而不是只跟一层：``session_state`` 会把这个键**再**交给
-        # ``load_state``，那边又调一次 ``state_key``。只跟一层的话，A→B→C 会算出
-        # "锁挂在 B、状态却落在 C"——两把锁护着一行，并发写会互相盖掉
-        # （2026-10-26 审查）。走到底之后 ``state_key`` 是幂等的：
-        # ``state_key(state_key(x)) == state_key(x)``。
-        #
-        # 用 visited 兜圈而不是递归：A→B、B→A 这种互指走到重复的键就停，各自退回
-        # 自己的键（谁都不帮谁）。这是锁 / tick / 画像的热路径，真成环就是死循环，
-        # 连日志都打不出来——所以宁可不跟，也不冒险。
-        seen = {first}
-        cursor = first
-        while True:
-            origin = self._temp_origin_of(cursor)
-            if not origin:
-                return cursor
-            nxt = self._group_state_key(origin)
-            if nxt in seen:
-                return first
-            seen.add(nxt)
-            cursor = nxt
-
-    def tick_session_ids(self) -> list[str]:
-        """真正要推进时钟的会话：同一个她只推一次（一个组一份）。"""
-
-        picked: list[str] = []
-        seen: set[str] = set()
-        for session_id in self.enabled_session_ids():
-            key = self.state_key(session_id)
-            if key in seen:
-                continue
-            seen.add(key)
-            picked.append(key)
-        return picked
-
-    @staticmethod
-    def dedupe_session_refs(values: Any) -> list[str]:
-        """一串落点说法去掉空值与重复（顺序保持）。"""
-
-        picked: list[str] = []
-        for item in list(values or []):
-            text = str(item or "").strip()
-            if text and text not in picked:
-                picked.append(text)
-        return picked
-
-    @classmethod
-    def schedule_session_ids(cls, schedule: Any) -> list[str]:
-        """日程的 ``sessions`` 摊平成一串会话 / 会话组 id（去重、去掉空值）。
-
-        既认日程对象（``ScheduleDef``），也认配置里那条还没解析成对象的 dict
-        ——保存前的归一化拿到的就是 dict。
-        """
-
-        if isinstance(schedule, dict):
-            raw = schedule.get("sessions")
-        else:
-            raw = getattr(schedule, "sessions", None)
-        return cls.dedupe_session_refs(raw or [])
-
-    def canonical_schedule_sessions(self, sessions: Any) -> list[str]:
-        """日程落点归一化：**组 id 与具体会话不共存**（跟前端选择器同一条规则）。
-
-        前端（``pages/world_editor/app.js`` 的日程落点选择器）把两者做成了互斥：
-        勾了组就只存组 id，否则只存具体会话。可旧存档 / 手工改过的配置文件里
-        两种 id 会同时躺着，运行时读到的就是一份自相矛盾的落点。统一在这里收口：
-        只要含组 id，就只保留组 id（组 = 让大模型在组内挑一处，具体会话作废）。
-
-        要认得出"哪个 id 是会话组"，所以这里是实例方法（``group_by_id``）。
-        """
-
-        picked = self.dedupe_session_refs(sessions)
-        groups = [item for item in picked if self.group_by_id(item) is not None]
-        return groups or picked
-
-    def schedule_sessions_of(self, schedule: Any) -> list[str]:
-        """这条日程实际生效的落点：过一遍归一化。"""
-
-        return self.canonical_schedule_sessions(self.schedule_session_ids(schedule))
-
-    def normalize_schedule_sessions(self, schedules: Any) -> tuple[Any, list[str]]:
-        """保存前把旧存档里的混合落点洗成一种，并给出人话提示。
-
-        返回 ``(洗好的数据, 提示)``——提示会并进接口的 ``warnings`` 交回给编辑器。
-        一条都不需要洗时原样返回（连 dict 都不重建），不制造无谓的 diff。
-        """
-
-        items = (schedules or {}).get("schedules") if isinstance(schedules, dict) else None
-        if not isinstance(items, list):
-            return schedules, []
-        warnings: list[str] = []
-        cleaned: list[Any] = []
-        changed = False
-        for index, item in enumerate(items):
-            if not isinstance(item, dict):
-                cleaned.append(item)
-                continue
-            raw_picked = self.schedule_session_ids(item)
-            kept = self.canonical_schedule_sessions(raw_picked)
-            if kept == raw_picked:
-                cleaned.append(item)
-                continue
-            changed = True
-            schedule_id = str(item.get("id") or "第 %d 条" % (index + 1))
-            try:
-                labels = "、".join(
-                    str(self.group_by_id(ref).name or ref)
-                    if self.group_by_id(ref) is not None
-                    else ref
-                    for ref in kept[:4]
-                )
-            except Exception:
-                labels = "、".join(kept[:4])
-            warnings.append(
-                f"日程 {schedule_id} 同时勾了会话组和具体会话，已按会话组保存（{labels}）"
-            )
-            cleaned.append({**item, "sessions": kept})
-        if not changed:
-            return schedules, []
-        return {**schedules, "schedules": cleaned}, warnings
-
-    def schedule_candidates(self, schedule: Any, session_id: str) -> list[str]:
-        """这条日程能落在哪几个**具体会话**上（已过滤掉失效 / 停用 / 不在组里的）。
-
-        勾了会话组：返回 []——组是「让她自己在组内挑一处」（见
-        ``resolve_schedule_target``），不是一次发一片，所以没有"候选广播目标"一说。
-        没配组 / 没勾：空 list 交给调用方回落到执行会话。
-        """
-
-        picked = self.schedule_sessions_of(schedule)
-        group = self.group_of(session_id)
-        if not picked or group is None:
-            return []
-        if str(group.id) in picked:
-            return []
-        members = {str(item) for item in (group.sessions or [])}
-        return [item for item in picked if item in members and self.is_enabled(item)]
-
-    def schedule_lock_targets(self, schedule: Any, session_id: str) -> list[str]:
-        """日程这一轮的允许落点集合（写进 ``TickOutcome.locked_targets``）。
-
-        - 勾了具体会话：锁 = 那几个启用中的具体会话（一个都没启用 = 不锁）；
-        - 勾了会话组：锁 = 组里全部启用中的成员（她挑哪一处都在集合里）；
-        - 什么都没勾：不锁（保持"每个会话各自跑"的老行为）。
-        """
-
-        picked = self.schedule_sessions_of(schedule)
-        group = self.group_of(session_id)
-        if not picked or group is None:
-            return []
-        members = [str(item) for item in (group.sessions or [])]
-        if str(group.id) in picked:
-            locked = [item for item in members if self.is_enabled(item)]
-            return locked or [str(session_id)]
-        candidates = self.schedule_candidates(schedule, session_id)
-        return candidates
-
-    def schedule_targets(self, schedule: Any, session_id: str) -> list[str]:
-        """这条日程这一轮要发到的**全部具体落点**（主目标 + 广播目标）。
-
-        勾了会话组：返回空——组 = 由她在组内挑一处，不是一次发一片。
-        勾了具体会话：返回所有启用中的那几处；一个可用的都没有就回落到执行会话。
-        """
-
-        picked = self.schedule_sessions_of(schedule)
-        group = self.group_of(session_id)
-        if not picked or group is None:
-            return [str(session_id)]
-        if str(group.id) in picked:
-            return []
-        return self.schedule_candidates(schedule, session_id)
-
-    def schedule_target(self, schedule: Any, session_id: str) -> str:
-        """这条日程的**主落点**落在哪个会话里说。
-
-        勾了具体会话：只在**启用中的**具体会话里挑（当前会话优先，其次列表第一个）；
-        没有可用的具体会话就回落到执行会话——以前这里不查 ``is_enabled``，会挑到一个
-        已经从白名单里删掉的会话，那句话就发进了一个不存在的群。
-        勾了会话组 / 什么都没勾：按当前会话（组内的具体挑法见 ``resolve_schedule_target``）。
-        """
-
-        picked = self.schedule_sessions_of(schedule)
-        if not picked:
-            return str(session_id)
-        group = self.group_of(session_id)
-        if group is None:
-            return str(session_id)
-        if str(group.id) in picked:
-            return str(session_id)
-        candidates = self.schedule_candidates(schedule, session_id)
-        if not candidates:
-            return ""
-        if str(session_id) in candidates:
-            return str(session_id)
-        return candidates[0]
-
-    async def resolve_schedule_target(
-        self, state: WorldState, schedule: Any, session_id: str
-    ) -> str:
-        """日程的落点：勾了会话组就**让大模型挑**组里的哪个会话。
-
-        以前"勾组"等于落在组代表身上，用户看着就是"我说了落在组里，她却总是
-        发到那一个群"。现在勾组 = 把这句话交给组里的某一个会话，由她自己挑
-        （挑不动 / 没配模型时才回落到代表会话）。
-        勾了具体会话的照旧，不问模型。
-        """
-
-        picked = self.schedule_sessions_of(schedule)
-        group = self.group_of(session_id)
-        if not picked or group is None:
-            return self.schedule_target(schedule, session_id)
-        group_picked = str(group.id) in picked
-        pinned = self.schedule_candidates(schedule, session_id)
-        if not group_picked or pinned:
-            return self.schedule_target(schedule, session_id)
-        members = [
-            str(item)
-            for item in (group.sessions or [])
-            if self.is_enabled(str(item))
-        ]
-        if len(members) <= 1:
-            return self.schedule_target(schedule, session_id)
-        chosen = await self._pick_schedule_session(state, schedule, members)
-        return chosen or self.schedule_target(schedule, session_id)
-
-    async def _pick_schedule_session(
-        self, state: WorldState, schedule: Any, members: list[str]
-    ) -> str:
-        """这句话说给组里的哪一处：**由她自己（主模型）看着上下文决定**。
-
-        不走打杂模型：落点是她"开口说给谁听"的一部分，得带着人设和最近的
-        聊天上下文判断——谁刚跟她说过话、哪一处正热闹。挑不出来返回空串
-        （调用方回落到组代表）。
-        """
-
-        if self.llm is None:
-            return ""
-        labels = self.session_labels(state)
-        window = self.chat_window(state)
-        lines: list[str] = []
-        for index, item in enumerate(members):
-            label = labels.get(item) or self.session_label(item, state) or item
-            recent = ""
-            for row in reversed(window):
-                origin = str(row.get("origin") or state.session_id)
-                if origin != item:
-                    continue
-                text = " ".join(str(row.get("text") or "").split())
-                if not text:
-                    continue
-                who = str(row.get("name") or row.get("user_id") or "")
-                recent = f"{who}：「{_clip_text(text, 40)}」" if who else f"「{_clip_text(text, 40)}」"
-                break
-            lines.append(
-                f"{index + 1}. {label}"
-                + (f" —— 最近在这儿说：{recent}" if recent else " ——（最近没人在这儿说话）")
-            )
-        steps = "、".join(
-            self.prompts.action_label(step.type)
-            for step in (getattr(schedule, "action_chain", None) or [])
-            if getattr(step, "type", "")
-        )
-        persona = await self._persona_text(state.session_id)
-        system = (
-            (persona + "\n\n" if persona else "")
-            + "你正要按日程开口说一句话，得先决定这句话说给哪一处听。"
-            "只输出一个数字（上面列表里的编号），不要解释、不要标点。"
-        )
-        prompt = (
-            f"# 现在\n"
-            f"你在「{self._node_name(state.node_id)}」，现在 {self.local_now().strftime('%H:%M')}。\n\n"
-            f"# 日程到点了\n"
-            f"要做的事：{steps or '（没写具体动作）'}\n"
-            f"当初为什么排：{str(getattr(schedule, 'note', '') or '') or '（没写）'}\n\n"
-            f"# 你能说话的地方\n" + "\n".join(lines) + "\n\n"
-            "按你自己的判断挑一处：谁正等着你、哪一处更该听到这句话。只回编号。"
-        )
-        # 走主模型（带人设、带上下文），不是打杂模型
-        reply = await self._ask_llm(state.session_id, system, prompt)
-        if reply is None:
-            return ""
-        text = " ".join(str(reply).split())
-        digits = "".join(char for char in text if char.isdigit())
-        if not digits:
-            return ""
-        index = int(digits[:2]) - 1
-        if 0 <= index < len(members):
-            return members[index]
-        return ""
-
-    def schedule_in_scope(self, schedule: Any, session_id: str) -> bool:
-        """这条日程属不属于"这个她"。
-
-        勾了会话组就按组算；勾了具体会话就按组里的成员算；什么都没勾 = 每个她都要跑。
-        """
-
-        picked = self.schedule_sessions_of(schedule)
-        if not picked:
-            return True
-        group = self.group_of(session_id)
-        if group is None:
-            return str(session_id) in picked
-        if str(group.id) in picked:
-            return True
-        return bool({str(member) for member in (group.sessions or [])}.intersection(picked))
-
-    def session_note(self, session_id: str) -> str:
-        """这个会话的备注：有备注就用备注，不看群名。"""
-
-        session = self.session_config(session_id)
-        return " ".join(str(getattr(session, "note", "") or "").split())
-
-    def session_group_name(self, session_id: str) -> str:
-        """平台给的群名（拿不到就是空串）。"""
-
-        info = (getattr(self, "_session_names", None) or {}).get(str(session_id)) or {}
-        return " ".join(str(info.get("name") or "").split())
-
-    def note_session_name(self, session_id: str, name: str) -> None:
-        """把平台给的群名记下来（只在拿到时调）。"""
-
-        text = " ".join(str(name or "").split())[:40]
-        if not text:
-            return
-        self._session_names = getattr(self, "_session_names", {}) or {}
-        self._session_names[str(session_id)] = {"name": text}
-
-    def session_display_name(
-        self, session_id: str, state: WorldState | None = None
-    ) -> str:
-        """她在提示词里看到的会话名：备注 > 群名 > 最近说话的人 > 只有号码。
-
-        私聊通常没有群名，就用"最近在这儿跟她说话的那个人"当名字——
-        这样通讯录里写的是「私聊 2692047521「主人」」而不是一串数字。
-        """
-
-        note = self.session_note(session_id)
-        if note:
-            return note
-        group_name = self.session_group_name(session_id)
-        if group_name:
-            return group_name
-        if state is not None:
-            info = (getattr(state, "session_activity", None) or {}).get(
-                str(session_id)
-            ) or {}
-            who = " ".join(str(info.get("user_name") or "").split())
-            if who:
-                return who[:12]
-        return ""
-
     @staticmethod
     def umo_kind(session_id: str) -> str:
         """没登记在 sessions.json 的 umo 是什么会话——看第二段。
@@ -3723,1076 +1331,6 @@ class VirtualWorldEngine:
         number = raw.split(":")[-1] or raw
         name = self.session_display_name(session_id, state)
         return f"{kind} {number}「{name}」" if name else f"{kind} {number}"
-
-    def sent_labels(self, receipts: Any, state: WorldState) -> str:
-        """平台**实际**收下的那几个落点（会话标签，多个用「、」连）。
-
-        只看真投出去的回执（``if not receipt`` 的那些是失败/没接收）：日志里
-        "她以为发到哪" 用 ``session``，"平台实际发到哪" 用这个，两者不一致时
-        渲染出来才会多一句「实际发到 …」。回执没带 target 的直接跳过。
-        """
-
-        labels: list[str] = []
-        for receipt in list(receipts or []):
-            if not receipt:
-                continue
-            target = str(getattr(receipt, "target", "") or "")
-            if not target:
-                continue
-            label = self.session_label(target, state)
-            if label and label not in labels:
-                labels.append(label)
-        return "、".join(labels)
-
-    def session_directory(self, state: WorldState, current: str = "") -> str:
-        """她能说话的地方：每条带号码、名字、最近有没有人跟她说话。
-
-        ``current``：**这一轮真正在跟她说话的那个会话**。她的状态住在组的主页
-        会话里（本机 = 私聊），但群里来的回合要照抄 ``state.session_id`` 的话，
-        提示词就会写着「你现在在【私聊 …】里说话」，她于是当着群里的人说
-        「群里聊得那么热闹，私聊这儿一声不吭」（真机 bug，2026-10）。
-        所以位置那句按 ``current`` 写；两者不同时再补一句真的——位置、心情和
-        记忆确实只有主页会话那一份。``current`` 留空 = 老行为（按
-        ``state.session_id``）。
-        """
-
-        here = str(current or state.session_id or "")
-        home = str(state.session_id or "")
-        group = self.group_of(state.session_id)
-        if group is None:
-            # 只有一个地方就没什么可挑的：不往提示词里加这段
-            return ""
-        members = [str(item) for item in (group.sessions or [])] if group else [
-            str(state.session_id)
-        ]
-        if not members:
-            members = [str(state.session_id)]
-        now = self._now()
-        activity = dict(getattr(state, "session_activity", None) or {})
-        lines: list[str] = []
-        for session_id in members:
-            if not self.is_enabled(session_id):
-                continue
-            info = activity.get(session_id) or {}
-            at = float(info.get("at") or 0.0)
-            who = " ".join(str(info.get("user_name") or "").split())[:12]
-            if at <= 0:
-                when = "还没有人跟你说过话"
-            else:
-                minutes = max(0, int((now - at) // 60))
-                when = (
-                    f"{who or '有人'}最近跟你说话是 "
-                    + ("刚刚" if minutes < 1 else f"{minutes} 分钟前" if minutes < 60 else f"{minutes // 60} 小时前")
-                )
-            lines.append(f"- {self.session_label(session_id, state)}：{when}")
-        if not lines:
-            return ""
-        # 用户 m30450 第 2 条：私聊**没配过的人**也可以（拼一个会话 id 直接发），
-        # 所以名单不再是"全部地方"。这里要如实说清能力边界：认识的人能私聊，
-        # 不认识的人私聊了也发不出去（那种情况会在原会话说一句）。
-        people = self._dm_people_line(state)
-        here_label = self.session_label(here, state)
-        home_label = self.session_label(home, state)
-        where = f"你现在在【{here_label}】里说话。\n"
-        if here != home:
-            # 两个标签不同才说这一句：一样的时候再说一遍只是啰嗦。
-            where += f"（你的位置、心情和记忆都记在【{home_label}】里。）\n"
-        # 多会话时补一句"这一条是从哪儿来的"：只有这一条确实不是从主页会话来的
-        # 才写（免得私聊里说完"你现在在私聊"又重复一遍）。判断用会话 id，
-        # 标签只负责显示。只加一行，
-        # 「你在别处同时听到的」那 12 行（chat_elsewhere_lines）不动。
-        came_from = self.reply_place(state, here)
-        if came_from and here != home:
-            where += f"（这一条是从【{came_from}】过来的）\n"
-        return (
-            "# 你能说话的地方\n"
-            + where
-            + "\n".join(lines)
-            + people
-            + "\n这些都是你，只是说话的地方不同。除了回别人的话（在哪儿被问就在哪儿答），"
-            "你想主动说什么就说给谁；下面的时间只是给你参考，怎么挑由你自己决定。"
-            "**位置、心情、日程、记忆、你和每个人的关系只有一份**，换个地方说话不会变成另一个你。"
-            "同一件事可以一次给两处各写一句（比如群里应付一句、私聊里再吐槽一句）——"
-            "把两条 say 分别写上 send_to 就行。\n"
-            "**私聊一个不在上面名单里的人也是可以的**：通讯录里有过往来的人，"
-            "在 say 的 send_to 里写他的名字或号码，系统会替你拼出跟他的私聊。"
-            "发不出去（没加好友、平台不让陌生人私聊）的时候，**那句话根本到不了他那儿**："
-            "系统只会悄悄告诉你一声「刚才那话没送到」，说不说、怎么说由你自己决定，"
-            "不会替你补一句——所以答应别人私聊之前，"
-            "先确认那人真在通讯录里；不在就别答应，用你自己的口气说明白。"
-        )
-
-    def _dm_people_line(self, state: WorldState) -> str:
-        """"能私聊的人"那一行（用户 m30450：别让她以为名单就是全部）。"""
-
-        if not self.dm_enabled():
-            return ""
-        try:
-            people = self.known_people(state.session_id, limit=12)
-        except Exception:
-            return ""
-        if not people:
-            return ""
-        names = "、".join(f"{row['name']}（{row['user_id']}）" for row in people)
-        return f"\n通讯录里有过往来、可以直接私聊的人：{names}"
-
-    def resolve_send_to(
-        self, state: WorldState, value: Any, *, fallback: str, here: str = ""
-    ) -> str:
-        """把她写的落点（会话 id / 群号 / 昵称 / 备注 / 通讯录里的人）对上真正的会话。
-
-        用户 m30450 第 2 条：**没私聊过的好友也算落点**。以前这里只在会话组
-        已配好的成员里找，于是"去私聊一个新朋友"永远解析不出来——提示词里那句
-        "名单就是你能说话的全部地方"就是这么来的。现在多找两类：
-
-        * 通讯录里有往来的人 → 拼出（或复用）跟他的私聊会话 id；
-        * 直接写成 ``xxx:FriendMessage:12345`` 的完整会话 id。
-
-        拼出来的私聊**可能没配过**（``is_enabled`` 假），所以发送那一步会走
-        ad-hoc 分支，失败时记成她下一轮的一次性旁白（:meth:`_note_failed_dm`）。
-
-        ``here``：**这一轮她实际在说话的那个会话**（``outcome.home()``）。留空时
-        退回 ``state.session_id``。这个区分是真机 bug（2026-10-28）：她的状态住在
-        组的主页会话（本机是私聊）里，群里的回合 ``state.session_id`` 仍然是私聊，
-        于是下面第 ③ 步「只有当下的对话发生在群里，才按群成员认落点」直接判成
-        "现在在私聊"，把 ``群 236074560「…」`` 这种她自己抄的落点全判成不存在——
-        一条想说给群的话被丢掉，日志写"那儿不在她能说话的地方里"，而那个群其实
-        就在她的会话组里。
-        """
-
-        text = " ".join(str(value or "").split()).strip()
-        if not text:
-            return fallback
-        # ① 完整会话 id（"Nickname:FriendMessage:123"）：最明确的说法，先认它
-        if ":" in text and "message:" in text.lower():
-            candidate = text.split()[0]
-            if self.session_ref_matches(candidate, text):
-                self._adopt_private_target(candidate, state, here)
-                return candidate
-        # ①.5 她可能只抄了会话号那一截（"webchat!astrbot!vwgroup"），没带类型段：
-        # 先在已启用的会话里按"会话 id 的任一写法"认一遍，认到唯一一个就它。
-        # 不先认这一下，这种写法会掉进下面"按人名找"分支——真机上一次
-        # "去群里说晚安"因此对上了姓"astrbot"的通讯录条目（2026-10-22，用户 m14293）。
-        #
-        # 纯号码先说"人"（用户 m00001 需求 D）：号码和某个群号撞上时，先把这句话
-        # 当成"跟这个人私聊"，群只是兜底——不然一句私聊会被同号群截走。
-        numeric = text.isdigit()
-        if numeric:
-            handled, person_target = self._resolve_person_target(state, text, here=here)
-            if handled:
-                return person_target or fallback
-        if "!" in text or ":" in text:
-            id_hits = [
-                str(session_id)
-                for session_id in self.enabled_session_ids()
-                if self.session_ref_matches(str(session_id), text)
-            ]
-            if len(set(id_hits)) == 1:
-                return id_hits[0]
-        # ② 通讯录里的人：**排在群前面**。"私聊一下 yuki" 里出现的是人；
-        #    以前先匹群成员，号码刚好撞上某个群时就会把话发到群里（2026-10-20 实机）。
-        if not numeric:
-            handled, person_target = self._resolve_person_target(state, text, here=here)
-            if handled:
-                return person_target or fallback
-        # ②.5 明说了"私聊/单独/悄悄"却没认到人：**不许**再往下走群成员兜底。
-        # 用户 m10819 实机：`send_to: "私聊 2692047521"` 认不出人 → ③ 拿
-        # 当前群当 fallback，一句私话直接发进群里。宁可这句不说（返回空，
-        # 调用方 `_speech_target` 会记一条"落点没对上"），也不能发错人。
-        if _PRIVATE_INTENT_RE.search(str(value or "")):
-            # 还是先把「私聊 <号码>」这种**已配好的私聊会话**认出来：号码对上的是
-            # 会话而不是人时，上面那两步都不认（通讯录里没这个人），可这句话本身
-            # 是完全能实现的。只在私聊里找，绝不接受群。
-            private_hits = [
-                str(session_id)
-                for session_id in self.enabled_session_ids()
-                if not self.chat_is_group(str(session_id))
-                and self.session_ref_matches(str(session_id), text)
-            ]
-            if len(set(private_hits)) == 1:
-                self._adopt_private_target(private_hits[0], state, here)
-                return private_hits[0]
-            self._log(
-                "warning",
-                f"[virtual_world] 落点「{text}」说了要私聊，但没认出是谁，这句没说",
-            )
-            return ""
-        # ③ 会话组成员（群 / 已配好的私聊）：名字、备注、群名。
-        #    只有"人就在群里"才走（用户 m00001 需求 C）：私聊里没有"当着大家说"这回事，
-        #    拿群成员兜底只会把一句私下的话发进群。未登记的落点也先按 umo 判一下类型，
-        #    别把 ad-hoc 私聊当成群（chat_is_group 对没配置的会话默认 True）。
-        # 只要**这一轮的会话**或者**她的状态所在的会话**里有一个是群，就按群成员
-        # 认落点：状态住在组的主页（可能是私聊），而这一轮常在另一个群/私聊里说话，
-        # 两边都要看——只看状态会把"私聊里答应去群里说一句"判掉（2026-10-28 回归）。
-        places = [
-            str(item) for item in (here, state.session_id) if str(item or "").strip()
-        ]
-        # 她当面说「去群里说」时，那个群不一定是这一轮所在的群：可能整个组里只有
-        # 私聊在说话，群只是同组的另一个成员（2026-10-29 实机：私聊里让她去
-        # 「236074560」喊人，日志写"那儿不在她能说话的地方里"，可那个群明明在她的
-        # 会话组里）。所以"能说话的地方"要按**会话组**算，而不是只看这一轮的会话。
-        group_places: list[str] = []
-        for place in places:
-            if self.chat_is_group(place) and self.umo_kind(place) != "私聊":
-                group_places.append(place)
-        # 同组的其它群只按**这一轮说话的会话**算：没传 ``here`` 时保持老规矩
-        # （不许凭一个号码把私聊里的话发进群），避免落点被组里的群悄悄截走。
-        for sibling in self.member_sessions(here) if here else []:
-            if (
-                self.chat_is_group(sibling)
-                and self.umo_kind(sibling) != "私聊"
-                and sibling not in group_places
-            ):
-                group_places.append(sibling)
-        if not group_places:
-            return fallback
-        for group_place in group_places:
-            group = self.group_of(group_place)
-            members = (
-                [str(item) for item in (group.sessions or [])]
-                if group
-                else [group_place]
-            )
-            for session_id in members:
-                if not self.is_enabled(session_id):
-                    continue
-                if self.session_ref_matches(session_id, text):
-                    return str(session_id)
-        return fallback
-
-    def _shared_group(self, target: str, place: str) -> str:
-        """``target`` 这个私聊 umo 与 ``place`` 这个会话的**共同群**群号（没有就空）。
-
-        平台必须一致：把 A 平台的群号塞给 B 平台的私聊 umo，发出去的不是错人就是
-        被风控丢掉，比"发不出去"更难查。
-        """
-
-        target_platform = str(target or "").split(":", 1)[0].strip().lower()
-        place_platform = str(place or "").split(":", 1)[0].strip().lower()
-        if not target_platform or target_platform != place_platform:
-            return ""
-        return str(self.group_hint(place) or "")
-
-    def _adopt_private_target(self, session_id: str, state: WorldState, here: str = "") -> None:
-        """她直接写了一个私聊 umo 时，补上"人在哪个群"（群临时会话要用）。
-
-        模型/她自己常常直接写全 ``mika:FriendMessage:997017474``：这条 umo 不在
-        会话表里、也不经过"认人"那一步，于是 ``_person_hints`` 里没有群号 →
-        ``unreachable_reason`` 判成"没加好友、也没有共同群"，可这一轮她明明就在
-        那个共同群里说话（2026-10-28 实机）。这里把这一轮的群号记上。
-        """
-
-        target = str(session_id or "").strip()
-        if not target or self.umo_kind(target) != "私聊":
-            return
-        hint = self._person_hints.get(target) or {}
-        if str(hint.get("group_id") or "").strip():
-            return
-        place = str(here or "") or str(getattr(state, "session_id", "") or "")
-        group_id = self._shared_group(target, place)
-        uid = str(target).split(":")[-1]
-        groups = self.common_groups(place, uid) if place else []
-        if not group_id and not groups:
-            return
-        self._remember_person_hint(
-            target, user_id=uid, group_id=group_id, groups=groups
-        )
-
-    def _resolve_person_target(
-        self, state: WorldState, text: str, *, here: str = ""
-    ) -> tuple[bool, str]:
-        """②：通讯录里认到人 → ``(True, 私聊 umo)``；认不到 → ``(False, "")``。
-
-        并列认不清时返回 ``(True, "")``——"别赌"，留在原地（调用方用 fallback），
-        别再往下走群成员匹配，否则一句私聊会落进群里。
-        """
-
-        place = str(here or "") or str(getattr(state, "session_id", "") or "")
-        match, ties = self._match_person(state, text, here=place)
-        if match is None or not self.dm_enabled():
-            return False, ""
-        if ties:
-            self._log(
-                "warning",
-                f"[virtual_world] 落点「{text}」对上了不止一个人（"
-                + "、".join(sorted({str(item.get("name") or item.get("user_id")) for item in ties}))
-                + "），这次不发",
-            )
-            return True, ""
-        group_id = str(match.get("group_id") or "").strip()
-        if group_id and str(match["session_id"]).split(":", 1)[0] != str(place).split(":", 1)[0]:
-            group_id = ""
-            # 通讯录是按"状态所在会话"算群号的：状态住在组主页（本机是私聊）时那行
-            # 的 group_id 恒为空 → 群临时会话这条路永远走不到（2026-10-28 实机：
-            # 她在群里说要私聊某个人，被判成"没加好友也没有共同群"）。这一轮在哪
-            # 儿说话，就以那儿的群号为共同群。
-            group_id = self._shared_group(str(match["session_id"]), place)
-        self._remember_person_hint(
-            str(match["session_id"]),
-            user_id=str(match.get("user_id") or ""),
-            group_id=group_id,
-        )
-        return True, str(match["session_id"])
-
-    def _match_person(
-        self, state: WorldState, text: str, *, here: str = ""
-    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-        """在通讯录里找这句话说的是谁（名字/备注/号码，容忍空格与符号）。
-
-        返回 ``(命中的人, 并列命中的人)``：并列非空表示"不止一个人对得上"，
-        调用方应该放弃（宁可留在原会话，也别把私聊发给另一个人）。
-        """
-
-        lowered = " ".join(str(text or "").split()).lower()
-        squashed = _squash_name(lowered)
-        if not lowered:
-            return None, []
-        best: dict[str, Any] | None = None
-        best_score = 0
-        ties: list[dict[str, Any]] = []
-        for person in self.known_people(here or state.session_id):
-            uid = str(person.get("user_id") or "")
-            # 名字有好几个：现在的、改过的（``aliases``）、号码本身（2026-10-22）
-            names = [str(person.get("name") or "")]
-            names.extend(str(item or "") for item in (person.get("aliases") or ()))
-            score = 0
-            if lowered == uid:
-                score = 100
-            elif uid and _MENTION_NUMBER_RE.search(lowered) and uid in _MENTION_NUMBER_RE.findall(lowered):
-                # 号码和"私聊/单独"这类词混在一句里（用户 m10819 实机：
-                # `send_to: "私聊 2692047521"` 认不出人，就掉到群成员兜底，
-                # 一句私话发进了群）。号码单独成词、且就是这个人，按人认。
-                score = 95
-            else:
-                for name in names:
-                    plain = name.lower().strip()
-                    folded = _squash_name(name)
-                    if not plain:
-                        continue
-                    if lowered == plain:
-                        score = max(score, 90)
-                    elif len(plain) >= 2 and plain in lowered:
-                        score = max(score, 80)
-                    elif len(squashed) >= 2 and squashed == folded:
-                        score = max(score, 75)
-                    elif (
-                        len(squashed) >= 3
-                        and len(folded) >= 3
-                        and (squashed in folded or folded in squashed)
-                    ):
-                        score = max(score, 60)
-            if not score:
-                continue
-            if score > best_score:
-                best, best_score, ties = person, score, []
-            elif score == best_score and best is not None:
-                if str(best.get("user_id")) != uid:
-                    ties.append(person)
-        if best is None:
-            return None, []
-        return best, ties
-
-    def group_hint(self, session_id: str) -> str:
-        """这个会话所属的群号（拿不到就空串）。
-
-        画像按"组代表会话"存，所以先看**画像的 key**；但群会话映射到代表会话
-        （通常是一个私聊）以后 key 里就没有群号了（2026-10-22 修：在群里让她去私聊
-        一个没加好友的人，群号一直是空的，临时会话那条路永远走不到）。因此先认
-        ``session_id`` 自己的 ``platform:GroupMessage:12345``，认不出再看 key。
-        别的平台（webchat 之类）宁可返回空：宁可退回普通私聊，也不要拿错数字去发
-        临时会话。
-        """
-
-        def parts_of(candidate: str) -> tuple[str, str]:
-            pieces = str(candidate or "").split(":")
-            platform = pieces[0].strip().lower() if pieces else ""
-            group = pieces[-1].strip() if len(pieces) >= 3 else ""
-            if not group.isdigit() or "group" not in pieces[1].lower():
-                group = ""
-            return platform, group
-
-        key = self._profile_key(session_id)
-        profile_platform, profile_group = parts_of(key)
-        session_platform, session_group = parts_of(session_id)
-        if key and profile_platform and session_platform and profile_platform != session_platform:
-            # 画像是在别的平台（webchat）的群里建的：拿这个平台的群号去发临时会话
-            # 会发给错的人，宁可退回普通私聊（2026-10-22）
-            return ""
-        if profile_group and (not session_platform or profile_platform == session_platform):
-            return profile_group
-        return session_group
-
-    def _prime_person_hint(self, session_id: str, target: str) -> None:
-        """发出去之前，把"这个私聊是谁、在哪些共同群"补给 messenger。
-
-        2026-10-29 实机：`mika:FriendMessage:997017474` 走到发送端时 messenger 手里
-        一没 QQ 号二没群号，于是 `_temp_session_call()` 直接返回 None，"从共同群发
-        临时会话"这条路根本没被尝试，最后只剩一次普通私聊、被平台静默丢掉。
-        群的证据其实在人物档案里（那个号在群里说过话），所以这里用 `common_groups`
-        补齐；补不到就保持原样，不影响普通私聊。
-        """
-
-        text = str(target or "")
-        if "FriendMessage" not in text:
-            return
-        uid = text.rsplit(":", 1)[-1].strip()
-        if not uid.isdigit():
-            return
-        groups: list[str] = []
-        try:
-            groups = [str(item) for item in (self.common_groups(session_id, uid) or []) if item]
-        except Exception as exc:  # noqa: BLE001 - 查不到就按没有共同群处理
-            self._log("debug", f"共同群没查到：{exc}")
-            return
-        if not groups:
-            return
-        known = list((self._person_hints.get(text) or {}).get("groups") or [])
-        merged = list(dict.fromkeys([*known, *groups]))
-        self._remember_person_hint(text, user_id=uid, groups=merged)
-
-    def _profile_key(self, session_id: str) -> str:
-        """画像存在哪个 key 下（拿不到就当原样）。"""
-
-        try:
-            return str(self.profiles.group_key(session_id) or "")
-        except Exception:
-            return ""
-
-    def _remember_person_hint(
-        self,
-        session_id: str,
-        *,
-        user_id: Any = "",
-        group_id: Any = "",
-        groups: Any = None,
-    ) -> None:
-        """记住"这个私聊会话是哪个人、在哪个群见过他"（发给 messenger 用）。"""
-
-        target = str(session_id or "").strip()
-        uid = str(user_id or "").strip()
-        if not target or not uid:
-            return
-        gid = str(group_id or "").strip()
-        candidates: list[str] = []
-        for item in list(groups or ()):
-            text = str(item or "").strip()
-            if text and text not in candidates:
-                candidates.append(text)
-        if gid and gid not in candidates:
-            candidates.insert(0, gid)
-        hint = {"user_id": uid}
-        if gid:
-            hint["group_id"] = gid
-        if candidates:
-            hint["groups"] = candidates
-        self._person_hints[target] = hint
-        note = getattr(self.messenger, "note_person_hint", None)
-        if callable(note):
-            try:
-                note(target, user_id=uid, group_id=gid, groups=candidates)
-            except Exception as exc:
-                self._log("debug", f"私聊落点提示没记上：{exc}")
-
-    def dm_enabled(self) -> bool:
-        """能不能主动私聊"没配过的地方"（用户 m30450：默认能，配错了会在原会话说一声）。"""
-
-        config = getattr(self.world, "profile", None)
-        return bool(getattr(config, "dm_send_enabled", True))
-
-    def unreachable_reason(self, target: str) -> str:
-        """这个落点是不是"根本发不出去"——没加好友、也没有共同群。
-
-        线上那回：``say`` 的 send_to 指到一个人，拼出 ad-hoc 私聊 umo
-        ``snowluma:FriendMessage:997017474``，它没登记在 sessions.json，也没有共同群，
-        QQ 那边静默丢掉，时间线却照常写成"发过了"。这里提前判掉，把原因交给上层写进补话。
-        有 group_id 的不算——群临时会话还发得出去。
-        """
-
-        session_id = str(target or "")
-        if not session_id or self.session_config(session_id) is not None:
-            return ""
-        if self.umo_kind(session_id) != "私聊":
-            return ""
-        for hint in (self._person_hints.get(session_id) or {}, self._messenger_hint(session_id)):
-            if str(hint.get("group_id") or "").strip():
-                return ""
-            if list(hint.get("groups") or ()):
-                return ""
-        # 2026-10-29 实机定因：她私聊 `yuki` 那次的提示里根本没有 groups——因为
-        # 这条 umo 是在私聊里解析出来的，而"共同群"的证据一直躺在人物档案里
-        # （Yuki 天天在那个群里说话）。只看内存提示就断言"没有共同群"，等于把
-        # 通讯录里明明白白的关系丢掉。这里补一问：档案里记过的群也算共同群。
-        uid = session_id.split(":")[-1].strip()
-        if uid:
-            try:
-                if self.common_groups(session_id, uid):
-                    return ""
-            except Exception:  # noqa: BLE001 - 查档案失败不该把这一句判死
-                pass
-        return "没加好友、也没有共同群，发不过去"
-
-    def _can_try_anyway(self, target: str) -> bool:
-        """判成"发不出去"之后，还值不值得真去试一次。
-
-        用户 2026-10-29：她私聊 `yuki` 时日志写"没加好友、也没有共同群"，可那是个
-        真实存在过的私聊会话。区别在于——**问不到**好友名单，不等于不是好友。
-        这里只在"确实有证据发不出去"时才拦：有 user_id 提示、且平台那边连尝试
-        都做不到（没有 send_text 能力）才不试。其余交给发送端拿真回执。
-        """
-
-        messenger = self.messenger
-        if getattr(messenger, "send_text", None) is None:
-            return False
-        hint = self._messenger_hint(target) or (self._person_hints.get(target) or {})
-        return bool(str(hint.get("user_id") or "").strip()) or not hint
-
-    def _messenger_hint(self, session_id: str) -> dict[str, Any]:
-        """messenger 那边记的落点提示（``{user_id, group_id?, groups?}``）。"""
-
-        lookup = getattr(self.messenger, "person_hint", None)
-        if not callable(lookup):
-            return {}
-        try:
-            value = lookup(session_id)
-        except Exception:
-            return {}
-        return value if isinstance(value, dict) else {}
-
-    def _miss_target_names(self, targets: Any, state: Any = None) -> str:
-        """投递失败的那几个落点怎么称呼（名字优先，没名字就说号码，实在没有才「那边」）。"""
-
-        names: list[str] = []
-        for target in list(targets or []):
-            session_id = str(target or "")
-            if not session_id:
-                continue
-            name = ""
-            try:
-                name = " ".join(str(self.session_display_name(session_id, state) or "").split())
-            except Exception:
-                name = ""
-            if not name:
-                # 没登记也没备注的 ad-hoc 私聊（线上那回的 ``…:FriendMessage:997017474``）：
-                # 至少把号码说出来，别让时间线里只剩"那边"（用户 m00001）。
-                tail = session_id.split(":")[-1].strip()
-                name = tail if tail and tail != session_id else ""
-            names.append(name or "那边")
-        return "、".join(dict.fromkeys(names)) or "那边"
-
-    def delivery_failed_note(
-        self, targets: Any, *, state: Any = None, reason: str = ""
-    ) -> str:
-        """投递失败时那句「话没发出去」的老文案（只内部用，不再直接发出去）。
-
-        口径保留"刚才想跟 X 单独说两句……没发出去"，后面接**真实原因**；
-        不知道具体原因时才退回"那边现在发不出去"。
-
-        用户 m00001 之后，这句不再当消息发——它太像系统回执。给她看的是
-        :meth:`delivery_miss_hint` 那句旁白；这里只留给事件记录 / 排查时对文案。
-        """
-
-        who = self._miss_target_names(targets, state)
-        why = " ".join(str(reason or "").split()) or "那边现在发不出去"
-        line = f"刚才想跟{who}单独说两句，话没发出去（{why}）。"
-        if len(line) > 120:
-            line = line[:118] + "…"
-        return line
-
-    def _spoken_reason(self, reason: str) -> str:
-        """把「没加好友、也没有共同群，发不过去」收成口语片段「没加好友，也没有共同群」。"""
-
-        why = " ".join(str(reason or "").split())
-        for tail in ("，发不过去", ",发不过去", "发不过去"):
-            if why.endswith(tail):
-                why = why[: -len(tail)]
-        why = why.strip().strip("，,。；;、").replace("、", "，")
-        # 平台的原始说法可能很长（适配器报错），旁白里留前 60 字就够
-        why = why[:60]
-        return why or "没加好友，也没有共同群"
-
-    def delivery_miss_hint(
-        self, targets: Any, *, state: Any = None, reason: str = ""
-    ) -> str:
-        """投递失败改成**给她看的处境说明**，不是让她照抄的回执（用户 m00001）。
-
-        「刚才想跟 997017474 单独说两句，话没发出去（没加好友、也没有共同群，
-        发不过去）。」——用户截图说这句太像系统自动回执。改成旁白：说清发生了什么，
-        提不提、怎么说由她自己决定。下一轮回复由 :meth:`_take_delivery_miss_note`
-        注入一次就清。
-        """
-
-        who = self._miss_target_names(targets, state)
-        return (
-            f"你刚才想单独跟 {who} 说一句，没发出去——{self._spoken_reason(reason)}。"
-            "想不想提，你自己决定。"
-        )
-
-    async def note_delivery_miss(self, session_id: str, hint: str) -> bool:
-        """把「刚才那句话没送到」记成她下一轮的一次性旁白（注入即清，见 ``_take_delivery_miss_note``）。"""
-
-        text = " ".join(str(hint or "").split())
-        if not str(session_id or "") or not text:
-            return False
-        async with self.session_state(session_id) as state:
-            state.delivery_miss_note = text
-            state.delivery_miss_at = self._now()
-        return True
-
-    def _take_delivery_miss_note(self, state: Any) -> str:
-        """取走那条旁白：**只出现一次**，超过 ``DELIVERY_MISS_TTL`` 没用到就丢掉。"""
-
-        note = str(getattr(state, "delivery_miss_note", "") or "").strip()
-        if not note:
-            return ""
-        at = float(getattr(state, "delivery_miss_at", 0.0) or 0.0)
-        # 取走即清：不管这次用不用，都不能留到下一轮（同一件事说两遍最像机器人）
-        state.delivery_miss_note = ""
-        state.delivery_miss_at = 0.0
-        if at and self._now() - at > DELIVERY_MISS_TTL:
-            return ""
-        return note
-
-    async def dm_quota_left(self, now: float = 0.0) -> int:
-        """最近 24 小时还能主动私聊几个"没配过的地方"（用户 m30450）。
-
-        配的是 ``world.profile.dm_daily_max``（默认 3，0 = 一次都不许）。用滚动
-        24 小时而不是"今天"：世界时钟会被压缩，墙上时间的"一天"才是用户体感。
-        """
-
-        try:
-            limit = int(getattr(self.world.profile, "dm_daily_max", 3) or 0)
-        except Exception:
-            limit = 3
-        if limit <= 0:
-            return 0
-        stamp = float(now or self._now())
-        try:
-            used = await self.db.call(
-                "count_events_since", event_type="dm_send", since=stamp - 86400.0
-            )
-        except Exception as exc:
-            self._log("debug", f"私聊配额数不出来，按没发过算：{exc}")
-            used = 0
-        return max(0, limit - int(used or 0))
-
-    async def _record_dm_send(self, state: WorldState, target: str, *, count: int = 1) -> None:
-        """记一条"主动私聊真的发出去了"（配额的唯一凭据，见 :meth:`dm_quota_left`）。"""
-
-        await self._log_event(
-            state,
-            "dm_send",
-            {"target": str(target), "count": int(count or 1)},
-            target=str(target),
-        )
-
-    def dm_session_id(
-        self, user_id: Any, *, template: str = "", session_id: str = ""
-    ) -> str:
-        """按当前平台的写法拼出"跟某个人的私聊"会话 id（用户 m30450 第 2 条）。
-
-        以前她只能对"会话组里已经配好的"地方说话——没私聊过的好友永远是黑区。
-        这里用平台前缀 + 对方的 user_id 直接拼：``mika:FriendMessage:<user_id>``。
-        拼出来的会话**不在配置里**（``is_enabled`` 为假），所以发送走 ad-hoc 那条
-        路：成不成都试一次，失败会记成她下一轮的一次性旁白（见 :meth:`_note_failed_dm`）。
-
-        ``template`` 可以覆盖拼法（例如某些平台是 ``PrivateMessage``）。
-        **平台取"当前说话的地方"**（2026-10-22 修）：以前取第一个已配置会话的前缀，
-        同时挂了 webchat 和 QQ 时，在 QQ 群里想私聊谁也会拼成 ``webchat:…``，永远发不出去。
-        """
-
-        uid = str(user_id or "").strip()
-        if not uid:
-            return ""
-        shape = " ".join(str(template or "").split())
-        if not shape:
-            # 没显式传就用世界配置里的模板（页面「私聊」卡可改）
-            try:
-                shape = " ".join(str(self.world.profile.dm_session_template or "").split())
-            except Exception:
-                shape = ""
-        if "{user}" in shape or "{user_id}" in shape:
-            return shape.replace("{user_id}", uid).replace("{user}", uid)
-        platform = str(session_id or "").split(":", 1)[0].strip()
-        if not platform or platform == str(session_id or ""):
-            platform = ""
-            for enabled in self.enabled_session_ids() or ():
-                platform = str(enabled).split(":", 1)[0]
-                if platform:
-                    break
-        platform = platform or "aiocqhttp"
-        return f"{platform}:FriendMessage:{uid}"
-
-    def common_groups(self, session_id: str, user_id: Any) -> list[str]:
-        """她跟这个人在哪些群里出现过（群会话 id，最近的在前；没有就空）。
-
-        群临时会话只能"从某个共同群"发起；群主把临时会话关掉时这条路会失败，
-        所以要备着别的群（用户 2026-10-28）。来源：画像按 (群, 用户) 存，他每在一个群
-        说过话就有一行 ``cards``——那些 session 就是共同群。
-        """
-
-        uid = str(user_id or "")
-        if not uid:
-            return []
-        platform = str(session_id or "").split(":", 1)[0].strip().lower()
-        ordered: list[str] = []
-        try:
-            cards = self.profiles.cards_across_groups(uid) or {}
-        except Exception:
-            cards = {}
-        # 群临时会话的 ``group_id`` 只要群号（不是会话 umo）：两处来源都要拆出数字
-        for raw in [session_id, *cards]:
-            text = str(raw or "")
-            pieces = text.split(":")
-            if len(pieces) < 3 or "group" not in pieces[1].lower():
-                continue
-            if platform and pieces[0].strip().lower() != platform:
-                continue
-            gid = pieces[-1].strip()
-            if gid and gid not in ordered:
-                ordered.append(gid)
-        return ordered[:6]
-
-    def known_people(self, session_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
-        """她说得上话的人（通讯录）：``[{user_id, name, session_id}]``。
-
-        只取"有过往来"的画像。**名字的字段名要对**（2026-10-22 用户报障）：画像里
-        存的是 ``qq_name`` / ``names``（见 :meth:`ProfileStore.touch`）和这个群的
-        ``cards``；以前这里读 ``card/nickname/name`` 三个不存在的键，通讯录里每个人
-        都是一串号码——她看到名字想私聊，落点解析不出来，那句话就被丢掉，用户看到的
-        是"她根本没去私聊"。``aliases`` 留给匹配（改过名的人也得认得出）。
-        """
-
-        rows: list[dict[str, Any]] = []
-        try:
-            people = self.profiles.list_people(session_id, limit=limit)
-        except Exception:
-            return []
-        template = str(getattr(self.world.profile, "dm_session_template", "") or "")
-        for row in people or ():
-            item = dict(row or {})
-            uid = str(item.get("user_id") or "").strip()
-            if not uid:
-                continue
-            # 画像行是 ``{user_id, payload: {...}}``（db._profile_row），名字都在 payload 里；
-            # 单元测试给的是扁平字典。两处都读，别只认一种（2026-10-22）。
-            payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
-            views = [item, payload]
-
-            def pick(key: str) -> Any:
-                for view in views:
-                    value = view.get(key)
-                    if value:
-                        return value
-                return None
-
-            cards = pick("cards") or {}
-            name = ""
-            if isinstance(cards, dict):
-                name = " ".join(str(cards.get(str(session_id)) or "").split())
-            aliases: list[str] = []
-            for raw in list(pick("names") or ())[-8:]:
-                text = " ".join(str(raw or "").split())
-                if text and text not in aliases:
-                    aliases.append(text)
-            for key in ("qq_name", "nickname", "card", "name"):
-                text = " ".join(str(pick(key) or "").split())
-                if text and text not in aliases:
-                    aliases.append(text)
-            if not name and aliases:
-                name = aliases[0]
-            # 先试着找"已经配好的私聊"，找不到再按平台拼
-            existing = next(
-                (
-                    sid
-                    for sid in self.enabled_session_ids()
-                    if str(sid).split(":")[-1] == uid
-                    and str(sid).split(":")[1:2] in (["FriendMessage"], ["PrivateMessage"])
-                ),
-                "",
-            )
-            rows.append(
-                {
-                    "user_id": uid,
-                    "name": name[:20] or uid,
-                    "aliases": aliases,
-                    "session_id": existing
-                    or self.dm_session_id(uid, template=template, session_id=session_id),
-                    # 群临时会话要"人在哪个群"：先给当前会话的群号（最快），
-                    # 再把**他出现过的其他群**按最近顺序带上——用户在群临时会话被
-                    # 群主关掉时，要能换一个共同群再试。
-                    "group_id": self.group_hint(session_id),
-                    "groups": self.common_groups(session_id, uid),
-                }
-            )
-        return rows
-
-    def session_ref_matches(self, session_id: str, text: str) -> bool:
-        """她写的一串字能不能指到这个会话（会话 id / 号码 / 备注 / 群名）。"""
-
-        lowered = " ".join(str(text or "").split()).lower()
-        if not lowered:
-            return False
-        number = str(session_id).split(":")[-1]
-        names = [self.session_note(session_id), self.session_group_name(session_id)]
-        # 纯号码只认**相等**（用户 m00001 需求 C）：以前用子串包含，"997017474" in
-        # "1997017474" 会把一个八竿子打不着的会话认成落点——号码是身份，不是关键词。
-        exact_only = lowered.isdigit()
-        for candidate in [session_id, number, *names]:
-            if not candidate:
-                continue
-            ref = str(candidate).lower()
-            if ref == lowered or (not exact_only and ref in lowered):
-                return True
-        return False
-
-    def resolve_session_refs(
-        self, values: Any, *, session_id: str = ""
-    ) -> list[str]:
-        """把一组"落点"说法换成会话 id / 会话组 id（日程用）。"""
-
-        refs = [str(session_id)] if session_id else list(self.enabled_session_ids())
-        picked: list[str] = []
-        for raw_value in list(values or []):
-            text = " ".join(str(raw_value or "").split())
-            if not text:
-                continue
-            if self.group_by_id(text) is not None:
-                if text not in picked:
-                    picked.append(text)
-                continue
-            for ref in refs:
-                group = self.group_of(ref)
-                members = (
-                    [str(item) for item in (group.sessions or [])]
-                    if group
-                    else [str(ref)]
-                )
-                hit = next(
-                    (item for item in members if self.session_ref_matches(item, text)),
-                    "",
-                )
-                if hit and hit not in picked:
-                    picked.append(hit)
-                if hit:
-                    break
-        return picked
-
-    def default_node_id(self) -> str:
-        return self.world.default_node_id()
-
-    def node(self, node_id: str) -> NodeDef | None:
-        return self.world.node_map().get(node_id)
-
-    # ================= 状态存取 =================
-
-    def lock(self, session_id: str) -> asyncio.Lock:
-        lock = self._locks.get(session_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._locks[session_id] = lock
-        return lock
-
-    def is_busy(self, session_id: str) -> bool:
-        """她现在是不是正忙（有人在跑这个会话的动作/检索/模型调用）。
-
-        只看会话锁，**不排队**：编辑器点「推进 tick」时用它做前置判断——
-        忙着就直接跳过这一次，免得排队到动作结束后一口气推进好几个 tick。
-        """
-
-        # 锁挂在组代表会话上：按成员会话来问也要落到同一把锁
-        lock = self._locks.get(self.state_key(session_id))
-        if lock is not None and lock.locked():
-            return True
-        # 慢工具 / 慢模型会把锁让出去（见 state_lock_yielded）：让出去的那段时间锁是空的，
-        # 可她还在这件事里——那也算忙（不然「推进 tick」会在她动作做到一半时插进来）。
-        return self.action_busy(session_id)
-
-    async def set_chat_summary(
-        self, session_id: str, target_session: str, text: str
-    ) -> dict[str, Any]:
-        """手改一份"更早聊过的"摘要（用户 m11096 第 12 条：可查、也要可改）。
-
-        ``text`` 为空就是删掉这一份——她之后就当这段没聊过。
-        """
-
-        state = await self.load_state(session_id, cold_start=False)
-        summaries = {
-            str(key): dict(info)
-            for key, info in dict(state.chat_summaries or {}).items()
-            if isinstance(info, dict)
-        }
-        key = str(target_session or session_id)
-        clean = str(text or "").strip()
-        if clean:
-            summaries[key] = {"text": clean, "at": self._now()}
-        else:
-            summaries.pop(key, None)
-        state.chat_summaries = summaries
-        await self.save_state(state)
-        self._log("info", f"摘要已改：{self.session_label(key, state)}{'（已清空）' if not clean else ''}")
-        return {"ok": True, "session": key, "text": clean, "count": len(summaries)}
-
-    async def load_state(self, session_id: str, *, cold_start: bool = True) -> WorldState:
-        # 分过组的会话共用组代表会话的那一份：别的地方按成员会话来读时
-        # 也要落到同一份上，不然会读到一份空壳。
-        key = self.state_key(session_id)
-        payload = await self.db.call("get_state", key)
-        if payload is None:
-            adopted = await self._adopt_group_state(key)
-            if adopted is not None:
-                return adopted
-            return await self._cold_start(key) if cold_start else self._default_state(key)
-        return WorldState.from_payload(payload, key)
-
-    async def _adopt_group_state(self, key: str) -> WorldState | None:
-        """刚把几个会话编成一组时，接过她原来那份状态。
-
-        老数据是每个会话各存一份；合成一个她以后只认组代表那一份。
-        代表名下还没有状态时，就挑组里"活得最久"的那份接着用，
-        免得她一下回到刚出生、位置和数值全清零。
-        """
-
-        group = self.group_of(key)
-        if group is None:
-            return None
-        best: WorldState | None = None
-        for member in group.sessions or []:
-            session_id = str(member)
-            if session_id == str(key):
-                continue
-            try:
-                payload = await self.db.call("get_state", session_id)
-            except Exception:
-                continue
-            if payload is None:
-                continue
-            state = WorldState.from_payload(payload, key)
-            if best is None or int(state.world_time) > int(best.world_time):
-                best = state
-        return best
-
-    def _default_state(self, session_id: str) -> WorldState:
-        defaults = self.world.default_state
-        session = self.session_config(session_id)
-        node_id = (
-            session.cold_start_node
-            if session and session.cold_start_node in self.world.node_map()
-            else self.default_node_id()
-        )
-        state = WorldState(
-            session_id=session_id,
-            node_id=node_id,
-            mood=defaults.mood,
-            energy=defaults.energy,
-            loneliness=defaults.loneliness,
-            curiosity=defaults.curiosity,
-            affect=defaults.affect,
-            boredom=defaults.boredom,
-            desire=defaults.desire,
-            abilities=dict(self.world.abilities.initial),
-            node_since=self._now(),
-        )
-        state.clamp()
-        return state
-
-    async def _cold_start(self, session_id: str) -> WorldState:
-        """冷启动：生成初始状态与预设记忆。"""
-
-        state = self._default_state(session_id)
-        session = self.session_config(session_id)
-        mode: ColdStartMode = session.cold_start_mode if session else "awakening"
-        if mode == "awakening":
-            state.state = STATE_AWAKENING
-        elif mode == "silent":
-            state.state = STATE_IDLE
-        else:
-            state.state = STATE_AWAKENING
-        state.cold_start_done = False
-        state.add_event("cold_start", {"mode": mode, "node": state.node_id})
-        await self._seed_preset_memories(state)
-        await self.save_state(state)
-        return state
-
-    async def _seed_preset_memories(self, state: WorldState) -> None:
-        persona_id = ""
-        for node in self.world.nodes:
-            for preset in node.preset_memories:
-                self.memory.remember(
-                    session_id=state.session_id,
-                    persona_id=persona_id,
-                    node_id=node.id,
-                    content=preset.content,
-                    memory_type=SCENE,
-                    emotion=preset.emotion,
-                    weight=preset.weight,
-                    scope=preset.scope,
-                    source="preset",
-                )
-
-    @staticmethod
-    def _immutable_plan_step(step: dict[str, Any]) -> dict[str, Any]:
-        """计划步骤里**由模型决定**的那部分（登记与比对只看这些）。
-
-        以前这里是 ``dict(step)``，把执行过程中我们自己写进去的记账也算进去了：
-        ``status``（被拦下的那一步）、选中的 ``session`` / ``send_to``、
-        ``locked_targets`` / ``broadcast_targets`` / ``plan_index``。于是**我们自己
-        一动它就"对不上"**，:meth:`_register_plan_executions` 抛
-        "registered plan execution payload changed"，连带把整轮的存盘掀掉——
-        线上表现就是：「自拍」没发出来、被打断的喂鸽子还挂在状态里（用户 m30124）。
-        """
-
-        return {
-            key: step[key]
-            for key in _PLAN_STEP_IDENTITY
-            if key in step
-        }
-
-    async def _register_plan_executions(self, plan: dict[str, Any] | None) -> None:
-        for step in (plan or {}).get('steps', []):
-            execution_id = str(step.get('generation_execution_id') or '')
-            phase_id = str(step.get('generation_phase_id') or '')
-            trusted = execution_id in getattr(self, '_trusted_plan_executions', set())
-            if not execution_id or (not phase_id and not trusted):
-                continue
-            key = f'plan-execution:{execution_id}'
-            existing = await self.db.call('kv_get', key)
-            payload = self._immutable_plan_step(step)
-            if existing is not None:
-                if (existing.get('phase_id') != phase_id
-                        or self._immutable_plan_step(existing.get('step', {})) != payload):
-                    raise ValueError('registered plan execution payload changed')
-                continue
-            await self.db.call('kv_set', key, {'phase_id': phase_id, 'step': payload,
-                'trusted_internal': trusted and not phase_id,
-                'config_version': hashlib.sha256(self.world.model_dump_json().encode()).hexdigest()})
-
-    async def save_state(self, state: WorldState) -> None:
-        state.updated_at = time.time()
-        state.clamp()
-        try:
-            await self._register_plan_executions(state.current_plan)
-        except ValueError as exc:
-            # 登记对不上，只该影响"这一步能不能续用生成身份"——那一步在消费时还会
-            # 再查一次，对不上就把它挡掉。**不能**让它把整轮的存盘一起掀掉：那样
-            # 她刚做的事全丢（状态回到上一版），看起来就是"做了却又没做"。
-            self._log("warning", f"计划执行登记对不上，这一次照常保存：{exc}")
-        try:
-            await self.db.call(
-                "save_state", state.session_id, state.to_payload(), state.updated_at
-            )
-        except Exception as exc:  # noqa: BLE001 - 写失败不许掀掉这一轮（磁盘满事故）
-            # 磁盘满 / 只读时 sqlite 会在这里抛。以前没有任何保护：异常一路冒到
-            # 消息钩子外面，整轮回复直接没了，用户只看到「她不理我」。
-            # 现在只记账 + WARN，状态继续留在内存里给这一轮用；**不交给主人格**
-            # （磁盘满不是"该让模型说话"的错误，混进回话只会让她说出莫名其妙的话）。
-            self._record_write_failure("save_state:world_state", exc)
-            return
-        # 落库成功才算一版：让出锁再回来时靠它判断"这中间有没有别人改过"。
-        self._state_versions[state.session_id] = (
-            self._state_versions.get(state.session_id, 0) + 1
-        )
-        # 这一轮存盘成功了 = 连续失败链断掉（"连续 ≥3 次"必须是真的连续）
-        self.write_health.record_success()
 
     @contextlib.asynccontextmanager
     async def session_state(self, session_id: str):
@@ -4840,27 +1378,6 @@ class VirtualWorldEngine:
             await self.save_state(state)
             if lock.locked():
                 lock.release()
-
-    def _buffer_dropped_chat(self) -> bool:
-        """被上限顶掉的群聊要不要先攒着等压缩（"直接丢弃"就没必要留）。"""
-
-        return str(getattr(self.world.context, "chat_overflow", "discard")) == "compress"
-
-    # ================= 慢调用让出世界状态锁 =================
-    #
-    # 世界状态锁要护住"读出来 -> 改 -> 写回去"这一整段，所以动作执行和模型调用以前
-    # 全都在锁里：她调一个慢工具（生图、查网页、拼指令）的十几秒里，整个世界（时钟、
-    # 数值、别的会话、网页上的「中断 / 推进」）都陪着她停着。
-    #
-    # 这里开一个口子：等慢调用前先把状态**落库**、**放开锁**，等完了再拿回来。放开的
-    # 这段时间别人照常推进；回来时如果状态已经被别人改过，就重新读一遍并进手里这份
-    # ——手里这份只用来"接着改"，不再是唯一的真相。
-    #
-    # 用它的地方必须守一条：**放开的那段里只等调用，不改状态**。回来是以库里的新状态
-    # 为准的（见 :meth:`_adopt_fresh_state`），那段里改的东西会被盖掉。
-    #
-    # 世界时钟那一拍（:meth:`_tick_session`）自己不让：它这一拍就会推进持续动作和计划，
-    # 让出去等于请别人同时做同一件事。
 
     @contextlib.asynccontextmanager
     async def state_lock_yielded(self, state: WorldState):
@@ -4914,42 +1431,6 @@ class VirtualWorldEngine:
                 state.buffer_dropped_chat = self._buffer_dropped_chat()
                 state.lock_version = self._state_versions.get(key, 0)
 
-    async def _reacquire_state_lock(self, lock: asyncio.Lock) -> None:
-        """把让出去的世界状态锁拿回来；自己正在被取消也要先拿回来再往外抛。"""
-
-        waiter = asyncio.ensure_future(lock.acquire())
-        cancelled: BaseException | None = None
-        while not waiter.done():
-            try:
-                await asyncio.shield(waiter)
-            except asyncio.CancelledError as exc:
-                # 取消先记下：锁没回到手里之前不能让它把这一路带走
-                cancelled = cancelled or exc
-        if waiter.cancelled():
-            raise asyncio.CancelledError()
-        if waiter.exception() is not None:
-            raise waiter.exception()  # type: ignore[misc]
-        if cancelled is not None:
-            raise cancelled
-
-    @staticmethod
-    def _adopt_fresh_state(state: WorldState, fresh: WorldState) -> None:
-        """把刚读出来的最新状态并进手里这一份（**对象不换**）。
-
-        为什么不干脆换成新的那份：外面还握着这个对象——动作队列里会拿
-        ``state.current_action`` 的引用做 ``is`` 比较，判断"这一步有没有起起来"。
-        换对象会让那些判断失效。所以逐字段抄，值一样的连对象都留着（列表、字典这些
-        同理：内容没变就不动它，别人手里的引用还指得着）。
-        """
-
-        for name in state.__dataclass_fields__:
-            if name == "session_id":
-                continue
-            new = getattr(fresh, name, None)
-            if getattr(state, name, None) == new:
-                continue
-            setattr(state, name, new)
-
     @contextlib.contextmanager
     def action_in_flight(self, session_id: str):
         """记下"这个会话正在跑动作"（同组的会话算同一个她，见 :meth:`state_key`）。"""
@@ -4965,4440 +1446,7 @@ class VirtualWorldEngine:
             else:
                 self._action_in_flight.pop(key, None)
 
-    def action_busy(self, session_id: str) -> bool:
-        """有没有人正在跑这个会话的动作（世界时钟那一拍据此让路）。"""
-
-        return int(self._action_in_flight.get(self.state_key(session_id), 0)) > 0
-
-    # ================= 取消通道（不拿世界状态锁） =================
-    #
-    # 网页上的「中断动作」原来只能等世界状态锁：慢工具 / 慢模型正握着锁的时候，
-    # 按钮就卡在"她正在忙，稍等一下再打断"——那其实是**等锁超时**，不是打断成功，
-    # 而她要等的那一刻也一样被堵着。这里开一条独立通道：点按钮先**立刻**记一条
-    # 取消请求（纯字典写，不 await），正在跑的动作在检查点读到它就停；等不动的
-    # 慢调用用 :meth:`_await_cancellable` 包住，被取消时马上放弃等待。
-    #
-    # 被放弃的只是"等待"：外部工具的真实副作用（真的拍了照、真的发了消息）是别的
-    # 插件在跑，停不了——所以这里只保证"她不再等它、也不再认它的结果"。
-
-    def request_cancel(self, session_id: str, *, reason: str = "") -> dict[str, Any]:
-        """请求取消这个会话正在跑的动作。**不拿锁**，立刻返回。"""
-
-        request = {
-            "at": time.time(),
-            "monotonic": time.monotonic(),
-            "reason": str(reason or "")[:60],
-        }
-        self._cancel_requests[self.state_key(session_id)] = request
-        return request
-
-    def cancel_requested(self, session_id: str) -> dict[str, Any] | None:
-        """还没被认领的取消请求（过了保鲜期的当作没有）。"""
-
-        request = self._cancel_requests.get(self.state_key(session_id))
-        if not request:
-            return None
-        if time.monotonic() - float(request.get("monotonic") or 0.0) > CANCEL_REQUEST_TTL_SECONDS:
-            return None
-        return request
-
-    def cancel_pending(self, session_id: str) -> bool:
-        """有没有还没被认领的取消请求（检查点判断用，**不消耗**它）。"""
-
-        return self.cancel_requested(session_id) is not None
-
-    def clear_cancel_request(self, session_id: str) -> None:
-        self._cancel_requests.pop(self.state_key(session_id), None)
-
-    def note_new_request(self, session_id: str) -> float:
-        """记下"这个会话刚发起了一次新的大模型请求"，返回该时间戳（用户 m09264）。
-
-        触发条件**不是"来了条消息"**：群里有人闲聊、她压根不打算回，那些旧台词
-        没必要因此作废——只有当她又**发起了一次新的模型请求**（真的开始生成下一轮），
-        上一轮还没发出去的话才算过期。所以这里只在"开始请求模型"的地方调用
-        （被动回复生成前、自主/日程/事件这一轮开始时），不在收消息的钩子里调用。
-
-        与 :meth:`request_cancel` 分开是有意的：取消请求是**会被认领掉**的一次性
-        信号（谁先读到谁消费），而"什么时候发起的请求"是一个时间事实——它必须一直
-        留在表里，让**每一个**出口都能各自判一句"我准备的这句话已经过期了"，不会被
-        别的出口抢先消费掉。只写内存、不拿锁、不落库：慢调用握锁的时候也要能立刻记。
-
-        返回的时间戳就是这一轮的起点：同一轮里再判断时自己和自己相等（``>`` 不成立），
-        不会把自己这一轮杀掉；只有**之后**才开始的请求会让判断成立。
-        """
-
-        key = self.state_key(session_id)
-        now = self._now()
-        if now > self._request_at.get(key, 0.0):
-            self._request_at[key] = now
-        return self._request_at[key]
-
-    def new_request_since(self, session_id: str, since: float) -> bool:
-        """``since`` 之后这个会话有没有**新发起过模型请求**（= 那一刻准备的那句话过期了没有）。
-
-        注意：单纯收到消息**不算**——她可能压根不打算回（用户 m09264）。
-        """
-
-        start = float(since or 0.0)
-        if start <= 0:
-            # 不知道这一轮什么时候开始的：不敢拿"历史上发起过请求"当过期依据
-            return False
-        return self._request_at.get(self.state_key(session_id), 0.0) > start
-
-    def _take_cancel(self, state: WorldState) -> str:
-        """认领这个会话的取消请求，返回一句原因（没有就返回空串）。
-
-        认领 = 从表里取走：这一轮执行退出时不会留下一条"永远有效"的取消请求，
-        否则她后面正常说的话一开口就会被这条旧请求取消掉。
-        """
-
-        request = self.cancel_requested(state.session_id)
-        self.clear_cancel_request(state.session_id)
-        if not request:
-            return ""
-        return str(request.get("reason") or "有人点了中断")
-
-    async def _await_cancellable(
-        self,
-        session_id: str,
-        awaitable: Any,
-        *,
-        what: str,
-        timeout: float | None = None,
-        state: WorldState | None = None,
-    ) -> tuple[bool, Any]:
-        """等一个可能很慢的调用，但被请求取消（或超时）就立刻放弃等待。
-
-        传了 ``state``（自己正拿着世界状态锁）时会**把锁让出去**再等：慢工具跑十几秒，
-        世界时钟、别的会话、网页上的「中断」不该陪着她一起停（见 :meth:`state_lock_yielded`；
-        世界时钟那一拍自己不让）。放开的这段时间里她不能被安排新动作——那是
-        :meth:`action_in_flight` 的活。
-
-        返回 ``(ok, value)``：``ok=False`` 表示**这次等待作废**——调用方不能把结果
-        写回状态、也不能接着往下做，还要把 ``outcome.cancelled`` 立起来让整串动作
-        停下（旧结果推进新动作是最难查的一类错）。
-        """
-
-        if timeout is None:
-            # 慢调用必须有个上限：卡住的工具把整条回复管线拖住，后面所有消息都排着队
-            timeout = max(10.0, float(CALL_TIMEOUT_SECONDS))
-        try:
-            task = asyncio.ensure_future(awaitable)
-        except TypeError:
-            # 测试里的假实现可能直接返回结果而不是协程：原样交回去，语义不变
-            return True, awaitable
-        if state is None:
-            return await self._wait_cancellable(session_id, task, what=what, timeout=timeout)
-        async with self.state_lock_yielded(state):
-            return await self._wait_cancellable(session_id, task, what=what, timeout=timeout)
-
-    async def _wait_cancellable(
-        self,
-        session_id: str,
-        task: "asyncio.Future[Any]",
-        *,
-        what: str,
-        timeout: float | None = None,
-    ) -> tuple[bool, Any]:
-        """:meth:`_await_cancellable` 的等待本身：轮询取消请求与超时，作废时掐掉调用。"""
-
-        deadline = (time.monotonic() + float(timeout)) if timeout else None
-        try:
-            while True:
-                done, _pending = await asyncio.wait({task}, timeout=CANCEL_POLL_SECONDS)
-                if done:
-                    return True, task.result()
-                if self.cancel_pending(session_id):
-                    self._log("info", f"[virtual_world] 收到取消请求：不等「{what}」了")
-                    break
-                if deadline is not None and time.monotonic() >= deadline:
-                    self._log("info", f"[virtual_world]「{what}」等太久，这次等待作废")
-                    break
-        except asyncio.CancelledError:
-            # 外层自己被取消（比如进程收尾）：别把一个还在跑的调用留在后面
-            task.cancel()
-            with contextlib.suppress(BaseException):
-                await task
-            raise
-        task.cancel()
-        with contextlib.suppress(BaseException):
-            await task
-        return False, None
-
-    def _abandon_cancelled(
-        self, state: WorldState, outcome: TickOutcome | None, what: str
-    ) -> str:
-        """一次等待作废之后的收尾：认领取消请求、立起"这一轮取消过"、留一句 note。
-
-        返回那句 note（同时已经写进 ``outcome.notes``）。调用方拿到之后只管 ``return``：
-        迟到的结果不写回状态、也不接着往下做。
-        """
-
-        reason = self._take_cancel(state) or "这次等待被打断"
-        note = f"「{what}」没等完就停下了（{reason}）：这一步作废，迟到的结果不写回"
-        if outcome is not None:
-            outcome.cancelled = True
-            outcome.notes.append(note)
-        return note
-
-    @staticmethod
-    def _cancel_aborted(outcome: TickOutcome | None) -> bool:
-        """这一轮是不是已经被取消过了（取消之后别再补查、换工具、接着说话）。"""
-
-        return bool(outcome is not None and getattr(outcome, "cancelled", False))
-
-    async def _cancel_plan_executions(self, plan: Any, *, keep_execution_ids: Iterable[str] = ()) -> None:
-        if not isinstance(plan, dict):
-            return
-        keep = set(keep_execution_ids)
-        for step in plan.get('steps', []):
-            execution_id = str(step.get('generation_execution_id') or '')
-            phase_id = str(step.get('generation_phase_id') or '')
-            if not execution_id or not phase_id or execution_id in keep or step.get('status') == 'done':
-                continue
-            registration = await self.db.call('kv_get', f'plan-execution:{execution_id}')
-            frozen = await self.db.call('kv_get', f'generation-phase:{phase_id}')
-            if not isinstance(registration, dict) or not isinstance(frozen, dict):
-                raise ValueError('plan cancellation authority missing')
-            association = {'execution_id': execution_id, 'authority_decision_id': frozen['decision_id'],
-                'generation_phase_id': phase_id, 'scope_id': self.topic_scope(frozen['origin_session_id']),
-                'origin_session_id': frozen['origin_session_id'], 'config_version': registration['config_version']}
-            await self.db.call('cancel_plan_execution', execution_id, association=association, now=self._now())
-
-    async def _expire_plan(self, state: WorldState) -> None:
-        plan = state.current_plan
-        if isinstance(plan, dict) and plan.get('valid_until') and state.world_time > int(plan['valid_until']):
-            await self._cancel_plan_executions(plan)
-            state.current_plan = None
-
-    async def _stop_actions_for_cancel(
-        self, state: WorldState, outcome: TickOutcome, reason: str
-    ) -> None:
-        """取消**落地**：停下这一串动作，把手头那件事从状态里摘掉。
-
-        和 :meth:`interrupt` 做同一件事（清 ``current_action``、回到 IDLE），区别是
-        这里由正在跑的那一轮自己在锁内做——不用排队等谁放锁，所以网页按钮不会卡。
-        """
-
-        await self._cancel_plan_executions(state.current_plan)
-        outcome.cancelled = True
-        # 取消是终态之一：账里不能留一条永远没有下文的 started。
-        # （``_end_current_action`` 顺手清 current_action / 回 IDLE，所以这里不用再清）
-        stopped = await self._end_current_action(
-            state,
-            status=ToolStatus.FAILED,
-            reason=f"取消：{reason}",
-            outcome=outcome,
-        )
-        state.add_event(
-            "interrupt",
-            {
-                "action": str((stopped or {}).get("type") or ""),
-                "note": f"取消：{reason}",
-            },
-        )
-        note = f"被打断（{reason}）：这一轮剩下的动作不做了"
-        if note not in outcome.notes:
-            outcome.notes.append(note)
-        self._log("info", f"[virtual_world] 取消落地：{reason}")
-
-    # ================= 事件系统 =================
-    #
-    # 一条线索（thread）是一串事件：初始事件 → 她怎么选 → 判定 → 结果 →（可能还有下一步）。
-    # 生成和结算走打杂 / 生成器模型，只有「她怎么选」用主模型——那是角色性最强的一步。
-    # 判定是纯计算，不调模型：所以这四个步骤都写得进日志，也都能单独测。
-
-    def abilities_line(self, state: WorldState) -> str:
-        """能力值那一行（人话，不是数字）。按需注入：关掉能力值就整段不出现。"""
-
-        config = self.world.abilities
-        if not bool(getattr(config, "enabled", True)):
-            return ""
-        values = normalize_abilities(state.abilities or config.initial)
-        hints = [ability_hint(values[name]) for name in ABILITIES]
-        # 四项同档是常态（初始值就一样）：逐条写「体力还算顺手、智力还算顺手、…」
-        # 是同一句话说四遍，收成一句；真的分档了才逐项写。
-        if len(set(hints)) == 1:
-            body = "、".join(ABILITY_LABELS[name] for name in ABILITIES) + "都" + hints[0]
-        else:
-            body = "、".join(
-                f"{ABILITY_LABELS[name]}{hint}" for name, hint in zip(ABILITIES, hints)
-            )
-        return (
-            "# 你干这些事的手感\n"
-            + body
-            + "（这是你平时的手感，用来判断一件事对你难不难；不用说出来）"
-        )
-
-    def pending_event_line(self, state: WorldState) -> str:
-        """心里挂着的事：等待协助、或者手头还有没完的线索。"""
-
-        info = state.pending_help or {}
-        stage = str(info.get("state") or "")
-        title = str(info.get("title") or "那件事")
-        if stage == "active":
-            return (
-                "# 你心里挂着的事\n"
-                f"你刚开口找人拿主意（{title}），还在等人回话。你可以照常做别的事、"
-                "照常接别人聊的话题；对方可能一直不回，等不到就自己拿主意。"
-            )
-        if stage == "idle":
-            return (
-                "# 你心里挂着的事\n"
-                f"{title} 这件事还没解决，但你已经不催了。有人提起就接一句，"
-                "没人提就先放着，别反复提。"
-            )
-        open_ones = [item for item in open_threads(state.event_threads) if item.get("pending_followup")]
-        if open_ones:
-            lines = [f"- {item.get('title') or '一件事'}：{item.get('pending_followup')}" for item in open_ones[:2]]
-            return "# 手头没完的事\n" + "\n".join(lines)
-        return ""
-
-    def autonomous_prompt_note(self, state: WorldState) -> str:
-        """自主开口时那句"刚才的情况"：被冷落了就别追着说。
-
-        以前这句话只出现在系统提示词里，位置靠后、又和一堆规则混在一起，
-        模型经常当没看见。现在把它挪到用户提示词里，紧跟"现在该你说话了"。
-        """
-
-        hint = self.engagement.hint(state)
-        if not hint:
-            return ""
-        return (
-            "# 刚才的情况\n"
-            f"{hint}\n"
-            "（没人接的时候，下一轮**大概率就别追着说了**——除非这件事真的需要有人回应。"
-            "真想继续说，就说你自己身上发生的事，别对着空气追问。）"
-        )
-
-    def _ensure_abilities(self, state: WorldState) -> dict[str, float]:
-        """能力值兜底：新会话按配置初始化，老存档缺项按默认补齐。"""
-
-        if not state.abilities:
-            config = self.world.abilities
-            state.abilities = {
-                name: float(getattr(config, name, 0.6) or 0.6) for name in ABILITIES
-            }
-        state.abilities = normalize_abilities(state.abilities)
-        return state.abilities
-
-    def _event_time(self) -> float:
-        return self._now()
-
-    def _interrupt_pending(self) -> bool:
-        """她还在生成回复时又来了一条：是**丢弃这次生成**（默认）还是并成一次回。
-
-        开关在「说话节奏」里（``interrupt_pending``）：打开 = 新消息打断旧的，
-        被丢弃的那次不算"回过话"，所以水位线不动、新那一轮仍然看得到完整上下文。
-        """
-
-        style = getattr(self.world, "reply_style", None)
-        return bool(getattr(style, "interrupt_pending", True))
-
-    def _event_gap_reason(self, state: WorldState, now: float) -> str:
-        """两件事之间的最小间隔（``min_gap_minutes``）：没到点就先别出事。"""
-
-        minutes = max(0, int(getattr(self.world.events, "min_gap_minutes", 30) or 0))
-        if minutes <= 0:
-            return ""
-        last = float(state.last_event_started_at or 0.0)
-        if last <= 0:
-            return ""
-        left = minutes * 60 - (float(now) - last)
-        if left <= 0:
-            return ""
-        return f"距上一件事还不到 {minutes} 分钟"
-
-    def _stay_up_penalty(self, state: WorldState) -> float:
-        """熬夜代价的倍数：**夜里醒着**、或**为事件推迟了睡觉**，取较大值不叠加。
-
-        睡整觉、小睡都算休息，不算熬夜；夜里时段和倍数分别在
-        「作息与夜晚」和「事件」里配。
-        """
-
-        penalty = float(getattr(self.world.events, "stay_up_penalty", 1.0) or 1.0)
-        if penalty <= 1.0:
-            return 1.0
-        awake = str(state.state or "") not in (STATE_SLEEPING, STATE_NAPPING)
-        if awake and self.world.is_night_time(self.local_now().hour):
-            return penalty
-        if state.stay_up_until and state.world_time <= int(state.stay_up_until):
-            return penalty
-        return 1.0
-
-    @staticmethod
-    def _today_key(now: float) -> str:
-        try:
-            return datetime.fromtimestamp(float(now)).strftime("%Y-%m-%d")
-        except (OverflowError, OSError, ValueError):
-            return ""
-
-    def world_day_key(self, now: float | None = None) -> str:
-        """**世界本地日**的键（``YYYY-MM-DD``）：E 流「每日经历账」的分日依据。
-
-        与 ``_today_key``（忽略时区、且**只**看世界时钟）不同：这里按
-        ``world.timezone`` 把时刻落到她所在的那个时区再取日期，
-        所以 UTC+8 的 00:30 与 UTC+8 的 23:30 是两个世界日，
-        而同一瞬间在 ``America/New_York`` 可能还停在前一天。
-        DST 由 ``zoneinfo`` 负责（春令/冬令切换日不自己算）。
-
-        ``now`` 是可以注入的 epoch **秒**（测试用假时钟时才传）；
-        不传按 ``local_now()`` → ``_resolve_tz()`` → 系统本地时区 的顺序推，
-        与 ``local_now`` 完全同一口径，注入时钟下结果确定。
-
-        任何一步算不出来（时区名非法、时间戳越界、时钟返回怪东西）都退回
-        ``_today_key`` 的既有行为，**不抛异常**——日键算不出来不该拖垮一整轮。
-        """
-
-        fallback = float(now) if now is not None else self._now()
-        try:
-            if now is None and self.clock is not None and hasattr(self.clock, "now_struct"):
-                struct = self.clock.now_struct()
-                if isinstance(struct, datetime):
-                    # 时钟直接给了带时区的时刻：就是它的日期，别再拿时间戳解释一遍
-                    return struct.strftime("%Y-%m-%d")
-            tz = self._resolve_tz()
-            if tz is not None:
-                return datetime.fromtimestamp(fallback, tz).strftime("%Y-%m-%d")
-        except Exception as exc:  # 时区坏了不该让一轮都起不来
-            # 日志本身也可能因为"引擎还没装配完"而失败：记账的兜底不能反过来炸主流程
-            try:
-                self._log("debug", f"世界本地日算不出来，退回不带时区的日键：{exc}")
-            except Exception:
-                pass
-        return self._today_key(fallback)
-
-    def _roll_day_mood(self, state: WorldState, now: float) -> bool:
-        """每天掷一次"今天的基调"，同一天只掷一次。
-
-        掷的是**曲线快慢**，不是性格：今天懒散就精力掉得慢、坐得住，
-        今天黏人就更容易觉得孤单。她不会主动解释这件事，但状态页和提示词里
-        都写着，免得"为什么她今天怪怪的"只能靠猜。
-
-        返回 True 表示这一次刚好掷出了新的一天（用来记一条日志）。
-
-        **分日口径与经历账统一**（E1 清债）：这里原来用 `_today_key(now)`（忽略时区、
-        只看世界时钟），而经历账、表情包配额、按天维护都用 `world_day_key()`
-        （按 `world.timezone` 落到她所在的那个时区）。两个口径并存时会出现"外面已经
-        是新的一天、她的今日基调还是昨天那条"，所以统一到 `world_day_key`。
-        """
-
-        if not bool(getattr(self.world.state_dynamics, "daily_mood_enabled", True)):
-            state.day_mood = ""
-            state.day_mood_day = ""
-            return False
-        day = self.world_day_key(now)
-        if not day:
-            return False
-        if str(state.day_mood_day or "") == day and str(state.day_mood or ""):
-            return False
-        state.day_mood = roll_day_mood(self.rng)
-        state.day_mood_day = day
-        return True
-
-    def _event_block_reason(
-        self, state: WorldState, now: float, *, manual: bool = False
-    ) -> str:
-        """现在能不能出事？能就返回空串，不能就返回一句**具体**的原因。
-
-        ``manual=True`` 是用户直接投递（指令 / 编辑器按钮）：这种情况不受「在同一个地方
-        待够几分钟」的限制——那是给自动掷骰用的门槛，人都点名要一件事了就别拿它挡。
-        """
-
-        config = self.world.events
-        if not bool(getattr(config, "enabled", True)):
-            return "事件系统在全局设置里关着"
-        if self._is_asleep(state) and not bool(getattr(config, "in_sleep", False)):
-            return "她正在睡觉（想要梦里的剧情可以打开「睡觉时也出事」）"
-        if state.state == STATE_WALKING:
-            return "她正在走路"
-        current = state.current_action or {}
-        if current:
-            if str(current.get("type") or "") == "walk_to":
-                return "她正在走路"
-            label = str(current.get("desc") or "").strip()
-            definition = self.world.action_map().get(str(current.get("type") or ""))
-            name = label or (definition.name if definition is not None else "") or str(
-                current.get("type") or "手上的事"
-            )
-            return f"她正在「{name}」"
-        if manual:
-            return ""
-        # 自动掷骰：得在这个地方待够一段时间，才算"在这儿生活"
-        dwell = max(0, int(getattr(config, "dwell_minutes", 5) or 0)) * 60.0
-        since = float(state.node_since or 0.0)
-        if since <= 0:
-            state.node_since = float(now)
-            return "她刚到这个世界，先让她缓一会儿"
-        waited = float(now) - since
-        if waited < dwell:
-            left = max(1, int(round((dwell - waited) / 60.0)))
-            return f"她刚到这里还不到 {max(1, int(getattr(config, 'dwell_minutes', 5) or 0))} 分钟（还差约 {left} 分钟）"
-        return ""
-
-    def _event_allowed(self, state: WorldState, now: float) -> bool:
-        """现在这一刻允许自动发生事件吗。"""
-
-        return not self._event_block_reason(state, now)
-
-    def _event_roll_gap_hours(self, state: WorldState, now: float) -> float:
-        """距上次掷骰过了多久（小时），并把时钟推到现在。
-
-        关键是**每个 tick 都推进**：以前只在"能掷骰"的时候推，睡觉 / 忙一件长动作
-        期间会攒下好几个小时的"欠账"，醒来那一 tick 的概率被顶到接近 100%，
-        看起来就像"刚醒就必出事"。现在过去的就让它过去。
-        """
-
-        last = float(state.event_last_roll_at or 0.0)
-        state.event_last_roll_at = float(now)
-        if last <= 0:
-            return 0.0
-        gap = max(0.0, (float(now) - last) / 3600.0)
-        return min(gap, EVENT_ROLL_MAX_GAP_HOURS)
-
-    def _roll_event_tier(
-        self, state: WorldState, now: float, gap_hours: float
-    ) -> tuple[str, dict[str, float]]:
-        """掷骰：这一刻要不要出事、出哪一档。
-
-        用"每小时期望次数"折算成这一段时间的概率（泊松近似），不是固定间隔——
-        固定间隔会带上整点感，一眼就看出是定时器。
-        """
-
-        config = self.world.events
-        dt_hours = max(0.0, float(gap_hours))
-        info = {"gap_hours": round(dt_hours, 4), "chance": 0.0, "roll": 0.0}
-        if dt_hours <= 0:
-            return "", info
-        factors = self._event_weight_factors(state, now)
-        dampen = float(factors.pop("dampen", 1.0) or 1.0)
-        base_rates = {
-            "micro": max(
-                0.0, float(getattr(config, "micro_per_hour", _EVENT_RATE_DEFAULTS["micro_per_hour"]) or 0.0)
-            ),
-            "small": max(
-                0.0, float(getattr(config, "small_per_hour", _EVENT_RATE_DEFAULTS["small_per_hour"]) or 0.0)
-            ),
-            "big": max(
-                0.0, float(getattr(config, "big_per_hour", _EVENT_RATE_DEFAULTS["big_per_hour"]) or 0.0)
-            ),
-        }
-        rates = {
-            tier: event_weight(tier_rate=rate, **factors) * dampen
-            for tier, rate in base_rates.items()
-        }
-        total = sum(rates.values())
-        if total <= 0:
-            return "", info
-        chance = min(1.0, total * dt_hours)
-        roll = self.rng.random()
-        info = {"gap_hours": round(dt_hours, 4), "chance": round(chance, 4), "roll": round(roll, 4)}
-        if roll >= chance:
-            return "", info
-        point = self.rng.random() * total
-        chosen = ""
-        for tier in ("micro", "small", "big"):
-            if rates[tier] <= 0:
-                continue
-            chosen = tier
-            point -= rates[tier]
-            if point <= 0:
-                return tier, info
-        return chosen, info
-
-    def _pick_genre(
-        self, state: WorldState, tier: str = ""
-    ) -> dict[str, Any] | None:
-        """按权重抽一个事件题材（最近用过的排除，用过的还要过冷却期）。
-
-        权重必须由代码掷：模型每次调用都是独立采样，告诉它"按 50/20/30 分配"它也不会遵守，
-        只会挑自己偏好的那类写——结果就是永远只有"温馨小事"。
-
-        T15 起支持按档位分权（``weights: {"micro": 45, "small": 15, "big": 0}``）：
-        没写 ``weights`` 的旧题材仍用单一 ``weight``，所以老存档照常跑；写了的话，
-        当前档位权重为 0 就不再抽中它——"日常小事"不会占掉 50 小时才轮到一次的 big。
-        """
-
-        config = self.world.events
-        entries = [
-            item
-            for item in list(getattr(config, "genres", []) or [])
-            if isinstance(item, dict) and str(item.get("name") or "").strip()
-        ]
-        weighted: list[tuple[dict[str, Any], float]] = []
-        for item in entries:
-            weight = self._genre_weight(item, tier)
-            if weight > 0:
-                weighted.append((item, weight))
-        if not weighted:
-            return None
-        recent_keep = max(0, int(getattr(config, "genre_recency", 4) or 0))
-        recent = {str(name) for name in list(state.event_recent_genres or [])[-recent_keep:]} if recent_keep else set()
-        # 题材冷却：权重 40% 的「日常小事」光靠"排除最近 N 条"压不住，
-        # 隔一件就又回来了。冷却期内直接不给权重，剩下的按原比例分。
-        cooldown = max(0.0, float(getattr(config, "genre_cooldown_minutes", 0) or 0)) * 60.0
-        now = self._now()
-        used_at = dict(getattr(state, "event_genre_at", None) or {})
-
-        def blocked(item: dict[str, Any]) -> bool:
-            name = str(item.get("name") or "")
-            if name in recent:
-                return True
-            if cooldown <= 0:
-                return False
-            stamp = float(used_at.get(name) or 0.0)
-            return stamp > 0 and (now - stamp) < cooldown
-
-        pool = [item for item in weighted if not blocked(item[0])] or weighted
-        total = sum(weight for _item, weight in pool)
-        point = self.rng.random() * total
-        for item, weight in pool:
-            point -= weight
-            if point <= 0:
-                return item
-        return pool[-1][0]
-
-    @staticmethod
-    def _genre_weight(item: dict[str, Any], tier: str) -> float:
-        """某个题材在当前档位下的权重（没写分档权重就用旧的那个单一 weight）。"""
-
-        weights = item.get("weights")
-        if isinstance(weights, dict) and str(tier or "").strip():
-            try:
-                return max(0.0, float(weights.get(str(tier).strip().lower()) or 0.0))
-            except (TypeError, ValueError):
-                return 0.0
-        try:
-            return max(0.0, float(item.get("weight") or 0.0))
-        except (TypeError, ValueError):
-            return 0.0
-
-    @staticmethod
-    def _genre_values(raw: Any) -> list[str]:
-        """把题材里的素材字段拆成条目（``a|b|c`` 或真正的列表都认）。"""
-
-        if isinstance(raw, str):
-            parts = re.split(r"[|｜、;；\n]+", raw)
-        elif isinstance(raw, (list, tuple)):
-            parts = [str(item) for item in raw]
-        else:
-            parts = []
-        return [str(item).strip() for item in parts if str(item).strip()]
-
-    def _sample_rotate(self, values: list[str], count: int) -> list[str]:
-        """从素材里轮换取几条（不用 rng：测试里的 FakeRandom 会被多抽的那两次打乱）。"""
-
-        total = len(values)
-        if total <= count:
-            return list(values)
-        start = int(self._event_time() // 600) % total
-        return [values[(start + index) % total] for index in range(max(1, count))]
-
-    def _sample_genre(self, genre: dict[str, Any]) -> dict[str, Any]:
-        """抽几条素材给模型看：整串给会写成同一件事，一条不给又只能靠它瞎编。"""
-
-        view = dict(genre)
-        examples = self._genre_values(genre.get("examples"))
-        if examples:
-            view["examples"] = self._sample_rotate(examples, 3)
-        for key, count in (("places", 2), ("cast", 2), ("stakes", 3)):
-            values = self._genre_values(genre.get(key))
-            if values:
-                view[key] = self._sample_rotate(values, count)
-        return view
-
-    def _event_recent_hooks(self, state: WorldState) -> list[str]:
-        """最近几件已经发生过的事的 hook：比标题更像"重复指纹"。"""
-
-        hooks: list[str] = []
-        for thread in list(state.event_threads or [])[-5:]:
-            if not isinstance(thread, dict):
-                continue
-            root = thread.get("root")
-            hook = str((root or {}).get("hook") or "").strip() if isinstance(root, dict) else ""
-            if hook:
-                hooks.append(hook[:60])
-        return hooks[-5:]
-
-    def _active_thread(self, state: WorldState) -> dict[str, Any] | None:
-        """正在进行中的那件事（同一时间只允许一件）。
-
-        优先返回"她正在等群友拿主意"的那条；否则返回最近开的那条未完结线索。
-        """
-
-        info = state.pending_help or {}
-        if str(info.get("state") or "") in ("active", "idle"):
-            found = self._thread_by_id(state, str(info.get("thread_id") or ""))
-            if found is not None:
-                return found
-        opened = open_threads(state.event_threads)
-        if not opened:
-            return None
-        return max(opened, key=lambda item: float(item.get("opened_at") or 0.0))
-
-    def _active_threads(self, state: WorldState) -> list[dict[str, Any]]:
-        """还没结束的线索（``open`` + ``dormant``），按开场时间从早到晚。"""
-
-        items = live_threads(state.event_threads)
-        return sorted(items, key=lambda item: float(item.get("opened_at") or 0.0))
-
-    def _exclusive_thread(self, state: WorldState) -> dict[str, Any] | None:
-        """正在占住全局事件槽的那条独占事件（没有就 None）。"""
-
-        for item in self._active_threads(state):
-            if thread_exclusive(item) and thread_status(item) == "open":
-                return item
-        return None
-
-    def _ambient_threads(self, state: WorldState) -> list[dict[str, Any]]:
-        """可以并存的那些小事（``ambient``，不含 dormant）。"""
-
-        return [
-            item
-            for item in self._active_threads(state)
-            if not thread_exclusive(item) and thread_status(item) == "open"
-        ]
-
-    def _span_thread(self, state: WorldState, span: str) -> dict[str, Any] | None:
-        for item in self._active_threads(state):
-            if thread_span(item) == span:
-                return item
-        return None
-
-    def _event_span_limits(self, span: str) -> tuple[int, float]:
-        """这一档的（步数上限, 存活上限分钟）：配置项优先，缺键回落 ``core/events.py`` 的表。"""
-
-        config = self.world.events
-        if span == SPAN_HOURS:
-            steps = int(getattr(config, "hours_max_steps", 12) or 12)
-            minutes = float(getattr(config, "hours_max_hours", 72.0) or 72.0) * 60.0
-        elif span == SPAN_DAYS:
-            steps = int(getattr(config, "days_max_steps", 40) or 40)
-            # 两种写法都认：``days_max_hours`` 填了正数就按小时算，否则按 ``days_max_days``
-            hours = float(getattr(config, "days_max_hours", 0.0) or 0.0)
-            if hours > 0:
-                minutes = hours * 60.0
-            else:
-                minutes = float(getattr(config, "days_max_days", 30.0) or 30.0) * 24.0 * 60.0
-        else:
-            steps = int(getattr(config, "max_steps", 6) or 6)
-            minutes = float(getattr(config, "scene_max_minutes", 120.0) or 120.0)
-        return max(1, steps), max(0.0, minutes)
-
-    def _exclusive_cooldown_reason(self, state: WorldState, now: float) -> str:
-        """独占收尾后的冷却：别让一件刚完就顶上另一件。"""
-
-        minutes = float(getattr(self.world.events, "exclusive_cooldown_minutes", 30.0) or 0.0)
-        if minutes <= 0:
-            return ""
-        last = float(getattr(state, "last_exclusive_closed_at", 0.0) or 0.0)
-        # 老存档 / 别的收尾路径没记这个字段：从已结束的独占线索里补算一遍
-        for item in list(state.event_threads or []):
-            if not isinstance(item, dict):
-                continue
-            if thread_status(item) != "closed" or not thread_exclusive(item):
-                continue
-            last = max(last, float(item.get("closed_at") or 0.0))
-        if last <= 0:
-            return ""
-        left = minutes * 60.0 - (float(now) - last)
-        if left <= 0:
-            return ""
-        return f"上一件独占的事刚收尾，还差约 {max(1, int(round(left / 60.0)))} 分钟冷却"
-
-    def _event_slot_reason(
-        self, state: WorldState, package: EventPackage, now: float
-    ) -> str:
-        """这件事现在能不能开场：独占 / ambient 各算各的名额，文案也要分得开。"""
-
-        config = self.world.events
-        span = package.span if package.span in EVENT_SPANS else SPAN_SCENE
-        if package.exclusive:
-            busy = self._exclusive_thread(state)
-            if busy is not None:
-                return f"已经有一件独占的事在进行（{str(busy.get('title') or '那件事')}）"
-            # 独占＝占满全局槽：手上还有别的（哪怕是小事）就先别插进来
-            live = self._active_threads(state)
-            if live:
-                title = str(live[0].get("title") or "那件事")
-                return f"她手上还有别的事在走（{title}），独占的事插不进来"
-            cooldown = self._exclusive_cooldown_reason(state, now)
-            if cooldown:
-                return cooldown
-            return ""
-        ambient = self._ambient_threads(state)
-        limit = max(0, int(getattr(config, "ambient_max", 2) or 0))
-        if limit and len(ambient) >= limit:
-            return f"已经有 {len(ambient)} 件小事在同时进行（最多 {limit} 件）"
-        # 跨天的线索一天只走一条：两条 days 叠在一起，时间线会乱
-        if span == SPAN_DAYS and self._span_thread(state, SPAN_DAYS) is not None:
-            return "已经有一条跨天的事在走，不能再开一条"
-        return ""
-
-    def _note_thread_closed(
-        self, state: WorldState, thread: dict[str, Any], now: float
-    ) -> None:
-        """统一收尾：清掉挂起与下次推进时间，独占还要留一段冷却。"""
-
-        if not isinstance(thread, dict):
-            return
-        was_exclusive = thread_exclusive(thread)
-        thread["status"] = "closed"
-        thread["closed_at"] = float(now)
-        thread["pending_followup"] = ""
-        thread["next_step_at"] = 0.0
-        if was_exclusive:
-            state.last_exclusive_closed_at = float(now)
-
-    def _wake_dormant_threads(self, state: WorldState, now: float) -> int:
-        """把睡够了的跨天线索叫醒（``days`` 档不因为超时就硬删）。"""
-
-        hours = float(getattr(self.world.events, "days_wake_hours", 12.0) or 0.0)
-        gap = max(0.0, hours) * 3600.0
-        woken = 0
-        for thread in self._active_threads(state):
-            if thread_status(thread) != THREAD_DORMANT:
-                continue
-            slept = float(now) - float(
-                thread.get("dormant_at") or thread.get("updated_at") or 0.0
-            )
-            if slept < gap:
-                continue
-            if not str(thread.get("pending_followup") or "").strip():
-                continue
-            thread["status"] = "open"
-            thread["dormant_at"] = 0.0
-            thread["next_step_at"] = float(now)
-            thread["updated_at"] = float(now)
-            woken += 1
-            self._log("debug", f"跨天线索醒过来了：{thread.get('title') or thread.get('id')}")
-        return woken
-
-    def _event_weight_factors(self, state: WorldState, now: float) -> dict[str, float]:
-        """掷骰前的系数：地点 × 她正在做的事 × 未兑现的伏笔 × 独占冲突。"""
-
-        node = self.world.node_map().get(str(getattr(state, "node_id", "") or ""))
-        action = state.current_action or {}
-        pending = [
-            item
-            for item in live_threads(state.event_threads)
-            if str(item.get("pending_followup") or "").strip()
-        ]
-        age_hours = 0.0
-        for item in pending:
-            opened = float(item.get("opened_at") or 0.0)
-            if opened > 0:
-                age_hours = max(age_hours, (float(now) - opened) / 3600.0)
-        exclusive_active = self._exclusive_thread(state) is not None
-        return {
-            "place": place_factor(getattr(node, "name", ""), getattr(node, "id", "")),
-            "action": action_factor(
-                str(action.get("desc") or ""), str(action.get("type") or "")
-            ),
-            "unresolved": unresolved_factor(
-                pending_followups=len(pending), promised_hours=age_hours
-            ),
-            "conflict": conflict_factor(exclusive_active=exclusive_active),
-            "dampen": ambient_dampen_factor(exclusive_active=exclusive_active),
-        }
-
-    def _thread_critical(self, thread: dict[str, Any] | None) -> bool:
-        """这条事件是不是"危险 / 紧急"（日程要让路）。"""
-
-        root = (thread or {}).get("root") or {}
-        return bool(root.get("critical"))
-
-    def _thread_package(
-        self, thread: dict[str, Any] | None, *, source: str = "pool"
-    ) -> EventPackage | None:
-        """这条线索**此刻正在演的那一幕**的包。
-
-        阶段 E1：``root`` 是开局的前提（不可变），``current_step`` 才是现在这一幕。
-        帮助、超时、第二幕都必须看 ``current_step``；老数据没有它就回落到 ``root``。
-        """
-
-        return event_from_payload(current_step_payload(thread), source=source)
-
-    def _advance_thread_phase(
-        self, thread: dict[str, Any] | None, phase: str, *, now: float = 0.0
-    ) -> bool:
-        """把线索推进到某个阶段；同相重复调用是幂等的。
-
-        模型只能提议，能不能往前走由这里说了算（阶段 E2）。万一旧数据停在某个
-        对不上的阶段，只要方向是往后的就更正过去——状态机不该把一件卡死。
-        """
-
-        if not isinstance(thread, dict):
-            return False
-        target = str(phase or "").strip()
-        if target not in EVENT_PHASES:
-            return False
-        if str(thread.get("phase") or "") == target:
-            return True
-        if advance_phase(thread, target, now=now):
-            return True
-        current = thread_phase(thread)
-        try:
-            forward = EVENT_PHASES.index(target) > EVENT_PHASES.index(current)
-        except ValueError:
-            forward = False
-        if not forward:
-            self._log("debug", f"事件阶段不能从 {current} 走到 {target}，这一步按原样留着")
-            return False
-        thread["phase"] = target
-        if target == PHASE_CLOSED:
-            thread["status"] = "closed"
-            thread["pending_followup"] = ""
-            thread["next_step_at"] = 0.0
-            if now:
-                thread["closed_at"] = float(now)
-        self._log("debug", f"事件阶段 {current} → {target}（旧数据更正值）")
-        return True
-
-    def _event_place(self, package: EventPackage, state: WorldState) -> tuple[str, str]:
-        """这件事发生在哪：``(记忆用的地点键, 人话名字)``。
-
-        世界里的节点事件（锅盖卡死→厨房）用节点 id；地图外的事（逛街、坐车）用
-        ``outside:场景名``——**不能拿她的物理位置顶替**，否则"在窗边"会把逛街的事记进窗边，
-        以后按地点根本搜不到。
-        """
-
-        node_map = self.world.node_map()
-        raw = str(package.place or "").strip()
-        if raw and raw in node_map:
-            node = node_map[raw]
-            return raw, str(package.place_name or node.name or raw)
-        # 生成器给的是人话地名时，先把「外面·商业街」这种拆出来找节点
-        for key, node in node_map.items():
-            name = str(node.name or "")
-            if raw and (raw == name or raw == key):
-                return key, name or key
-            if package.place_name and package.place_name == name:
-                return key, name or key
-        external = str(package.place_name or raw or package.scene or "").strip()
-        if external:
-            return f"outside:{external}", external
-        # 都没有就退回她此刻所在的地方（老事件 / 池子里的条目）
-        node = node_map.get(state.node_id)
-        return state.node_id, str(node.name if node is not None else state.node_id)
-
-    def _event_place_line(self, thread: dict[str, Any] | None) -> str:
-        """这件事发生在哪（给提示词里那一行用）。"""
-
-        item = thread or {}
-        root = item.get("root") or {}
-        for source in (root, item):
-            name = str(source.get("place_name") or "").strip()
-            if name:
-                return name
-            place = str(source.get("place") or "").strip()
-            if place:
-                return place.split(":", 1)[-1]
-        return ""
-
-    def _journal_time_text(self, at: float, now: float) -> str:
-        """她自己的账里的时间标注：今天/昨天/前天 + HH:MM，更早写日期。"""
-
-        try:
-            moment = datetime.fromtimestamp(float(at))
-            today = datetime.fromtimestamp(float(now))
-        except (OverflowError, OSError, ValueError):
-            return ""
-        days = (today.date() - moment.date()).days
-        clock = moment.strftime("%H:%M")
-        if days <= 0:
-            return f"今天 {clock}"
-        if days == 1:
-            return f"昨天 {clock}"
-        if days == 2:
-            return f"前天 {clock}"
-        return f"{moment.strftime('%m-%d')} {clock}"
-
-    def event_journal(self, state: WorldState, now: float | None = None) -> str:
-        """她自己的账（三段），直接进提示词。
-
-        - **我正在经历**：当前那一件事的详细处境；
-        - **最近发生在我身上的事**：窗口内的全部事件，按时间从早到晚、每条一行带时间；
-        - **有件事我心里还挂着**：挂起中的那件事，一行轻提示。
-
-        末尾再补一段「你排好的日程」：每条写清是什么、上次什么时候跑的、
-        下次大概什么时候（一次性日程没有"下次"）。
-        """
-
-        moment = float(now if now is not None else self._now())
-        config = self.world.events
-        if not bool(getattr(config, "enabled", True)):
-            return ""
-        window = max(0.0, float(getattr(config, "recent_window_hours", 24.0) or 0.0)) * 3600.0
-        limit = max(0, int(getattr(config, "recent_max_lines", 8) or 0))
-        threads = [item for item in list(state.event_threads or []) if isinstance(item, dict)]
-        active = self._active_thread(state)
-        suspended = active is not None and self._thread_suspended(state, active, moment)
-        detailed = active if (active is not None and not suspended) else None
-        detailed_id = str((detailed or {}).get("id") or "")
-
-        recent: list[dict[str, Any]] = []
-        for item in threads:
-            if str(item.get("id") or "") == detailed_id:
-                continue
-            stamp = float(item.get("closed_at") or item.get("updated_at") or item.get("opened_at") or 0.0)
-            if window and moment - stamp > window:
-                continue
-            recent.append(item)
-        recent.sort(key=lambda item: float(item.get("updated_at") or item.get("opened_at") or 0.0))
-        # 条数超了：先顶掉微事件（最旧的），再顶最旧的
-        if limit and len(recent) > limit:
-            drop = len(recent) - limit
-            light = [item for item in recent if str(item.get("tier") or "") == TIER_MICRO]
-            dropped: list[str] = []
-            for item in light:
-                if len(dropped) >= drop:
-                    break
-                dropped.append(str(item.get("id") or ""))
-            for item in recent:
-                if len(dropped) >= drop:
-                    break
-                key = str(item.get("id") or "")
-                if key not in dropped:
-                    dropped.append(key)
-            recent = [item for item in recent if str(item.get("id") or "") not in dropped]
-
-        blocks: list[str] = []
-        if detailed is not None:
-            head = f"# 我正在经历（{self._journal_time_text(float(detailed.get('opened_at') or moment), moment)}"
-            place = self._event_place_line(detailed)
-            if place:
-                head += f" · {place}"
-            head += "）"
-            lines = [f"{detailed.get('title') or '一件事'}：{str(current_step_payload(detailed).get('hook') or '')}"]
-            for step in thread_step_lines(detailed)[-3:]:
-                lines.append(f"- {step}")
-            pend = str(detailed.get("pending_followup") or "").strip()
-            if pend:
-                lines.append(f"- 还没完：{pend}")
-            blocks.append(head + "\n" + "\n".join(lines))
-        if recent:
-            rows = []
-            for item in recent:
-                stamp = float(item.get("updated_at") or item.get("opened_at") or 0.0)
-                when = self._journal_time_text(stamp, moment)
-                place = self._event_place_line(item)
-                title = str(item.get("title") or "").strip()
-                text = str(item.get("line") or "").strip()
-                if title and text and title not in text:
-                    text = f"{title}：{text}"
-                elif not text:
-                    text = title or "一件事"
-                rows.append(f"- {when}　{'（' + place + '）' if place else ''}{text}")
-            blocks.append(
-                "# 最近发生在我身上的事（按时间从早到晚，都是**你自己经历**的）\n"
-                + "\n".join(rows)
-                + "\n（提到时间时说人话：今天 / 昨天 / 前几天，别报数字）"
-            )
-        open_ones = [
-            item
-            for item in threads
-            if str(item.get("status") or "open") == "open"
-            and str(item.get("id") or "") != detailed_id
-            and bool(getattr(config, "open_thread_hint", True))
-            and (not window or moment - float(item.get("updated_at") or item.get("opened_at") or 0.0) <= window)
-        ]
-        if open_ones:
-            rows = []
-            for item in open_ones[:3]:
-                place = self._event_place_line(item)
-                head = str(item.get("title") or "一件事")
-                if place:
-                    head += f"（{place}）"
-                note = str(item.get("pending_followup") or "").strip() or "还没弄清楚"
-                rows.append(f"- {head}：{note}")
-            blocks.append("# 有件事我心里还挂着（不用现在提，别反复念叨）\n" + "\n".join(rows))
-
-        plan = self.schedule_journal(state, moment)
-        if plan:
-            blocks.append(plan)
-        return "\n\n".join(blocks)
-
-
-    def schedule_journal(self, state: WorldState, now: float | None = None) -> str:
-        """「你排好的日程」：是什么、上次什么时候跑的、下次什么时候（一次性没有“下次”）。"""
-
-        items = [
-            item
-            for item in list(getattr(self.schedules, "schedules", None) or [])
-            if bool(getattr(item, "enabled", True))
-        ]
-        if not items:
-            return ""
-        moment = datetime.fromtimestamp(float(now if now is not None else self._now()))
-        last_map = dict(getattr(state, "schedule_last_fired", None) or {})
-        rows: list[str] = []
-        for item in items:
-            bits: list[str] = []
-            note = str(getattr(item, "note", "") or "").strip()
-            when = str(getattr(item, "time", "") or "").strip()
-            once = bool(getattr(item, "once", False))
-            days = [str(day) for day in (getattr(item, "days", None) or [])]
-            if once:
-                date = str(getattr(item, "date", "") or "").strip()
-                label = date or "下一次到点就跑"
-                bits.append("只做这一次（" + label + " " + when + "）")
-            else:
-                day_text = "每天" if (not days or len(days) >= 7) else "、".join(days)
-                bits.append(f"{day_text} {when}")
-            if note:
-                bits.append(f"做什么：{note}")
-            last = float(last_map.get(str(getattr(item, "id", "") or "")) or 0.0)
-            bits.append("上次：" + (self._ago_text(max(0.0, float(self._now()) - last)) if last > 0 else "还没跑过"))
-            if not once:
-                nxt = self._next_time_text(item, moment)
-                if nxt:
-                    bits.append("下次：" + nxt)
-            rows.append("- " + "；".join(bits))
-        return "# 你排好的日程\n" + "\n".join(rows[:8])
-
-    @staticmethod
-    def _ago_text(seconds: float) -> str:
-        minutes = max(0, int(seconds // 60))
-        if minutes < 1:
-            return "刚刚"
-        if minutes < 60:
-            return f"{minutes} 分钟前"
-        hours = minutes // 60
-        if hours < 24:
-            return f"{hours} 小时前"
-        return f"{hours // 24} 天前"
-
-    def _next_time_text(self, schedule: Any, moment: datetime) -> str:
-        """这条日程下一次什么时候：今天/明天/N 天后 + 时间。"""
-
-        try:
-            hour, minute = (int(part) for part in str(schedule.time).split(":")[:2])
-        except (TypeError, ValueError):
-            return ""
-        days = [str(day) for day in (schedule.days or [])]
-        for offset in range(0, 8):
-            when = (moment + timedelta(days=offset)).replace(
-                hour=hour, minute=minute, second=0, microsecond=0
-            )
-            if when <= moment:
-                continue
-            if days and self.WEEKDAY_KEYS[when.weekday()] not in days:
-                continue
-            label = "今天" if offset == 0 else ("明天" if offset == 1 else f"{offset} 天后")
-            return f"{label} {hour:02d}:{minute:02d}"
-        return ""
-
-    def _thread_suspended(
-        self, state: WorldState, thread: dict[str, Any] | None, now: float
-    ) -> bool:
-        """这件事是不是"挂起"了：不在等群友回应、下一步还要等很久。
-
-        挂起的那件不占「我正在经历」那一段——中间那几小时她在做饭看书，不该被它绑着。
-        """
-
-        if not isinstance(thread, dict):
-            return False
-        info = state.pending_help or {}
-        if str(info.get("state") or "") in ("active", "idle"):
-            return False  # 正在等群友回话，算"正在经历"
-        when = float(thread.get("next_step_at") or 0.0)
-        if when <= 0:
-            return False
-        minutes = max(0, int(getattr(self.world.events, "suspend_after_minutes", 30) or 0))
-        if minutes <= 0:
-            return False
-        return (when - float(now)) > minutes * 60.0
-
-    async def _generate_event_package(
-        self,
-        state: WorldState,
-        node: NodeDef | None,
-        *,
-        tier: str,
-        seed: str = "",
-        thread: dict[str, Any] | None = None,
-        genre: dict[str, Any] | None = None,
-    ) -> EventPackage | None:
-        """让打杂 / 生成器模型现编一件（提示词是裁剪过的，不带世界规则与动作表）。
-
-        T15-S1：编的时候带上「她此刻在做什么」和最近几条对话摘要，并要求模型给出
-        ``stake``；出包后过一道质量闸，不过就重生成一次（**只一次**），再不过就用
-        最保守的中性描述——不静默丢掉这一轮。重生成次数记进 ``event_log``。
-        """
-
-        config = self.world.events
-        llm = self.creator_llm or self.helper_llm
-        if llm is None:
-            return None
-        current_action = self._event_current_action_line(state)
-        try:
-            chat_summary = str(self.chat_summary_for(state, state.session_id) or "").strip()
-        except Exception:  # noqa: BLE001 - 摘要坏了不该挡住事件生成
-            chat_summary = ""
-        system, prompt = self.prompts.build_event_package_prompt(
-            persona_brief=await self.event_persona_brief(state.session_id),
-            scene_line=self.prompts.scene_compact(node),
-            state_line=self._state_persona_line(state, node),
-            thread_digest=thread_digest(thread) if thread else "",
-            recent_titles=list(state.event_recent_titles or []),
-            red_lines=list(getattr(config, "red_lines", []) or []),
-            seed=seed,
-            tier=tier,
-            genre=self._sample_genre(genre) if genre else None,
-            genre_scale=str(getattr(config, "genre_scale", "") or ""),
-            recent_hooks=self._event_recent_hooks(state),
-            recent_memories=[
-                str(getattr(item, "content", "") or "")
-                for item in self.memory.recall(
-                    session_id=state.session_id,
-                    persona_id="",
-                    node_id=state.node_id,
-                    limit=4,
-                )
-            ],
-            chat_summary=chat_summary,
-            current_action=current_action,
-        )
-        attempts = 0
-        package: EventPackage | None = None
-        issues: list[str] = []
-        regenerated = False
-        while attempts < 2:
-            attempts += 1
-            try:
-                reply = await self._ask_creator(state.session_id, system, prompt)
-            except Exception as exc:
-                self._log("debug", f"生成事件失败：{exc}")
-                reply = ""
-            candidate = parse_event_package(reply or "", source="user" if seed else "llm")
-            if candidate is None:
-                # 解析不出东西：可能是模型抽风，留一次重试机会
-                continue
-            candidate.tier = tier
-            package = candidate
-            issues = self._event_quality_issues(
-                candidate,
-                state,
-                node,
-                current_action=current_action,
-                chat_summary=chat_summary,
-            )
-            if not [item for item in issues if item in EVENT_QUALITY_FATAL]:
-                break
-            if attempts == 1:
-                regenerated = True
-                continue
-            # 第二次还不过闸：不丢这一轮，留一件最保守、但至少中性的事
-            package = self._conservative_event_package(candidate, state, node)
-            package.tier = tier
-        if package is None:
-            return None
-        self._ensure_event_stake(package)
-        self._ensure_event_lead(package, state, node)
-        if regenerated or [item for item in issues if item in EVENT_QUALITY_FATAL]:
-            await self._log_event(
-                state,
-                "event_generation",
-                {
-                    "tier": tier,
-                    "attempts": attempts,
-                    "regenerated": bool(regenerated),
-                    "quality": list(issues),
-                    "title": str(package.title or "")[:40],
-                },
-            )
-        return package
-
-    def _event_current_action_line(self, state: WorldState) -> str:
-        """她此刻手上正在做的事（生成事件时要求"接得上这里"）。"""
-
-        current = dict(getattr(state, "current_action", None) or {})
-        desc = str(current.get("desc") or current.get("type") or "").strip()
-        target = str(current.get("target") or "").strip()
-        if desc and target:
-            return f"{desc}（对象：{target}）"
-        return desc
-
-    def _event_failure_lines(self, state: WorldState) -> str:
-        """她最近没成的事（一行一条，最多 3 条）：抉择提示词里用来压住"失败无所谓"。"""
-
-        rows = [
-            " ".join(str(item).split())
-            for item in list(getattr(state, "event_fail_notes", None) or [])
-            if str(item).strip()
-        ]
-        return "\n".join(f"- {row}" for row in rows[-3:])
-
-    def _note_event_failure(
-        self, state: WorldState, package: EventPackage, settlement: Any
-    ) -> None:
-        """把一件没成的事记进 ``event_fail_notes``（只给提示词用，最多 5 条）。"""
-
-        outcome = " ".join(str(getattr(settlement, "outcome", "") or "").split())[:60]
-        title = " ".join(str(getattr(package, "title", "") or "").split()) or "这件事"
-        state.event_fail_notes = [
-            *list(getattr(state, "event_fail_notes", None) or []),
-            f"{title}：{outcome or '没成'}",
-        ][-5:]
-
-    def _event_stake_of(self, package: EventPackage) -> str:
-        """这件事的赌注：优先用模型写的 ``stake``，没有再退回 ``followup.fail``。
-
-        旧事件包 / 测试包里没有 ``stake``：``followup.fail`` 本来就是"没成会怎样"，
-        天然等价于"输了会失去什么"，不必为此多调一次模型。
-        """
-
-        stake = " ".join(str(getattr(package, "stake", "") or "").split())[:30]
-        if stake:
-            return stake
-        derived = " ".join(str((package.followup or {}).get("fail") or "").split())[:30]
-        return derived
-
-    def _ensure_event_stake(self, package: EventPackage) -> str:
-        """保证包上有一个非空、非套话的 stake（写回 ``package.stake``）。"""
-
-        stake = self._event_stake_of(package)
-        if not stake or any(word in stake for word in EVENT_STAKE_CLICHES):
-            stake = EVENT_NEUTRAL_STAKE
-        package.stake = stake
-        return stake
-
-    def _ensure_event_lead(
-        self,
-        package: EventPackage,
-        state: WorldState,
-        node: NodeDef | None,
-    ) -> str:
-        """保证包上有一条能单独读懂的来路（写回 ``package.lead``；用户 2026-10-28）。
-
-        以前事件只有 ``hook``（"这一刻发生了什么"），讲出去就是半句话：听众不知道
-        她本来在干什么、这东西是从哪儿冒出来的。这里按可信程度依次退：
-        模型写的 ``lead`` → 它的 ``scene``（本来就是"她此刻在哪、在做什么"）→
-        「她在某地待着、手边的事还没完」。**退到最后一档也总比半句话强**，
-        所以这条不进重生成闸，只补值。
-        """
-
-        hook = " ".join(str(package.hook or "").split())
-        lead = " ".join(str(package.lead or "").split())
-        if lead and lead != hook:
-            package.lead = lead
-            return lead
-        scene = " ".join(str(package.scene or "").split())
-        if scene and scene != hook:
-            package.lead = scene
-            return scene
-        _key, place_name = self._event_place(package, state)
-        where = str(place_name or getattr(node, "name", "") or "").strip() or "手边"
-        package.lead = f"她本来在{where}待着，手边的事还没做完"
-        return package.lead
-
-    @staticmethod
-    def _event_text_links(text: str, haystack: str) -> bool:
-        """``text`` 和 ``haystack`` 之间有没有可指认的关联（整段命中或二字重叠）。"""
-
-        source = "".join(str(text or "").split())
-        target = "".join(str(haystack or "").split())
-        if not source or not target:
-            return False
-        if source[:12] in target:
-            return True
-        grams = {source[index : index + 2] for index in range(max(0, len(source) - 1))}
-        return any(gram in target for gram in grams)
-
-    def _event_quality_issues(
-        self,
-        package: EventPackage,
-        state: WorldState,
-        node: NodeDef | None,
-        *,
-        current_action: str = "",
-        chat_summary: str = "",
-    ) -> list[str]:
-        """质量闸：这一件事够不够具体、有画面、跟地点和手头的事接得上。
-
-        返回问题代号；只有 ``EVENT_QUALITY_FATAL`` 里的才值得重生成，
-        其余（``no_stake`` 之类）补一个中性值就行。
-        """
-
-        issues: list[str] = []
-        hook = " ".join(str(package.hook or "").split())
-        title = " ".join(str(package.title or "").split())
-        lead = " ".join(str(package.lead or "").split())
-        if len(hook) < 6:
-            issues.append("hook_too_short")
-        # 来路（用户 2026-10-28）：只有 hook 的事件讲出去就是半句话。微事件只进
-        # 记忆、不进聊天，允许省略；小事件/大事件必须能一句话说清它是怎么来的。
-        if str(getattr(package, "tier", "") or "") != "micro" and len(lead) < 8:
-            issues.append("no_lead")
-        if lead and hook and lead == hook:
-            issues.append("lead_repeats_hook")
-        if any(word in hook or word in title for word in EVENT_HOOK_META_WORDS):
-            issues.append("hook_meta")
-        _key, place_name = self._event_place(package, state)
-        if not str(place_name or "").strip():
-            issues.append("no_place")
-        else:
-            # 地点自洽：hook 里点了**另一个**地点名，说的却不是这里 → 对不上
-            for item in list(getattr(self.world, "nodes", None) or []):
-                name = str(getattr(item, "name", "") or "").strip()
-                if name and name in hook and name not in str(place_name):
-                    issues.append("place_mismatch")
-                    break
-        stake = self._event_stake_of(package)
-        if not stake:
-            issues.append("no_stake")
-        elif any(word in stake for word in EVENT_STAKE_CLICHES):
-            issues.append("stake_cliche")
-        haystack = " ".join([hook, str(package.scene or ""), str(package.memory or ""), title])
-        # 地点关联：没写地点（默认就在她现在这儿）或写的就是她现在这儿 → 天然自洽。
-        # 只有"事情发生在别处"时才要求它跟当前动作 / 最近聊的事有一处指认。
-        near = str(getattr(node, "name", "") or state.node_id or "").strip()
-        declared = " ".join(str(package.place_name or package.place or "").split())
-        place_linked = (not declared) or (bool(near) and (declared in near or near in declared))
-        if not place_linked and (str(current_action).strip() or str(chat_summary).strip()):
-            linked = bool(place_name) and str(place_name) in haystack
-            if not linked and declared:
-                # 「她正在去商业街」也算跟这件发生在商业街的事接得上
-                linked = declared in "".join(str(current_action).split())
-            if not linked:
-                linked = any(
-                    self._event_text_links(source, haystack)
-                    for source in (current_action, str(chat_summary)[-300:])
-                    if str(source).strip()
-                )
-            if not linked:
-                issues.append("no_link")
-        return issues
-
-    def _conservative_event_package(
-        self, package: EventPackage, state: WorldState, node: NodeDef | None
-    ) -> EventPackage:
-        """两次都不过闸时留下的那一件：地点 + 一个不指向任何因果的小动静。"""
-
-        _key, place_name = self._event_place(package, state)
-        where = str(place_name or getattr(node, "name", "") or "").strip() or "手边"
-        package.hook = EVENT_NEUTRAL_HOOK.format(where=where)
-        if not str(package.title or "").strip():
-            package.title = f"{where}的一点小动静"
-        return package
-
-    def _state_persona_line(self, state: WorldState, node: NodeDef | None) -> str:
-        """给她/打杂模型看的一行状态（人话）。"""
-
-        bits = [
-            f"地点：{node.name if node else state.node_id or '未知'}",
-            f"心情：{state.mood}",
-            f"精力 {'不错' if state.energy > 0.6 else ('一般' if state.energy > 0.3 else '很低')}",
-        ]
-        current = state.current_action or {}
-        if current:
-            desc = str(current.get("desc") or current.get("type") or "")
-            if desc:
-                bits.append(f"正在做：{desc}")
-        if state.storm:
-            bits.append("有点上头")
-        return "；".join(bits)
-
-    async def _maybe_run_event(
-        self, state: WorldState, node: NodeDef | None, outcome: TickOutcome
-    ) -> None:
-        """tick 里的那一步：先推进等待中的求助，再看要不要出事。"""
-
-        config = self.world.events
-        if not bool(getattr(config, "enabled", True)):
-            return
-        now = self._event_time()
-        self._ensure_abilities(state)
-        # 掷骰时钟每 tick 都推进：过去的就让它过去，不攒"欠账"
-        gap = self._event_roll_gap_hours(state, now)
-        await self._advance_pending_help(state, node, outcome, now)
-
-        # 有线索等着续：接着演下一步
-        if await self._continue_thread(state, node, outcome, now):
-            return
-
-        # 挂起的跨天线索睡够了就重新接上（它本来就在，不算新事件）
-        self._wake_dormant_threads(state, now)
-
-        # 名额全满了就先别掷骰：独占在走、小事也占满，掷出来也开不了场
-        ambient_limit = max(0, int(getattr(config, "ambient_max", 2) or 0))
-        if (
-            self._exclusive_thread(state) is not None
-            and ambient_limit
-            and len(self._ambient_threads(state)) >= ambient_limit
-        ):
-            self._log("debug", "这次不安排事件：独占和保底的小事都还在走")
-            return
-
-        blocked = self._event_block_reason(state, now)
-        if blocked:
-            self._log("debug", f"这次不安排事件：{blocked}")
-            return
-        # 两件事之间硬性隔开：刚完结又来一件，群里看着就像在刷
-        gap_blocked = self._event_gap_reason(state, now)
-        if gap_blocked:
-            self._log("debug", f"这次不安排事件：{gap_blocked}")
-            return
-        tier, roll_info = self._roll_event_tier(state, now, gap)
-        if not tier:
-            self._last_roll_info = roll_info
-            return
-        await self._start_event(
-            state, node, outcome, tier=tier, source="roll", roll_info=roll_info
-        )
-
-    async def _start_event(
-        self,
-        state: WorldState,
-        node: NodeDef | None,
-        outcome: TickOutcome,
-        *,
-        tier: str,
-        seed: str = "",
-        source: str = "roll",
-        thread: dict[str, Any] | None = None,
-        roll_info: dict[str, float] | None = None,
-    ) -> None:
-        """开一件新事（或者给已有线索接上一步）。"""
-
-        config = self.world.events
-        package: EventPackage | None = None
-        now = self._event_time()
-        retry = bool(getattr(config, "retry_on_fail", True))
-        genre: dict[str, Any] | None = None
-        if seed:
-            # 用户投递的事件：照着他给的种子现编一件
-            package = await self._generate_event_package(
-                state, node, tier=tier, seed=seed, thread=thread, genre=None
-            )
-            if package is None and retry:
-                # 失败允许一次重试：模型偶尔只是这一把没写对（T15-S2）
-                self._log("debug", "事件包没生成出来，重试一次")
-                package = await self._generate_event_package(
-                    state, node, tier=tier, seed=seed, thread=thread, genre=None
-                )
-            if package is None:
-                package = self._seed_package(seed, tier=tier)
-        else:
-            # 题材由代码按权重掷（模型只会挑自己偏好的那类写），每一件都临场生成
-            genre = self._pick_genre(state, tier)
-            package = await self._generate_event_package(
-                state, node, tier=tier, thread=thread, genre=genre
-            )
-            if package is None and retry:
-                self._log("debug", "事件包没生成出来，重试一次")
-                package = await self._generate_event_package(
-                    state, node, tier=tier, thread=thread, genre=genre
-                )
-        if package is None:
-            # 重试也没成（没配模型 / 模型没给出可用的包）：这一轮就当没出事
-            self._log("debug", "事件生成没拿到可用的包，这次跳过")
-            await self._log_event(
-                state,
-                "event_skip",
-                {"tier": tier, "note": "生成模型没给出可用的事件包"},
-                outcome=outcome,
-            )
-            return
-
-        if thread is None:
-            # 名额在**生成之后**判：独占 / 可并存是事件包自己声明的（T15-S2）
-            blocked = self._event_slot_reason(state, package, now)
-            if blocked:
-                self._log("debug", f"这件事开不了场：{blocked}")
-                await self._log_event(
-                    state,
-                    "event_blocked",
-                    {
-                        "title": package.title,
-                        "tier": tier,
-                        "span": package.span,
-                        "exclusivity": package.exclusivity,
-                        "note": blocked,
-                    },
-                    outcome=outcome,
-                )
-                return
-
-        if thread is None:
-            place_key, place_name = self._event_place(package, state)
-            package.place = place_key
-            package.place_name = place_name
-            thread = new_thread(package, now=self._event_time(), scope=SCOPE_SESSION)
-            state.event_threads = [*list(state.event_threads or []), thread][-6:]
-            # 记下"这件事是什么时候开始的"：下一件要等 min_gap_minutes
-            state.last_event_started_at = self._event_time()
-            # 刚生成出来的包先算"验证过"：能不能做、要不要人帮忙由代码判（阶段 E2）
-            self._advance_thread_phase(thread, PHASE_VALIDATED, now=self._event_time())
-        else:
-            # 续线：只换"现在正在演的那一幕"，**初始前提 root 不动**（计划 §9 E1）。
-            # 以前这里直接覆盖 root，于是"她当初遇到的是什么"被后来的一幕顶掉了。
-            now = self._event_time()
-            set_current_step(thread, package, now=now)
-            self._advance_thread_phase(thread, PHASE_DISCUSSING, now=now)
-
-        if package.title:
-            state.event_recent_titles = [
-                *list(state.event_recent_titles or []),
-                package.title,
-            ][-10:]
-        genre_name = str((genre or {}).get("name") or "").strip()
-        if genre_name:
-            thread["genre"] = genre_name
-            state.event_recent_genres = [
-                *list(state.event_recent_genres or []),
-                genre_name,
-            ][-8:]
-            # 题材冷却的账：同一个题材用完之后要过一会儿才允许再抽中
-            state.event_genre_at = {
-                **dict(getattr(state, "event_genre_at", None) or {}),
-                genre_name: self._event_time(),
-            }
-
-        await self._log_event(
-            state,
-            "event",
-            {
-                "title": package.title,
-                "hook": package.hook,
-                "node": state.node_id,
-                "tier": package.tier,
-                "kind": package.kind,
-                "span": package.span,
-                "exclusivity": package.exclusivity,
-                "imagined": package.mode == MODE_IMAGINED,
-                "need_help": package.needs_help,
-                "source": package.source or source,
-                "thread": thread.get("id"),
-                "genre": genre_name or str(thread.get("genre") or ""),
-                "critical": bool(package.critical),
-                # 掷骰明细：时间差、当时的概率、掷出的值（排查"为什么突然连出两件"用）
-                "roll": dict(roll_info or {}),
-            },
-            outcome=outcome,
-        )
-
-        if package.tier == TIER_MICRO or not package.options:
-            await self._settle_micro(state, outcome, thread, package)
-            return
-        await self._run_event_step(state, node, outcome, thread, package)
-
-    def _seed_package(self, seed: str, *, tier: str = "small") -> EventPackage:
-        """用户投递的种子没有模型可用时的兜底：给三个通用选项。"""
-
-        text = " ".join(str(seed or "").split())
-        return event_from_payload(
-            {
-                "title": text[:16],
-                "scene": "",
-                "hook": text,
-                "tier": tier,
-                "kind": KIND_SOLO,
-                "options": [
-                    {"desc": "硬着头皮上", "abilities": ["composure"]},
-                    {"desc": "换个更稳的办法", "abilities": ["wits"]},
-                    {"desc": "先放一放", "no_check": True},
-                ],
-            },
-            source="user",
-        ) or EventPackage(title=text[:16], hook=text, tier=tier)
-
-    def _cached_decision(self, thread: dict[str, Any]) -> Decision | None:
-        """把线索里存的那次抉择还原出来（超时自己收尾时要用）。"""
-
-        raw = thread.get("decision") if isinstance(thread, dict) else None
-        if not isinstance(raw, dict):
-            return None
-        return Decision(
-            pick=int(raw.get("pick") or -1),
-            desc=str(raw.get("desc") or ""),
-            abilities=[str(name) for name in list(raw.get("abilities") or [])],
-            difficulty_delta=float(raw.get("difficulty_delta") or 0.0),
-            no_check=bool(raw.get("no_check")),
-            reason=str(raw.get("reason") or ""),
-            say=dict(raw.get("say") or {}),
-            send_to=str(raw.get("send_to") or ""),
-        )
-
-    async def _run_event_step(
-        self,
-        state: WorldState,
-        node: NodeDef | None,
-        outcome: TickOutcome,
-        thread: dict[str, Any],
-        package: EventPackage,
-        *,
-        second_round: bool = False,
-        suggestions: Any = None,
-        recap: bool = False,
-    ) -> None:
-        """一步事件：她抉择 →（求助 or 判定）→ 结算。"""
-
-        options = self._render_options(state, package)
-        # 这一幕开始了：她正在琢磨这件事（阶段 E2 的状态机由代码推进）
-        self._advance_thread_phase(thread, PHASE_DISCUSSING, now=self._event_time())
-        scene_note = ""
-        if recap:
-            place = str(thread.get("place_name") or "")
-            scene_note = (
-                f"这件事发生在{('「' + place + '」') if place else '别处'}，"
-                "你现在人在别的地方、只是又想起了它——不要说成自己此刻就在那里，"
-                "也别描述现在的环境是那个地方。"
-            )
-        if self._audience_behind(state, thread):
-            # 阶段 E4：这个会话的人还没听过（或只听过前面几幕）——先交代一句再往下演，
-            # 别把"他们一直都知道"当成前提。
-            note = (
-                f"这个会话的人只知道这件事到第 {self._audience_known(state, thread)} 幕"
-                f"（现在是第 {thread_revision(thread)} 幕）：开口前先用一两句把前面发生过的"
-                "事交代清楚。"
-            )
-            scene_note = f"{scene_note}\n{note}" if scene_note else note
-        action_defs = self._event_action_defs(state, thread)
-        action_lines = self.event_action_lines(action_defs)
-        # 「先去做点什么」那一轮的预算：她可以连着查几次，查完就得拿主意
-        rounds_left = self._event_action_budget(state, thread)
-        decision = default_decision(package)
-        while True:
-            allow_act = bool(action_lines) and rounds_left > 0 and not second_round
-            system, prompt = self.prompts.build_event_decision_prompt(
-                persona_text=await self._persona_text(state.session_id),
-                title=package.title,
-                hook=package.hook,
-                options=options,
-                state_line=self._state_persona_line(state, node),
-                ability_line=self.abilities_line(state),
-                suggestions=suggestions.prompt_block() if suggestions is not None else "",
-                second_round=second_round,
-                scene_note=scene_note,
-                action_lines=action_lines if allow_act else "",
-                observations=self._event_observation_text(thread),
-                act_rounds_left=rounds_left,
-                session_directory=self.session_directory(state),
-                stake=self._event_stake_of(package),
-                tier=str(getattr(package, "tier", "") or ""),
-                failures=self._event_failure_lines(state),
-            )
-            reply = await self._ask_llm(state.session_id, system, prompt)
-            outcome.llm_calls += 1
-            parsed = parse_decision(
-                reply or "",
-                package,
-                allowed_actions={item.id for item in action_defs} if allow_act else set(),
-            )
-            decision = parsed or default_decision(package)
-            if decision.phase != PHASE_ACT or not decision.actions or not allow_act:
-                break
-            await self._run_event_action(state, node, outcome, thread, package, decision)
-            rounds_left -= 1
-        # 这件事她想说给谁听：她自己挑，挑不出来就留在原来的落点上
-        raw_target = str(decision.send_to or "").strip()
-        if raw_target:
-            picked = self.resolve_send_to(
-                state, raw_target, fallback="", here=str(outcome.home() or "")
-            )
-            if picked:
-                outcome.session_id = picked
-            else:
-                outcome.notes.append(
-                    f"她本来想跟「{raw_target}」说这件事，但那儿不在她能说话的地方里"
-                )
-        thread["decision"] = {
-            "pick": decision.pick,
-            "desc": decision.desc,
-            "abilities": list(decision.abilities),
-            # 难度偏移要一起存：超时/重放时用缓存抉择重算判定，丢了它概率就变了
-            "difficulty_delta": float(decision.difficulty_delta),
-            "no_check": bool(decision.no_check),
-            "reason": decision.reason,
-            "say": dict(decision.say),
-            "send_to": decision.send_to,
-        }
-        await self._log_event(
-            state,
-            "event_choice",
-            {
-                "title": package.title,
-                "desc": decision.desc,
-                "abilities": "、".join(
-                    ABILITY_LABELS.get(name, name) for name in decision.abilities
-                ),
-                "reason": decision.reason,
-            },
-            outcome=outcome,
-        )
-        # 她拿定主意了：方案这一刻算"定了"（阶段 E2），后面迟到的话只能用来讨论
-        self._advance_thread_phase(thread, PHASE_COMMITTED, now=self._event_time())
-
-        want_help = (
-            decision.ask_help
-            and not second_round
-            and bool(getattr(self.world.events, "intervene_enabled", True))
-            and package.tier != TIER_MICRO
-        ) or package.needs_help and not second_round
-        if want_help:
-            blocked = self._help_block_reason(state)
-            if blocked:
-                # 群里没人接话、或者她正在睡：这句话发出去只会显得莫名其妙，
-                # 直接让她自己拿主意（结果照样进记忆和日志）。
-                await self._log_event(
-                    state,
-                    "help",
-                    {"title": package.title, "stage": "alone", "note": blocked},
-                    outcome=outcome,
-                )
-                outcome.notes.append(f"没开口求助：{blocked}")
-                # 那几句是"求助的话"，不问了就别再拿去当结果说
-                # （`Decision.lines` 在没写 success/fail 时会退回 plan）
-                decision.say.pop("plan", None)
-                want_help = False
-        if want_help:
-            await self._ask_for_help(state, node, outcome, thread, package, decision)
-            return
-        await self._resolve_event_step(
-            state, node, outcome, thread, package, decision, suggestions=suggestions
-        )
-
-    def _render_options(self, state: WorldState, package: EventPackage) -> list[str]:
-        """把选项渲染成"带她的主观判断"的人话。不给概率数字。
-
-        T15：每个选项带上它自己的 ``risk``（这个做法没成会失去什么）。没有 risk 的
-        旧包不硬造，免得所有选项都挂着同一句空话。
-        """
-
-        lines: list[str] = []
-        for index, option in enumerate(package.options[:4]):
-            abilities = [name for name in option.abilities if name in ABILITIES]
-            ability_value = 0.6
-            if abilities:
-                values = normalize_abilities(state.abilities)
-                ability_value = sum(values.get(name, 0.6) for name in abilities) / len(abilities)
-            difficulty = max(0.05, min(0.95, float(package.difficulty) + float(option.difficulty)))
-            head = f"{index + 1}. {option.desc}"
-            risk = str(getattr(option, "risk", "") or "").strip()
-            if option.no_check:
-                tail = f"，放弃的代价：{risk}" if risk else ""
-                lines.append(f"{head}（稳，但这件事就算了{tail}）")
-                continue
-            probability = check_probability(ability_value, difficulty)
-            hint = subjective_hint(
-                probability,
-                affect=state.affect,
-                energy=state.energy,
-                composure=normalize_abilities(state.abilities).get("composure", 0.6),
-            )
-            names = "、".join(ABILITY_LABELS.get(name, name) for name in abilities)
-            head_line = f"{head}（{hint}，靠{names or '心性'}）" if abilities else f"{head}（{hint}）"
-            if risk:
-                head_line = f"{head_line}——没成会失去：{risk}"
-            lines.append(head_line)
-        if not lines:
-            lines = ["1. 硬着头皮上（差不多）", "2. 先放一放（稳）"]
-        return lines
-
-    async def _ask_for_help(
-        self,
-        state: WorldState,
-        node: NodeDef | None,
-        outcome: TickOutcome,
-        thread: dict[str, Any],
-        package: EventPackage,
-        decision: Decision,
-    ) -> None:
-        """她开口求助：发出去（可以分几条），然后进入活跃等待。"""
-
-        now = self._event_time()
-        config = self.world.events
-        lines = [str(item.get("text") or "") for item in decision.lines("plan")]
-        lines = [text for text in lines if text.strip()]
-        if not lines:
-            lines = await self._compose_help_lines(state, package)
-        lines = lines[: self._event_say_limit("ask")]
-        asked_revision = thread_revision(thread)
-        state.pending_help = {
-            "thread_id": thread.get("id"),
-            "title": package.title,
-            "state": "active",
-            "asked_at": float(now),
-            "active_until": float(now) + max(30.0, float(getattr(config, "active_seconds", 180.0))),
-            "idle_until": 0.0,
-            "reminder_sent": False,
-            "suggestions": [],
-            # 阶段 E4：求助真的发给谁了、那时她知道到第几版——
-            # 回执（平台 message id）落在这条 share 记录上，跨群也不会把别人的回应
-            # 误算成"接住了这次求助"。
-            "asked_session": str(state.session_id or ""),
-            "asked_revision": asked_revision,
-            # 她当时是怎么问的：等没人接、要写那句自我圆场时得知道上文
-            "asked": " / ".join(lines)[:120],
-        }
-        thread["asked_session"] = str(state.session_id or "")
-        thread["asked_revision"] = asked_revision
-        self._mark_audience(thread, state.session_id, asked_revision)
-        outcome.messages.extend(lines)
-        outcome.speech_kind = "event"
-        await self._log_event(
-            state,
-            "help",
-            {
-                "title": package.title,
-                "stage": "ask",
-                "text": " / ".join(lines),
-                "wait_seconds": int(getattr(config, "active_seconds", 180.0)),
-            },
-            outcome=outcome,
-        )
-        state.add_event("event_help", {"title": package.title})
-        # 她已经把这件事说给群里了：进入"大家一起商量"的阶段（阶段 E2）
-        self._advance_thread_phase(thread, PHASE_DISCUSSING, now=now)
-        if not thread.get("deadline"):
-            # 等回音也要有期限：到点她自己拿主意（§9 E3 的"超时角色自主选择"）
-            set_thread_deadline(
-                thread,
-                float(now) + max(30.0, float(getattr(config, "active_seconds", 180.0))),
-            )
-
-    async def _compose_help_lines(
-        self, state: WorldState, package: EventPackage
-    ) -> list[str]:
-        """求助那两句让她自己说；模型不可用时才用一句兜底。
-
-        以前是代码拼死的一句「有人吗」：不管遇上什么都一样，群里看着像机器人。
-        """
-
-        helper = self.helper_llm or self.llm
-        hook = _clip_text(package.hook, 60).rstrip("。")
-        fallback = [f"{hook}……这可怎么办" if hook else "遇到点事……"]
-        if helper is None:
-            return fallback
-        try:
-            system, prompt = self.prompts.build_help_ask_prompt(
-                persona_text=await self._persona_text(state.session_id),
-                title=package.title,
-                hook=package.hook,
-                lead=package.lead,
-                # 2026-11-02（用户）：求助可以打断正在进行的聊天，但她得先看见
-                # 你们正在聊什么，才能自己把话拐过去——不然就是"突然插播"。
-                recent_chat=(
-                    self.chat_window(state) if self.conversation_active(state) else None
-                ),
-            )
-        except Exception:
-            return fallback
-        reply = await self._ask_helper(state.session_id, system, prompt)
-        if not reply:
-            return fallback
-        lines: list[str] = []
-        payload = extract_json_object(reply)
-        if isinstance(payload, dict):
-            raw = payload.get("lines")
-            if isinstance(raw, str):
-                raw = [raw]
-            lines = [
-                " ".join(str(item).split())
-                for item in list(raw or [])
-                if str(item).strip()
-            ]
-            # 返回了 JSON 但没有 lines：不要把她自己的乱 JSON 当话发出去
-            return [item[:60] for item in lines if item][:2] or fallback
-        lines = [" ".join(item.split()) for item in str(reply).splitlines() if item.strip()]
-        lines = [item[:60] for item in lines if item][:2]
-        return lines or fallback
-
-    def _max_say_lines(self) -> int:
-        """事件里她一次最多说几句。
-
-        求助那种"有人吗 / 我这是… / 怎么办啊"要分几条发，所以给得比平时宽松；
-        但绝对硬顶拦着，不会刷屏。
-        """
-
-        return self._event_say_limit("ask")
-
-    def _help_block_reason(self, state: WorldState) -> str:
-        """现在不适合开口求助的原因（空串 = 可以喊）。
-
-        群里没人接话时喊「有人吗」只有一种结果：她在那儿干等，群友看到一句
-        没头没尾的话——比她自己把事情办了还奇怪。
-        """
-
-        if self._is_asleep(state):
-            return "她在睡觉"
-        if not self.group_is_alive(state):
-            return "群里最近没人说话"
-        return ""
-
-    def _event_public_speech(self, state: WorldState) -> bool:
-        """事件里的话要不要发到群里。睡着（打盹也算）时只记状态和记忆。"""
-
-        return not self._is_asleep(state)
-
-    def _event_say_limit(self, kind: str = "ask") -> int:
-        """这一回她最多说几句（``kind``：``ask`` 求助 / ``result`` 结果 / ``beat`` 心跳）。"""
-
-        config = self.world.events
-        try:
-            base = int(getattr(config, "max_say_lines", 4) or 4)
-        except (TypeError, ValueError):
-            base = 4
-        try:
-            hard = int(getattr(config, "max_say_lines_hard", 6) or 6)
-        except (TypeError, ValueError):
-            hard = 6
-        limit = max(1, min(base, hard))
-        if kind == "result":
-            # T15-S1：一回合只说一条——事件说完结果就收，不连着发第二句。
-            limit = 1
-        elif kind == "beat":
-            limit = 1
-        return limit
-
-    async def _resolve_event_step(
-        self,
-        state: WorldState,
-        node: NodeDef | None,
-        outcome: TickOutcome,
-        thread: dict[str, Any],
-        package: EventPackage,
-        decision: Decision,
-        *,
-        suggestions: Any = None,
-        forced: bool = False,
-    ) -> None:
-        """判定 + 结算 + 她的话。"""
-
-        now = self._event_time()
-        config = self.world.events
-        values = normalize_abilities(state.abilities)
-        ability = (decision.abilities or ["wits"])[0]
-        ability_value = values.get(ability, 0.6)
-        # T16：上一次没成留下的**一次性**降难补偿，这里用掉、用完清零。
-        retry_bonus = self._take_event_retry_bonus(thread)
-        difficulty = max(
-            0.05,
-            min(
-                0.95,
-                float(package.difficulty)
-                + float(decision.difficulty_delta)
-                - float(retry_bonus),
-            ),
-        )
-        if decision.no_check:
-            # 她选了「先不做」：不掷骰，也不长能力值
-            from .events import CheckResult
-
-            modifiers: list[tuple[str, float]] = []
-            check = CheckResult(
-                ability=ability,
-                ability_value=ability_value,
-                difficulty=difficulty,
-                tier=TIER_SKIP,
-            )
-        else:
-            modifiers = situational_modifiers(
-                energy=state.energy,
-                affect=state.affect,
-                alignment=int(getattr(suggestions, "alignment", 0) or 0)
-                if bool(getattr(config, "suggest_tools", True))
-                else 0,
-                failed_before=any(
-                    str(step.get("tier") or "") == "fail"
-                    for step in list(thread.get("steps") or [])
-                ),
-            )
-            check = roll_check(
-                ability=ability,
-                ability_value=ability_value,
-                difficulty=difficulty,
-                modifiers=modifiers,
-                roll=self.rng.random,
-            )
-        await self._log_event(
-            state,
-            "event_check",
-            {
-                "title": package.title,
-                "ability": ABILITY_LABELS.get(ability, ability),
-                "ability_value": round(ability_value, 3),
-                "difficulty": round(difficulty, 3),
-                "probability": check.probability,
-                "roll": check.roll,
-                "tier": check.label,
-                "skip": bool(decision.no_check),
-                "retry_bonus": round(float(retry_bonus), 3),
-                "modifiers": [
-                    {"label": label, "factor": factor} for label, factor in modifiers
-                ],
-            },
-            outcome=outcome,
-        )
-
-        settlement = await self._settle_event(
-            state,
-            node,
-            package,
-            decision,
-            check=check,
-            suggestions=suggestions,
-            thread=thread,
-        )
-        delta, spent = clamp_ability_delta(
-            settlement.ability_delta,
-            spent_today=state.ability_spent_today,
-            day=state.ability_day,
-            today=self.world_day_key(now),
-        )
-        if check.tier == TIER_SKIP:
-            # 她选了「先不做」：没上手就没有长进（计划 §9 E1：skip/no_check 不涨技能）。
-            # 结算模型有时仍会给一点 ability_delta，这里直接丢掉，免得"放弃"也能练级。
-            delta = {}
-            spent = state.ability_spent_today
-        if delta:
-            state.abilities = apply_ability_delta(state.abilities, delta)
-        state.ability_day = self.world_day_key(now)
-        state.ability_spent_today = spent
-        if settlement.state_delta:
-            self.dynamics.apply_pulse(
-                state,
-                settlement.state_delta,
-                now=now,
-                cause=f"刚才那件事（{package.title}）",
-            )
-        if package.effects:
-            # T16：事件包自己写好的状态脉冲，**small / big 也吃**（以前只有微事件吃得到，
-            # 于是大事件写成 effects: {energy: -0.2} 也毫无作用）。单字段幅度夹到护栏内。
-            effects = clamp_event_effects(package.effects, energy=float(state.energy))
-            if effects:
-                self.dynamics.apply_pulse(
-                    state,
-                    effects,
-                    now=now,
-                    cause=f"刚才那件事（{package.title}）",
-                )
-        # 判定档位本身也带一点情绪：成功偏正面、失败偏负面（可关）
-        if bool(getattr(config, "result_emotion", True)):
-            pulse = tier_emotion(check.tier)
-            if pulse:
-                self.dynamics.apply_pulse(
-                    state,
-                    pulse,
-                    now=now,
-                    cause=f"刚才那件事（{package.title}）",
-                )
-                state.mood = self.dynamics.derive_mood(state)
-        # T16：没成要有代价。放在这里（而不是日志之后）是为了让 cost 写进
-        # ``settlement.outcome`` 的那半句，顺着下面的日经历、记忆、步子和她的话一路带下去。
-        await self._apply_event_cost(
-            state,
-            outcome,
-            thread,
-            package,
-            settlement,
-            check=check,
-            decision=decision,
-        )
-        if settlement.outcome:
-            keep = max(1, int(getattr(config, "event_digest_lines", 12) or 12))
-            state.event_digest = [
-                *list(state.event_digest or []),
-                f"{package.title}：{settlement.outcome}",
-            ][-keep:]
-        if not check.ok:
-            # T15：没成的事单独记一行，下一回合抉择时喂给模型——她得记得自己栽过，
-            # 不然"失败"在提示词里永远只是概率，不是代价。
-            self._note_event_failure(state, package, settlement)
-        if settlement.memory or settlement.outcome:
-            # 记忆记在**事件发生的地点**，不是她此刻的位置：
-            # 否则"在窗边"会把逛街被跟的事记进窗边，以后按地点根本搜不到。
-            place_key, place_name = self._event_place(package, state)
-            content = str(settlement.memory or settlement.outcome)[:120]
-            if place_name and place_name not in content:
-                content = f"在{place_name}：{content}"[:120]
-            self.memory.remember(
-                session_id=state.session_id,
-                persona_id="",
-                node_id=place_key,
-                content=content,
-                memory_type=SCENE,
-                emotion=state.mood,
-                weight=0.4,
-                affect=state.affect,
-                valence=state.valence,
-            )
-
-        followup = str(settlement.followup or "").strip()
-        span = thread_span(thread)
-        steps_limit, minutes_limit = self._event_span_limits(span)
-        # T15-S2：上限按跨度取（scene 6 步 / 120 分钟，hours 12 步 / 72 小时，
-        # days 40 步 / 30 天）。days 档只是"最后的"天花板，收尾仍由剧情判。
-        exhausted = thread_exhausted(
-            thread,
-            now=now,
-            max_steps=steps_limit,
-            max_minutes=minutes_limit,
-            span=span,
-        )
-        if exhausted and span == SPAN_DAYS:
-            # 跨天的事按步数 / 剧情收尾；真到 30 天也只是"走到 dormant"，
-            # 硬关由 _continue_thread 的 dormant 分支负责（不在这里硬删）。
-            self._log(
-                "debug",
-                f"跨天线索到了上限（{steps_limit} 步 / {minutes_limit:.0f} 分钟），准备挂起",
-            )
-        exhausted_days = bool(exhausted and span == SPAN_DAYS)
-        if exhausted and not exhausted_days:
-            followup = ""
-        elif not followup and self._event_must_continue(thread, tier=package.tier):
-            # 大事件不许一步收尾：模型忘了留伏笔时由代码补一步，
-            # 否则"有人找我麻烦"下一句就变成"我自己解决了"，看着特别潦草。
-            followup = (
-                # T15-S1：这里以前补的是"…还没完，下一步得接着处理"——一句系统播报，
-                # 会原样进提示词的「# 还没完」和她自己的记录。改成中性的"还有下文"。
-                f"{package.title}还有下文"
-            )
-        # 这一幕能不能说出口：**必须在 append_step 之前算**——
-        # 那之后步数就变成"下一幕"了，开会话的判定会整体错开一幕。
-        share_allowed = self._event_share_allows(
-            state, tier=package.tier, thread=thread, followup=followup
-        )
-        share_step = self._event_step_no(thread)
-        # 下一幕隔多久：模型可以在结算里自己定（``next_gap``，分钟），
-        # 配置里的 step_gap_seconds 既是最小值也是它的兜底；跨度大的档另有节奏
-        # 与下限（hours 30–90 分钟、days 约一天一次，见 core/events.py 的
-        # ``span_gap_seconds``），免得"跨天的事"一小时内推完八步。
-        base_gap = max(0.0, float(getattr(config, "step_gap_seconds", 60.0) or 60.0))
-        if str(package.tier or "").strip().lower() == TIER_BIG:
-            # 大事件要演两幕以上，间隔太密会看着像刷屏
-            base_gap = max(
-                base_gap,
-                max(0.0, float(getattr(config, "big_step_gap_minutes", 0.0) or 0.0)) * 60.0,
-            )
-        asked_gap = float(getattr(settlement, "next_gap_minutes", 0.0) or 0.0) * 60.0
-        next_gap = span_gap_seconds(
-            span, base_gap=base_gap, asked_gap=asked_gap, rng=self.rng
-        )
-        if span == SPAN_HOURS:
-            # 单步间隔的上限也可配（``hours_max_step_gap_minutes``，默认 90 分钟）
-            cap = float(getattr(config, "hours_max_step_gap_minutes", 90.0) or 0.0) * 60.0
-            if cap > 0:
-                # 但不管怎么配，两步之间也不许挤进 30 分钟以内（防刷）
-                next_gap = max(30.0 * 60.0, min(next_gap, cap))
-        append_step(
-            thread,
-            outcome={
-                "status": "open" if followup else "closed",
-                "followup": followup,
-                "next_step_gap": next_gap,
-            },
-            now=now,
-            step={
-                "desc": decision.desc,
-                # 阶段 E2/E3：这一幕最后定下来的做法（证据可查：受过的建议 + 结果）
-                "committed_approach": decision.desc,
-                "ability": ABILITY_LABELS.get(ability, ability),
-                "tier": check.tier,
-                "tier_label": check.label,
-                "result": settlement.outcome,
-                "ability_delta": dict(delta),
-                "suggestions": int(getattr(suggestions, "alignment", 0) or 0),
-            },
-        )
-        if not followup:
-            # 收尾走统一记账：清挂起 / 下次推进，独占再留一段冷却（T15-S2）
-            self._note_thread_closed(state, thread, now)
-        # 她自己的账：每一幕的结果并进这一条（不是每幕一条，免得读起来像流水账）
-        line = str(settlement.memory or settlement.outcome or "").strip()
-        if line:
-            old = str(thread.get("line") or "").strip()
-            thread["line"] = (f"{old}；{line}" if old else line)[:220]
-        # 事实提交（阶段 E2）：这一幕的结果从这一刻起不可改写
-        self._advance_thread_phase(thread, PHASE_OUTCOME_COMMITTED, now=now)
-        self._advance_thread_phase(
-            thread,
-            PHASE_FOLLOWUP_READY if followup else PHASE_CLOSED,
-            now=now,
-        )
-        if exhausted_days and followup:
-            # 跨天的事到了天花板也不硬关：挂成 dormant，等叫醒再接着演（T15-S2）
-            thread["status"] = THREAD_DORMANT
-            thread["dormant_at"] = float(now)
-            thread["next_step_at"] = 0.0
-            thread["updated_at"] = float(now)
-            await self._log_event(
-                state,
-                "event_dormant",
-                {"title": package.title, "stage": "ceiling", "span": span},
-                outcome=outcome,
-            )
-            self._log("debug", f"跨天线索到了上限，先挂起：{package.title}")
-
-        # 结果已经进线索了，现在才让她说话（阶段 E1：发言跟着已提交的事实走，
-        # 不再是"预先写两版台词、按结果挑一版"）。
-        said, speech_intent = await self._compose_event_speech(
-            state,
-            node,
-            outcome,
-            thread,
-            package,
-            decision,
-            settlement,
-            check,
-            followup=followup,
-            share_allowed=share_allowed,
-        )
-        # 先沉淀进记忆，再决定这一句能不能说出口：静默的幕也该留下"她经历过"的痕迹
-        # （T15-S1：只进记忆，不进 recent_chat）
-        self._note_event_memory(state, package, settlement, thread, followup=followup)
-        if said and not share_allowed:
-            # 睡着（或这一档本来就是静默推演）时事件照演，但不在群里出声——
-            # 群友只会看到"她说自己在睡觉，却在群里讲话"。
-            outcome.notes.append(f"这一幕按策略没有发到群里（{package.title}）")
-            await self._log_event(
-                state,
-                "event_mute",
-                {
-                    "title": package.title,
-                    "tier": package.tier,
-                    "share": self._event_share_mode(package.tier),
-                    "step": share_step,
-                    "text": " / ".join(said)[:160],
-                },
-                outcome=outcome,
-            )
-            said = []
-        if said:
-            # 阶段 E4：真正说出口的那一版，才是听众知道的那一版。source_id /
-            # information_revision 挂到 outcome 上，_deliver 登记 share 时会带上；
-            # 平台回执（outbound_message_id）与"哪个会话的人知道到第几版"
-            # 都能从这条记录追回来。
-            outcome.source_id = str(thread.get("id") or "")
-            outcome.information_revision = thread_revision(thread)
-            self._mark_audience(thread, state.session_id, thread_revision(thread))
-            outcome.messages.extend(said)
-            outcome.speech_kind = "event"
-        await self._log_event(
-            state,
-            "event_result",
-            {
-                "title": package.title,
-                "outcome": settlement.outcome,
-                "tier": check.label,
-                "ability_delta": {
-                    ABILITY_LABELS.get(name, name): round(value, 3)
-                    for name, value in delta.items()
-                },
-                "followup": followup,
-                "closed": not followup,
-                "speech_intent": speech_intent,
-                "speech": " / ".join(said)[:200],
-                "suggestions": getattr(suggestions, "digest", lambda: "")()
-                if suggestions is not None
-                else "",
-            },
-            outcome=outcome,
-        )
-        await self._maybe_photo_for_event(state, node, outcome, thread, package)
-        await self._maybe_topic_for_event(state, thread, package, settlement)
-
-    async def _compose_event_speech(
-        self,
-        state: WorldState,
-        node: NodeDef | None,
-        outcome: TickOutcome,
-        thread: dict[str, Any],
-        package: EventPackage,
-        decision: Decision,
-        settlement: Any,
-        check: Any,
-        *,
-        followup: str,
-        share_allowed: bool,
-    ) -> tuple[list[str], str]:
-        """这一幕已经发生之后，她说哪一句（阶段 E1/E5）。
-
-        事实先提交进线索，这里只让模型**照着已发生的事**说话：不许改结果、
-        不许把"打算做"说成"已经做了"。模型不可用（或没写出可用的台词）时退回
-        她抉择时写的那一句；再没有就不说。
-        """
-
-        limit = self._event_say_limit("result")
-        planned = [
-            str(item.get("text") or "").strip()
-            for item in decision.lines("plan")
-            if str(item.get("text") or "").strip()
-        ][:limit]
-        if self.llm is None:
-            return planned, SPEECH_INTENT_OUTCOME
-        system, prompt = self.prompts.build_event_speech_prompt(
-            persona_text=await self._persona_text(state.session_id),
-            title=str(package.title or thread.get("title") or ""),
-            lead=str(package.lead or (thread.get("root") or {}).get("lead") or ""),
-            initial=str((thread.get("root") or {}).get("hook") or ""),
-            current=str(current_step_payload(thread).get("hook") or ""),
-            desc=str(decision.desc or ""),
-            tier_label=str(getattr(check, "label", "") or ""),
-            outcome=str(getattr(settlement, "outcome", "") or ""),
-            followup=followup,
-            audience=self._event_audience_line(state, thread),
-            contributions=self._event_contribution_lines(thread),
-            last_line=str(thread.get("line") or ""),
-            revision=thread_revision(thread),
-            shared=bool(share_allowed),
-        )
-        # 用户 m08857：这一幕的台词是在这之前开始准备的。要是这中间有人说了新话
-        # （对方接了她的求助、群里有人开口），这句"事件发言 / 看图说话"就过期了——
-        # 事实已经提交，话不必再说；等下一幕按新的现场重新说。
-        started_at = self._now()
-        reply = await self._ask_llm(state.session_id, system, prompt)
-        outcome.llm_calls += 1
-        if self.new_request_since(state.session_id, started_at):
-            outcome.notes.append("有人刚说了新的话：这一幕的台词作废")
-            self._log("debug", "准备事件台词这会儿有人说了新话：这一幕不说了")
-            return [], SPEECH_INTENT_QUIET
-        intent, lines = parse_event_speech(reply or "")
-        said = [
-            str(item.get("text") or "").strip()
-            for item in lines
-            if str(item.get("text") or "").strip()
-        ][:limit]
-        # T15-S1：模型爱把"我做了 A，然后 B"拆成两三条发出来。这里硬砍成一条
-        # （留第一条），提示词里也写死了——一回合只说一条，只写一个细节。
-        said = said[:1]
-        if not said:
-            # 模型选了 quiet，或者没写出可用的台词：退回她抉择时那一句
-            return ([] if intent == SPEECH_INTENT_QUIET else planned), intent
-        return said, intent
-
-    def _event_contribution_lines(self, thread: dict[str, Any] | None) -> str:
-        """群友对这件事说过的话（阶段 E3 会往里写；没有就空着）。"""
-
-        rows = list((thread or {}).get("contributions") or [])
-        lines = []
-        for item in rows[-4:]:
-            if not isinstance(item, dict):
-                continue
-            who = str(item.get("who_name") or item.get("user") or "有人").strip()
-            point = " ".join(str(item.get("text") or item.get("point") or "").split())[:60]
-            if point:
-                lines.append(f"- {who}：{point}")
-        return "\n".join(lines)
-
-    def _event_audience_line(self, state: WorldState, thread: dict[str, Any] | None) -> str:
-        """这件事各个会话的人知道到哪一幕（阶段 E4）。"""
-
-        known = (thread or {}).get("audience")
-        parts: list[str] = []
-        if isinstance(known, dict):
-            for session_id, revision in list(known.items())[:4]:
-                try:
-                    value = int(revision or 0)
-                except (TypeError, ValueError):
-                    value = 0
-                if value > 0:
-                    parts.append(f"「{session_id}」那儿的人知道到第 {value} 幕")
-        info = state.pending_help or {}
-        if str(info.get("state") or "") in ("active", "idle"):
-            parts.append("群里的人只知道你开口问的那件事")
-        return "；".join(parts)
-
-    def _mark_audience(self, thread: dict[str, Any], session_id: str, revision: int) -> None:
-        """记下"哪个会话的人知道到第几版"（阶段 E4）。
-
-        只往大写：晚到的会话看到的是新一版，先前那个会话知道的程度不会因此回退。
-        没有回执的会话（没发出去、平台没回执）不该被写进来——调用方只在**真发出去**
-        之后才调它。
-        """
-
-        session = str(session_id or "").strip()
-        if not session:
-            return
-        audience = thread.get("audience")
-        if not isinstance(audience, dict):
-            audience = {}
-            thread["audience"] = audience
-        try:
-            value = int(revision or 0)
-        except (TypeError, ValueError):
-            value = 0
-        try:
-            current = int(audience.get(session) or 0)
-        except (TypeError, ValueError):
-            current = 0
-        audience[session] = max(current, value)
-
-    async def _maybe_topic_for_event(
-        self,
-        state: WorldState,
-        thread: dict[str, Any] | None,
-        package: EventPackage,
-        settlement: Any,
-    ) -> None:
-        """普通事件的收尾留着当谈资（计划 §9 E2：偏安静，但要留下 topic）。
-
-        大事件本身就演给所有人看，不需要再转述一遍；micro / small 的结果登记成
-        候选谈资，她日后聊天时才能自然提起"我前两天把盒盖拧死了"。谈资开关关着
-        （默认）时 ``register_source_topic`` 自己返回 None，什么都不做。
-        """
-
-        tier = str(package.tier or "").strip().lower()
-        if tier == TIER_BIG:
-            return
-        line = " ".join(
-            str(
-                getattr(settlement, "memory", "")
-                or getattr(settlement, "outcome", "")
-                or (thread or {}).get("line")
-                or ""
-            ).split()
-        )
-        if not line:
-            return
-        episode = str((thread or {}).get("id") or "")
-        # 事件是**世界自己演出来的公开经过**，没有"涉及谁"的声明：按普通档记，
-        # 只在本会话组里流通。这里显式传值（而不是靠默认值）是为了让"四类素材
-        # 各自怎么定档"在一处看得全（清单 §2.2 第 3 条）。
-        await self.register_source_topic(
-            state,
-            summary=f"{package.title}：{line}",
-            source_kind=SOURCE_KIND_EVENT,
-            facts=(line,),
-            episode_id=episode,
-            source_event_ids=(episode,) if episode else (),
-            details={"title": package.title, "tier": tier, "kind": package.kind},
-            # 重要度是"多要紧才值得她主动提"（topics.proactive_min_importance 的门槛）：
-            # 大事给得高、小事给得低，别反着来。
-            # micro（最小档）必须 < small（次小档）；big 在上面已经 return，落不到这里。
-            importance=0.4 if tier == TIER_MICRO else 0.7,
-            # 同一件事只留一条谈资（阶段 C3：同 key 不抢）
-            topic_id=episode,
-            sensitivity=VISIBILITY_NORMAL,
-            origin_session_id=str(state.session_id or ""),
-        )
-
-    def _photo_action_id(self) -> str:
-        """事件出图用哪个动作：按配置里的顺序挑第一个启用、且带指令的。"""
-
-        for name in list(getattr(self.world.events, "photo_actions", []) or []):
-            action = self.world.action_map().get(str(name).strip())
-            if action is None or not action.enabled:
-                continue
-            if str(getattr(action, "llm_level", "")) == "command" and not str(
-                getattr(action, "trigger_command", "") or ""
-            ).strip():
-                continue
-            return action.id
-        return ""
-
-    async def photo_now(
-        self,
-        state: WorldState,
-        *,
-        intent: str = "",
-        reason: str = "",
-    ) -> str:
-        """现在让她拍一张：走「事件出图」那条路（按配置挑一个**已启用**的内置拍照动作）。
-
-        给扩展用的公开接口（H 那一套的「本场发送照片的概率」掷中就调它）。这里
-        **不看**出图指令在不在：指令型动作自己会把指令交给 AstrBot 去执行，没装
-        对应插件时它会记一条"没有可用的指令通道"——这条路照样算走通，等装了出图
-        插件就真能出图。返回用了哪个动作 id；``""`` = 没有可用的拍照动作。
-        """
-
-        action_id = self._photo_action_id()
-        if not action_id:
-            return ""
-        text = str(intent or "").strip() or "拍一张现在的样子，画面里带上此刻的环境。"
-        planned = PlannedAction(type=action_id, intent=text, content=text)
-        outcome = TickOutcome(state.session_id)
-        node = self.node(state.node_id) or self.node(self.default_node_id())
-        await self._execute_actions(
-            state, node, outcome, [planned], depth=0, autonomous=True
-        )
-        await self._log_event(
-            state,
-            "photo",
-            {
-                "action": action_id,
-                "why": str(reason or "有人让她拍的").strip(),
-                "notes": [str(item) for item in list(outcome.notes)[:4]],
-            },
-        )
-        return action_id
-
-    def _photo_urge(self, state: WorldState, package: EventPackage, tendency: float) -> float:
-        """这次事件里"想不想拍一张"：中间倾向由几个因素加权，0 与 1 是两端承诺。
-
-        `photo_tendency` 的两端是硬承诺，中间是"看情况"：
-
-        - `0`：这套机制不出图（调用方已经提前返回，这里再兜一层）；
-        - `≥1`：合理且能力可用就该拍，**不因为心情差、没力气被压下去**；
-        - 中间：基础倾向 × 心情（效价）× 心潮（affect）× 精力（energy）× 这件事的分量
-          （`package.difficulty` 当"值不值得记"）。四个系数在各自的默认值上都等于 1，
-          所以**默认状态下的中间值还是原来那个数**，只是心情好 / 还精神 / 事情大时更容易拍、
-          蔫着 / 累着 / 事小时更不容易拍。
-        """
-
-        base = float(tendency or 0.0)
-        if base <= 0.0:
-            return 0.0
-        if base >= 1.0:
-            return 1.0
-
-        def unit(value: Any, default: float) -> float:
-            try:
-                number = float(value)
-            except (TypeError, ValueError):
-                number = float(default)
-            return min(1.0, max(0.0, number))
-
-        factors = (
-            1.0 + 0.6 * (unit(getattr(state, "valence", 0.5), 0.5) - 0.5),
-            1.0 + 0.3 * (unit(getattr(state, "affect", 0.3), 0.3) - 0.3),
-            1.0 + 0.4 * (unit(getattr(state, "energy", 0.6), 0.6) - 0.6),
-            1.0 + 0.2 * (unit(getattr(package, "difficulty", 0.5), 0.5) - 0.5),
-        )
-        urge = base
-        for factor in factors:
-            urge *= factor
-        return min(1.0, max(0.0, urge))
-
-    def _photo_scene(self, thread: dict[str, Any]) -> str:
-        """这一幕的身份：阶段 + 已经走了几步 + 改版号。换一幕就换一个值。"""
-
-        steps = [
-            item for item in list(thread.get("steps") or []) if isinstance(item, dict)
-        ]
-        return f"{thread.get('phase') or ''}:{len(steps)}:{thread_revision(thread)}"
-
-    async def _maybe_photo_for_event(
-        self,
-        state: WorldState,
-        node: NodeDef | None,
-        outcome: TickOutcome,
-        thread: dict[str, Any],
-        package: EventPackage,
-    ) -> None:
-        """事件每一幕推进 / 完结时，按概率让她拍一张（图会带上这件事的内容）。
-
-        出图动作自己会说话（``on_complete=llm_followup``），所以这里只负责
-        把"现在发生了什么"写进意图，让图跟剧情对得上。
-
-        拍不拍是**每一幕各掷一次**：剧情往前走一格就重新掷；同一幕最多一张，
-        整件事的总张数由 ``events.photo_max_per_event`` 兜着（0 = 不限）。
-        """
-
-        config = self.world.events
-        # 新名字是 photo_tendency（每一幕各掷一次）。旧世界里写 photo_chance 的
-        # 照样按它来——**看配置里到底写了哪个**，而不是"谁有值就用谁"（两者都有默认值）。
-        written = set(getattr(config, "model_fields_set", ()) or ())
-        if "photo_tendency" in written:
-            raw_chance = getattr(config, "photo_tendency", 0.0)
-        elif "photo_chance" in written:
-            raw_chance = getattr(config, "photo_chance", 0.0)
-        else:
-            raw_chance = getattr(config, "photo_tendency", 0.0)
-        try:
-            chance = float(raw_chance or 0.0)
-        except (TypeError, ValueError):
-            chance = 0.0
-        if chance <= 0:
-            return
-        try:
-            cap = int(float(getattr(config, "photo_max_per_event", 0) or 0))
-        except (TypeError, ValueError):
-            cap = 0
-        taken = int(thread.get("photo_count") or 0)
-        if cap > 0 and taken >= cap:
-            # 防刷图：这件事拍够张数就不再掷了（0 = 不限）
-            return
-        scene = self._photo_scene(thread)
-        if str(thread.get("photo_step") or "") == scene:
-            # 同一幕只掷一次；剧情往前走了才换一幕，换幕才会重新赌一把
-            return
-        thread["photo_step"] = scene
-        urge = self._photo_urge(state, package, chance)
-        thread["photo_roll"] = bool(self.rng.random() < urge)
-        if not thread.get("photo_roll"):
-            return
-        action_id = self._photo_action_id()
-        if not action_id:
-            return
-        steps = [item for item in list(thread.get("steps") or []) if isinstance(item, dict)]
-        last = steps[-1] if steps else {}
-        bits = [
-            f"你刚经历的事：{package.title}",
-            f"发生了什么：{package.hook}",
-        ]
-        if last.get("result"):
-            bits.append(f"结果：{last.get('result')}")
-        bits.append("拍一张和这件事对得上的照片，意图里写清画面内容与此刻的环境。")
-        intent = "；".join(str(item) for item in bits if str(item).strip())
-        planned = PlannedAction(type=action_id, intent=intent, content=intent)
-        await self._execute_actions(
-            state, node, outcome, [planned], depth=0, autonomous=True
-        )
-        thread["photo_taken"] = True
-        thread["photo_count"] = taken + 1
-        await self._log_event(
-            state,
-            "event_action",
-            {
-                "title": package.title,
-                "action": action_id,
-                "intent": intent,
-                "note": f"这一幕推进时顺手拍了张照（这件事第 {taken + 1} 张）",
-            },
-            outcome=outcome,
-        )
-
-    async def _settle_micro(
-        self,
-        state: WorldState,
-        outcome: TickOutcome,
-        thread: dict[str, Any],
-        package: EventPackage,
-    ) -> None:
-        """微事件：生成时就带好了结果与效果，这里只落账，**不再调模型**。"""
-
-        now = self._event_time()
-        delta, spent = clamp_ability_delta(
-            package.abilities,
-            spent_today=state.ability_spent_today,
-            day=state.ability_day,
-            today=self.world_day_key(now),
-        )
-        if delta:
-            state.abilities = apply_ability_delta(state.abilities, delta)
-        state.ability_day = self.world_day_key(now)
-        state.ability_spent_today = spent
-        if package.effects:
-            self.dynamics.apply_pulse(
-                state,
-                package.effects,
-                now=now,
-                cause=f"刚才那件小事（{package.title}）",
-            )
-        result = package.outcome or package.hook
-        if result:
-            # 微事件群里不主动说，但会进"这段时间发生的事"，动作完成续说时顺口带一句
-            keep = max(1, int(getattr(self.world.events, "event_digest_lines", 12) or 12))
-            state.event_digest = [
-                *list(state.event_digest or []),
-                f"{package.title}：{result}",
-            ][-keep:]
-        if package.memory or result:
-            place_key, place_name = self._event_place(package, state)
-            content = str(package.memory or result)[:120]
-            if place_name and place_name not in content:
-                content = f"在{place_name}：{content}"[:120]
-            self.memory.remember(
-                session_id=state.session_id,
-                persona_id="",
-                node_id=place_key,
-                content=content,
-                memory_type=SCENE,
-                emotion=state.mood,
-                weight=0.25,
-                affect=state.affect,
-                valence=state.valence,
-            )
-        append_step(
-            thread,
-            outcome={"status": "closed"},
-            now=now,
-            step={
-                # T15-S1：微事件没有选择，但 desc 别写成"（没有选择）"这种系统说明，
-                # 它会进她自己的经历。写成一句中性的事实。
-                "desc": "事情自己发生的，她只是碰上了",
-                "result": result,
-                "ability_delta": dict(delta),
-            },
-        )
-        thread["status"] = "closed"
-        thread["closed_at"] = float(now)
-        if thread_exclusive(thread):
-            state.last_exclusive_closed_at = float(now)
-        line = str(package.memory or result or "").strip()
-        if line:
-            old = str(thread.get("line") or "").strip()
-            thread["line"] = (f"{old}；{line}" if old else line)[:220]
-        # 阶段 E2：微事件一步到底——生成时就带着结果，没有中间幕可言
-        self._advance_thread_phase(thread, PHASE_OUTCOME_COMMITTED, now=now)
-        self._advance_thread_phase(thread, PHASE_CLOSED, now=now)
-        await self._log_event(
-            state,
-            "event_result",
-            {
-                "title": package.title,
-                "outcome": result,
-                "closed": True,
-                "ability_delta": {
-                    ABILITY_LABELS.get(name, name): round(value, 3)
-                    for name, value in delta.items()
-                },
-            },
-            outcome=outcome,
-        )
-        await self._maybe_topic_for_event(state, thread, package, package)
-
-    async def _settle_event(
-        self,
-        state: WorldState,
-        node: NodeDef | None,
-        package: EventPackage,
-        decision: Decision,
-        *,
-        check: Any,
-        suggestions: Any = None,
-        thread: dict[str, Any] | None = None,
-    ):
-        """让事件模型写结果；它给不出东西就用事件包里的伏笔兜底。"""
-
-        config = self.world.events
-        system, prompt = self.prompts.build_event_settle_prompt(
-            title=package.title,
-            hook=package.hook,
-            desc=decision.desc,
-            tier_label=check.label,
-            state_line=self._state_persona_line(state, node),
-            suggestions_digest=getattr(suggestions, "digest", lambda: "")()
-            if suggestions is not None
-            else "",
-            next_step_hint=str((thread or {}).get("pending_followup") or ""),
-            fail_menu=list(getattr(config, "fail_result_menu", []) or []),
-            must_continue=self._event_must_continue(thread, tier=package.tier),
-        )
-        raw = None
-        if bool(getattr(config, "enabled", True)):
-            raw = await self._ask_event(state.session_id, system, prompt)
-            self._count_tool_param(state)
-        settlement = parse_settlement(raw or "") if raw else None
-        if settlement is None:
-            # T15-S1：结算丢了也绝不说"…这件事就这样过去了"（系统播报腔）。
-            # 退回到事情本身的描述：hook 是她这回合实际遇上的画面，天然中性。
-            fallback = (
-                package.followup.get("success" if check.ok else "fail")
-                or package.followup.get("success")
-                or package.hook
-                or package.title
-            )
-            from .events import Settlement
-
-            settlement = Settlement(outcome=str(fallback)[:200])
-        if not settlement.outcome:
-            # 同上：不补"…这件事讲完了"，用她这回合遇上的事兜底。
-            settlement.outcome = str(package.hook or package.title or "").strip()[:200]
-        # T16：失败**不再白涨经验**。以前这里固定补 +0.02，于是"没成"也是纯收益，
-        # 输一把只有好处，她永远学不会怕。现在只有真学会了新办法（``new_method``）
-        # 才给 +0.01，其余一律不涨；成功路径完全不受影响。
-        if not check.ok and not settlement.ability_delta:
-            if bool(getattr(settlement, "new_method", False)):
-                settlement.ability_delta = {
-                    str(decision.abilities[0] if decision.abilities else "composure"): EVENT_FAIL_METHOD_GAIN
-                }
-        return settlement
-
-    def _take_event_retry_bonus(self, thread: dict[str, Any] | None) -> float:
-        """取走这条线索上**一次性**的降难补偿（T16）：取走就清零，绝不重复用。"""
-
-        if not isinstance(thread, dict):
-            return 0.0
-        try:
-            bonus = float(thread.get("retry_bonus") or 0.0)
-        except (TypeError, ValueError):
-            bonus = 0.0
-        if bonus <= 0:
-            return 0.0
-        thread["retry_bonus"] = 0.0
-        return min(0.5, bonus)
-
-    def _event_party_id(
-        self, state: WorldState, thread: dict[str, Any] | None
-    ) -> tuple[str, str]:
-        """这件事牵着的**当事人**：线索上记的优先，其次退回最近跟她说话的那个人。"""
-
-        row: dict[str, Any] = thread if isinstance(thread, dict) else {}
-        for key in ("user_id", "party", "target_id"):
-            uid = str(row.get(key) or "").strip()
-            if uid:
-                return uid, str(row.get("user_name") or row.get("party_name") or "").strip()
-        for item in reversed(list(getattr(state, "recent_chat", None) or [])):
-            if not isinstance(item, dict) or item.get("internal"):
-                continue
-            uid = str(item.get("user_id") or "").strip()
-            if uid:
-                return uid, str(item.get("name") or "").strip()
-        return "", ""
-
-    async def _apply_event_cost(
-        self,
-        state: WorldState,
-        outcome: TickOutcome,
-        thread: dict[str, Any],
-        package: EventPackage,
-        settlement: Any,
-        *,
-        check: Any,
-        decision: Decision,
-    ):
-        """T16：一次没成（含勉强成功）**真的**扣点东西，而且她得说得出来。
-
-        以前失败只等于"没长经验"：大事件输了不掉精力、不掉人情，她自然不怕。
-        代价按 ``stake_kind`` 从精力 / 人情 / 东西 / 机会里扣一份小的；三条硬护栏
-        （精力下限 / 单日上限 / 连续第 3 次失败只说话）在
-        :func:`core.events.plan_event_cost` 里算好，这一层只负责落账、写日志。
-
-        返回 :class:`core.events.EventCost`（成功时返回 ``None``）。
-        """
-
-        cost_tier = event_cost_tier(
-            str(getattr(check, "tier", "") or ""),
-            str(getattr(package, "tier", "") or ""),
-        )
-        if not cost_tier:
-            # 成了（或者她主动放弃）：连续失败清零；补偿不白给第二次。
-            if isinstance(thread, dict):
-                thread["fail_streak"] = 0
-            return None
-        now = self._event_time()
-        today = self.world_day_key(now)
-        same_day = str(getattr(state, "event_cost_day", "") or "") == today
-        spent_today = (
-            float(getattr(state, "event_cost_today", 0.0) or 0.0) if same_day else 0.0
-        )
-        streak = int((thread or {}).get("fail_streak") or 0) + 1
-        user_id, user_name = self._event_party_id(state, thread)
-        cost = plan_event_cost(
-            stake_kind=str(getattr(package, "stake_kind", "") or ""),
-            cost_tier=cost_tier,
-            energy=float(state.energy or 0.0),
-            budget_left=EVENT_COST_DAY_LIMIT - spent_today,
-            fail_streak=streak,
-            stake=self._event_stake_of(package),
-            who=user_name or ("那个人" if user_id else ""),
-        )
-        if cost.energy:
-            self.dynamics.apply_pulse(
-                state,
-                {"energy": float(cost.energy)},
-                now=now,
-                cause=f"刚才那件事（{package.title}）",
-            )
-        if cost.relation and user_id:
-            self.profiles.adjust_affinity(
-                state.session_id,
-                user_id,
-                float(cost.relation),
-                reason=f"事件没成：{package.title}"[:40],
-                source="event_cost",
-                now=now,
-            )
-        if cost.own_topic:
-            self.note_own_topic(
-                state,
-                cost.own_topic,
-                user_id=user_id,
-                user_name=user_name,
-                session_id=state.session_id,
-                expire_days=EVENT_TOPIC_DAYS,
-            )
-        if cost.delta:
-            state.event_cost_day = today
-            state.event_cost_today = round(spent_today + float(cost.delta), 4)
-        if isinstance(thread, dict):
-            thread["fail_streak"] = streak
-            if cost.retry_bonus:
-                # 只给一次：下一步真的用到时由 ``_take_event_retry_bonus`` 清零。
-                thread["retry_bonus"] = float(cost.retry_bonus)
-        if cost.note:
-            head = str(getattr(settlement, "outcome", "") or "").strip()
-            settlement.outcome = (f"{head}；{cost.note}" if head else cost.note)[:200]
-        detail: dict[str, Any] = {
-            "title": package.title,
-            "outcome": cost.note or str(getattr(settlement, "outcome", "") or "")[:60],
-            "tier": str(getattr(check, "label", "") or ""),
-            "cost": True,
-            **cost.as_detail(),
-            "spent_today": round(float(state.event_cost_today or 0.0), 4),
-            "fail_streak": streak,
-        }
-        await self._log_event(state, "event_result", detail, outcome=outcome)
-        return cost
-
-    def _thread_by_id(self, state: WorldState, thread_id: str) -> dict[str, Any] | None:
-        wanted = str(thread_id or "")
-        if not wanted:
-            return None
-        for item in list(state.event_threads or []):
-            if isinstance(item, dict) and str(item.get("id") or "") == wanted:
-                return item
-        return None
-
-    # ---------------- 事件里她可以先去做点什么 ----------------
-
-    def _event_action_budget(self, state: WorldState, thread: dict[str, Any]) -> int:
-        """这条线索还剩几次「先做点什么」的额度。"""
-
-        total = max(0, int(getattr(self.world.events, "event_action_calls", 2) or 0))
-        used = max(0, int(thread.get("action_calls") or 0))
-        return max(0, total - used)
-
-    def _event_action_defs(
-        self, state: WorldState, thread: dict[str, Any]
-    ) -> list[ActionDef]:
-        """事件里允许她调用的动作。
-
-        默认口径：工具型 / 指令型（能借外部能力做事），排除「往群里发东西」那类；
-        每个动作还能用 ``event_usable`` 覆盖（强制允许 / 禁止）。
-        """
-
-        if self._event_action_budget(state, thread) <= 0:
-            return []
-        node_id = state.node_id
-        known_tools = set(self.available_tools())
-        picked: list[ActionDef] = []
-        for action in self.world.actions:
-            if not action.enabled:
-                continue
-            rule = str(getattr(action, "event_usable", "auto") or "auto")
-            if rule == "deny":
-                continue
-            if rule != "allow":
-                if action.llm_level not in ("tool", "command"):
-                    continue
-                if str(getattr(action, "target_type", "none")) == "group":
-                    continue
-            # 只列真的跑得起来的：工具动作得挂了已注册的工具，指令动作得有指令名
-            if action.llm_level == "tool" and not (
-                set(action.tool_list()) & known_tools
-            ):
-                continue
-            if action.llm_level == "command" and not str(
-                getattr(action, "trigger_command", "") or ""
-            ).strip():
-                continue
-            if not self._action_usable_now(action):
-                continue
-            if not action.available_in(node_id) and not self._nearest_node_with_action(
-                node_id, action
-            ):
-                continue
-            picked.append(action)
-        picked.sort(key=lambda item: (int(item.priority or 5), item.id))
-        return picked[:12]
-
-    def event_action_lines(self, defs: list[ActionDef]) -> str:
-        """动作清单进事件提示词的样子：只有 id 和一句说明，不带参数定义。"""
-
-        lines: list[str] = []
-        for action in defs:
-            note = " ".join(str(action.description or action.name or "").split())
-            lines.append(f"- {action.id}：{_clip_text(note, 60) or '（没有说明）'}")
-        return "\n".join(lines)
-
-    def _event_observation_text(self, thread: dict[str, Any]) -> str:
-        """已经查到的结果，交给下一轮判断。"""
-
-        items = [str(item).strip() for item in list(thread.get("observations") or [])]
-        items = [item for item in items if item]
-        return "\n".join(f"- {_clip_text(item, 200)}" for item in items[-6:])
-
-    async def _run_event_action(
-        self,
-        state: WorldState,
-        node: NodeDef | None,
-        outcome: TickOutcome,
-        thread: dict[str, Any],
-        package: EventPackage,
-        decision: Decision,
-    ) -> None:
-        """执行她在事件里挑的动作，把结果写进「已经查到的」里。
-
-        这一轮严格不说话：动作结果只用来帮她判断这件事怎么办，
-        要说的话留到拿主意那一轮（提示词里也是这么约定的）。
-        """
-
-        item = dict(decision.actions[0])
-        action_id = str(item.get("type") or "")
-        definition = self.world.action_map().get(action_id)
-        if definition is None or not definition.enabled:
-            thread["observations"] = [
-                *list(thread.get("observations") or []),
-                f"想用「{action_id}」，但这个动作现在用不了",
-            ][-6:]
-            return
-        planned = PlannedAction(
-            type=definition.id,
-            intent=str(item.get("intent") or ""),
-            content=str(item.get("intent") or ""),
-            params=dict(item.get("params") or {}),
-        )
-        marker = await self._latest_event_id(state.session_id)
-        self._silent_followup += 1
-        try:
-            await self._execute_actions(
-                state, node, outcome, [planned], depth=0, autonomous=True
-            )
-        finally:
-            self._silent_followup -= 1
-        thread["action_calls"] = int(thread.get("action_calls") or 0) + 1
-        results = await self._action_results_since(state.session_id, marker)
-        if not results:
-            results = ["（这个动作跑完了，但没有拿到能用的内容）"]
-        observations = [f"{definition.name or definition.id}：{text}" for text in results]
-        thread["observations"] = [
-            *list(thread.get("observations") or []),
-            *observations,
-        ][-6:]
-        await self._log_event(
-            state,
-            "event_action",
-            {
-                "title": package.title,
-                "action": definition.id,
-                "intent": str(item.get("intent") or ""),
-                "result": _clip_log("；".join(results)),
-            },
-            outcome=outcome,
-        )
-
-    async def _latest_event_id(self, session_id: str) -> int:
-        """当前最大事件 id（当作"这次动作之前"的记号）。"""
-
-        try:
-            rows = await self.db.call("query_events", session_id=session_id, limit=1)
-        except Exception:
-            return 0
-        return int((list(rows or [{}]) or [{}])[0].get("id") or 0)
-
-    async def _action_results_since(self, session_id: str, marker: int) -> list[str]:
-        """这次动作产生的结果文本（工具型和指令型都从日志里取）。"""
-
-        try:
-            rows = await self.db.call("query_events", session_id=session_id, limit=40)
-        except Exception:
-            return []
-        texts: list[str] = []
-        for row in reversed(list(rows or [])):
-            if int(row.get("id") or 0) <= int(marker):
-                continue
-            kind = str(row.get("event_type") or "")
-            detail = row.get("detail") or {}
-            if kind in ("tool_result", "command_result"):
-                body = str(detail.get("result") or "").strip()
-                if not bool(detail.get("ok", True)):
-                    body = f"没做成（{detail.get('error') or '没有返回内容'}）"
-                if body:
-                    texts.append(body)
-            elif kind == "skip":
-                note = str(detail.get("note") or "").strip()
-                if note:
-                    texts.append(f"这一步没做成：{note}")
-        return [_clip_text(text, 400) for text in texts[-4:]]
-
-    def _followup_package(self, thread: dict[str, Any], hint: str) -> EventPackage:
-        """没有模型时，把上一句伏笔直接当成下一步事件。"""
-
-        text = " ".join(str(hint or "").split())
-        title = str(thread.get("title") or "")
-        return event_from_payload(
-            {
-                "title": title or text[:16],
-                "hook": text,
-                "tier": "small",
-                "difficulty": 0.5,
-                "options": [
-                    {"desc": "接着处理", "abilities": ["composure"]},
-                    {"desc": "换个办法", "abilities": ["wits"]},
-                    {"desc": "先放着", "no_check": True},
-                ],
-            },
-            source="pool",
-        ) or EventPackage(title=title or text[:16], hook=text, tier="small")
-
-    async def _continue_thread(
-        self,
-        state: WorldState,
-        node: NodeDef | None,
-        outcome: TickOutcome,
-        now: float,
-        *,
-        thread_id: str = "",
-    ) -> bool:
-        """有线索的下一步到点了：接着演（续线时把整条线索喂回去）。
-
-        ``thread_id`` 只给编辑器上的「立即推进一幕」用：那一次只推这一条，
-        不能顺手把别的到点线索也演了。
-        """
-
-        config = self.world.events
-        for thread in live_threads(state.event_threads):
-            if thread_id and str(thread.get("id") or "") != thread_id:
-                continue
-            # dormant 的等 _wake_dormant_threads 叫醒，这里不推进
-            if thread_status(thread) != "open":
-                continue
-            followup = str(thread.get("pending_followup") or "").strip()
-            when = float(thread.get("next_step_at") or 0.0)
-            if not followup or when <= 0 or float(now) < when:
-                continue
-            if self._is_asleep(state) and not bool(getattr(config, "in_sleep", False)):
-                continue
-            # 挂太久了就不再续演：scene 直接收尾；跨天（days）的只挂起不硬删，
-            # 等下一次被叫醒（T15-S2：收尾由剧情判，不由超时判）。
-            span = thread_span(thread)
-            resume_hours = max(0.0, float(getattr(config, "thread_resume_max_hours", 24.0) or 0.0))
-            if span == SPAN_HOURS:
-                resume_hours = max(
-                    resume_hours, float(getattr(config, "hours_max_hours", 72.0) or 72.0)
-                )
-            elif span == SPAN_DAYS:
-                resume_hours = max(
-                    resume_hours,
-                    float(getattr(config, "days_max_days", 30.0) or 30.0) * 24.0,
-                )
-            idle = float(now) - float(thread.get("updated_at") or thread.get("opened_at") or now)
-            if resume_hours and idle > resume_hours * 3600.0:
-                if span == SPAN_DAYS:
-                    thread["status"] = THREAD_DORMANT
-                    thread["dormant_at"] = float(now)
-                    thread["next_step_at"] = 0.0
-                    thread["updated_at"] = float(now)
-                    await self._log_event(
-                        state,
-                        "event_dormant",
-                        {"title": thread.get("title"), "stage": "dormant"},
-                        outcome=outcome,
-                    )
-                    continue
-                self._note_thread_closed(state, thread, now)
-                self.memory.remember(
-                    session_id=state.session_id,
-                    persona_id="",
-                    node_id=str(thread.get("place") or state.node_id),
-                    content=f"（{thread.get('title') or '一件事'}）那件事后来没再提",
-                    memory_type=SCENE,
-                    emotion=state.mood,
-                    weight=0.25,
-                    affect=state.affect,
-                    valence=state.valence,
-                )
-                await self._log_event(
-                    state,
-                    "event_idle",
-                    {"title": thread.get("title"), "stage": "expired"},
-                    outcome=outcome,
-                )
-                continue
-            base = self._thread_package(thread)
-            tier = str((base.tier if base else "") or "small")
-            package = await self._generate_event_package(
-                state, node, tier=tier, thread=thread
-            )
-            if package is None:
-                package = self._followup_package(thread, followup)
-            # 这一步是"接着上一步演"，来源标成线索续演（日志里一眼能区分）
-            package.source = "follow"
-            thread["pending_followup"] = ""
-            thread["next_step_at"] = 0.0
-            await self._log_event(
-                state,
-                "event",
-                {
-                    "title": package.title,
-                    "hook": package.hook,
-                    "node": state.node_id,
-                    "tier": package.tier,
-                    "kind": package.kind,
-                    "imagined": package.mode == MODE_IMAGINED,
-                    "need_help": package.needs_help,
-                    "source": package.source or "follow",
-                    "thread": thread.get("id"),
-                    "step": len(list(thread.get("steps") or [])) + 1,
-                },
-                outcome=outcome,
-            )
-            if package.tier == TIER_MICRO or not package.options:
-                await self._settle_micro(state, outcome, thread, package)
-            else:
-                # 分集续演：她这会儿人可能在别处，这一幕按"想起来/复盘"来演，
-                # 不硬把场景搬回去（也没法搬——外部场景不在世界地图上）
-                await self._run_event_step(
-                    state,
-                    node,
-                    outcome,
-                    thread,
-                    package,
-                    recap=self._needs_recap(state, thread),
-                )
-            return True
-        return False
-
-    def _audience_known(self, state: WorldState, thread: dict[str, Any] | None) -> int:
-        """这个会话的人知道这件事到第几版（阶段 E4）。"""
-
-        audience = (thread or {}).get("audience")
-        if not isinstance(audience, dict):
-            return 0
-        try:
-            return int(audience.get(str(state.session_id or "")) or 0)
-        except (TypeError, ValueError):
-            return 0
-
-    def _audience_behind(self, state: WorldState, thread: dict[str, Any] | None) -> bool:
-        """这个会话的人落后于线索当前版本吗——落后就得先 recap 再往下演。"""
-
-        return self._audience_known(state, thread) < thread_revision(thread)
-
-    def _needs_recap(self, state: WorldState, thread: dict[str, Any]) -> bool:
-        """这一幕要不要写成"想起来"：她此刻不在事件发生的那个地方。"""
-
-        place = str(thread.get("place") or "")
-        if not place:
-            return False
-        if place.startswith("outside:"):
-            return True
-        return place != state.node_id
-
-    def _event_share_mode(self, tier: str) -> str:
-        """这一档事件要不要出声（``silent`` / ``nodes`` / ``always``）。"""
-
-        config = self.world.events
-        name = str(tier or "small").strip().lower()
-        if name not in ("micro", "small", "big"):
-            name = "small"
-        value = str(getattr(config, f"share_{name}", "") or "").strip().lower()
-        return value if value in ("silent", "nodes", "always") else "nodes"
-
-    def _event_step_no(self, thread: dict[str, Any] | None) -> int:
-        """这是这条线索的第几幕（从 1 开始；还没记进去的那一幕算下一幕）。"""
-
-        try:
-            done = len([item for item in list((thread or {}).get("steps") or []) if item])
-        except TypeError:
-            done = 0
-        return done + 1
-
-    def _event_share_allows(
-        self,
-        state: WorldState,
-        *,
-        tier: str,
-        thread: dict[str, Any] | None = None,
-        followup: str = "",
-        ask_for_help: bool = False,
-    ) -> bool:
-        """这一幕她能不能把话说到群里。
-
-        分档的用意：事件是"她身上发生的事"，不是"要演给群友看的节目"。
-        大部分幕只在记忆和状态里过一遍，只有起头、收尾这种真正的节点才说出来——
-        这样既不会一个人没头没尾地尬演，日后聊天时又有材料可以当谈资。
-
-        2026-11-02（用户）：正在一来一回地聊着时，这一幕**不出声**——话只进记忆和
-        谈资，等日后再提；聊天中间突然播报"我这边刚发生了一件事"最出戏。
-        求助（``ask_for_help``）不走这条：她是真要人帮忙，读者也需要那句转折，
-        所以那边的台词会带上你们正在聊的内容（见 :meth:`_compose_help_lines`）。
-        """
-
-        if not self._event_public_speech(state):
-            return False
-        if ask_for_help:
-            # 求助是独立的一档：真要人帮忙才开口，不归分享策略管
-            return True
-        if self.conversation_active(state):
-            return False
-        mode = self._event_share_mode(tier)
-        if mode == "always":
-            return True
-        if mode == "silent":
-            return False
-        # nodes：只在第一幕和收尾那一幕说
-        step = self._event_step_no(thread)
-        if step <= 1:
-            return True
-        return not str(followup or "").strip()
-
-    def _event_must_continue(self, thread: dict[str, Any] | None, *, tier: str) -> bool:
-        """这一幕之后必须还有下一幕吗（大事件不许一步收尾）。"""
-
-        if str(tier or "").strip().lower() != TIER_BIG:
-            return False
-        floor = max(1, int(getattr(self.world.events, "big_min_steps", 1) or 1))
-        return self._event_step_no(thread) < floor
-
-    def _note_event_memory(
-        self,
-        state: WorldState,
-        package: EventPackage,
-        settlement: Any,
-        thread: dict[str, Any],
-        *,
-        followup: str,
-    ) -> None:
-        """把整条线索的结果沉淀进**记忆**——不再写进聊天记录。
-
-        T15-S1：以前这里往 ``recent_chat`` 追加一条
-        ``〔她自己身上 #标题·地点〕…`` 的 ``internal`` 行，等于把旁白塞进她的对话流：
-        她下一轮会把它当成"对话里的一行"，还会看见井号标题和第三人称，非常出戏。
-        现在只写成一条 SCENE 记忆（节点记在事件发生的地点），日后靠
-        ``memory.recall`` 想起来；聊天记录里不留旁白。
-
-        只在收尾那一幕写一条，写整条线索的累积摘要；单幕事件的结果在
-        ``_resolve_event_step`` 里已经按步记过一条，这里不重复。
-        """
-
-        if not bool(getattr(self.world.events, "event_into_chat_log", True)):
-            # 沿用原来那个开关：关掉 = 连这条"她经历过"的留档也不写
-            return
-        if str(followup or "").strip():
-            # 还没完：等收尾那一幕再写，免得记忆里全是半截话
-            return
-        line = str(thread.get("line") or "").strip() or str(
-            getattr(settlement, "outcome", "") or ""
-        ).strip()
-        if not line:
-            return
-        this_step = str(
-            getattr(settlement, "memory", "") or getattr(settlement, "outcome", "") or ""
-        ).strip()
-        if this_step and line == this_step:
-            # 单幕：这一步的结果已经作为 SCENE 记忆写过了，别写两条一样的
-            return
-        place_key, place_name = self._event_place(package, state)
-        content = line[:120]
-        if place_name and place_name not in content:
-            content = f"在{place_name}：{content}"[:120]
-        self.memory.remember(
-            session_id=state.session_id,
-            persona_id="",
-            node_id=place_key,
-            content=content,
-            memory_type=SCENE,
-            emotion=state.mood,
-            weight=0.4,
-            affect=state.affect,
-            valence=state.valence,
-        )
-
-    def _apply_thread_target(
-        self, state: WorldState, outcome: TickOutcome, thread: dict[str, Any] | None
-    ) -> None:
-        """把"这件事她想说给谁听"落到这一轮的落点上。
-
-        第一幕在 :meth:`_run_event_step` 里已经落过一次；**后面几幕是新的 tick**，
-        默认落点是那个 tick 所在的会话——如果她当初选了别的会话（会话组里的另一个），
-        这里得再对一次，否则"我在私聊里跟他说这件事"会跑到群里去。
-        """
-
-        info = dict((thread or {}).get("decision") or {})
-        raw = str(info.get("send_to") or "").strip()
-        if not raw:
-            return
-        picked = self.resolve_send_to(
-            state, raw, fallback="", here=str(outcome.home() or "")
-        )
-        if picked:
-            outcome.session_id = picked
-
-    async def _compose_remind_line(
-        self,
-        state: WorldState,
-        *,
-        title: str,
-        hook: str,
-        asked: str,
-    ) -> str:
-        """求助没人接时她那句自我圆场——让她自己按人设写，写不出来就不说。"""
-
-        channel = self.helper_llm
-        if channel is None:
-            return ""
-        try:
-            system, prompt = self.prompts.build_help_remind_prompt(
-                persona_text=await self._persona_text(state.session_id),
-                title=title,
-                hook=hook,
-                asked=asked,
-            )
-        except Exception:
-            return ""
-        try:
-            reply = await channel.generate(
-                session_id=state.session_id,
-                system_prompt=system,
-                prompt=prompt,
-                temperature=0.4,
-            )
-        except Exception as exc:
-            self._log("debug", f"生成求助圆场那句失败：{exc}")
-            return ""
-        self._count_tool_param(state)
-        text = getattr(reply, "text", "") if getattr(reply, "ok", False) else ""
-        payload = extract_json_object(str(text or ""))
-        line = ""
-        if isinstance(payload, dict):
-            line = " ".join(str(payload.get("line") or "").split())
-        elif str(text or "").strip():
-            line = " ".join(str(text).split())
-        # 只要一句：模型偶尔会顺手写两行，后面的丢掉
-        line = line.splitlines()[0].strip() if line else ""
-        if line.startswith("{"):
-            return ""
-        return line[:40]
-
-    async def _advance_pending_help(
-        self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, now: float
-    ) -> None:
-        """等待中的求助：活跃 →（轻提醒）轻等待 →（超时）自己收尾。"""
-
-        info = dict(state.pending_help or {})
-        stage = str(info.get("state") or "")
-        if stage not in ("active", "idle"):
-            return
-        config = self.world.events
-        thread = self._thread_by_id(state, str(info.get("thread_id") or ""))
-        if stage == "active":
-            window_until = float(info.get("window_until") or 0.0)
-            if window_until:
-                if float(now) < window_until:
-                    return
-                # 短窗到点了（阶段 E3）：把这段时间攒下的话一起听，重新拿一次主意
-                info = dict(info)
-                info.pop("window_until", None)
-                state.pending_help = info
-                gathered = suggestions_from_contributions(thread.get("contributions") if thread else None)
-                if thread is not None and gathered is not None:
-                    package = self._thread_package(thread)
-                    decision = self._cached_decision(thread) or (
-                        default_decision(package) if package is not None else None
-                    )
-                    if package is not None and decision is not None:
-                        state.pending_help = {}
-                        self._apply_thread_target(state, outcome, thread)
-                        await self._log_event(
-                            state,
-                            "help",
-                            {
-                                "title": package.title,
-                                "stage": "window_close",
-                                "kept": len(gathered.related),
-                                "digest": contribution_digest(thread.get("contributions")),
-                                "note": "收话的时间到了，她把这几句一起听进去",
-                            },
-                            outcome=outcome,
-                        )
-                        await self._run_event_step(
-                            state,
-                            node,
-                            outcome,
-                            thread,
-                            package,
-                            second_round=True,
-                            suggestions=gathered,
-                        )
-                        return
-            if float(now) < float(info.get("active_until") or 0.0):
-                return
-            info["state"] = "idle"
-            info["reminder_sent"] = True
-            info["idle_until"] = float(info.get("asked_at") or now) + max(
-                1.0, float(getattr(config, "idle_minutes", 60.0) or 60.0)
-            ) * 60.0
-            state.pending_help = info
-            root = current_step_payload(thread)
-            text = ""
-            if bool(getattr(config, "remind_when_ignored", True)):
-                text = await self._compose_remind_line(
-                    state,
-                    title=str(info.get("title") or root.get("title") or "那件事"),
-                    hook=str(root.get("hook") or ""),
-                    asked=str(info.get("asked") or ""),
-                )
-            # 这句话该说给哪个会话：她当初挑了别的会话就跟着她
-            self._apply_thread_target(state, outcome, thread)
-            if text and self._event_public_speech(state):
-                outcome.messages.append(text)
-                outcome.speech_kind = "event"
-            elif text:
-                outcome.notes.append("她在睡觉，这句提醒没有发到群里")
-            else:
-                outcome.notes.append("没人接话，她自己圆场的那句没写出来（这一轮不说）")
-            await self._log_event(
-                state,
-                "help",
-                {
-                    "title": info.get("title"),
-                    "stage": "remind",
-                    "text": text,
-                    "note": "" if text else "没写出圆场的话，保持安静",
-                },
-                outcome=outcome,
-            )
-            return
-        if float(now) < float(info.get("idle_until") or 0.0):
-            return
-        state.pending_help = {}
-        if thread is None:
-            return
-        package = self._thread_package(thread)
-        decision = self._cached_decision(thread)
-        if package is None:
-            thread["status"] = "closed"
-            return
-        if decision is None:
-            decision = default_decision(package)
-        # 收尾这一句也要回到她当初选的那个会话，别落在 tick 所在的组代表会话上
-        self._apply_thread_target(state, outcome, thread)
-        await self._log_event(
-            state,
-            "help",
-            {
-                "title": package.title,
-                "stage": "timeout",
-                "note": "等不到人，她按自己的判断收尾",
-            },
-            outcome=outcome,
-        )
-        await self._log_event(
-            state,
-            "event_idle",
-            {"title": package.title, "stage": "abandon"},
-            outcome=outcome,
-        )
-        await self._resolve_event_step(
-            state, node, outcome, thread, package, decision, suggestions=None
-        )
-
-    async def _filter_suggestions(
-        self,
-        state: WorldState,
-        package: EventPackage,
-        decision: Decision,
-        messages: list[str],
-    ):
-        """群友的回应分拣：只丢无关的，起哄照留。"""
-
-        config = self.world.events
-        if not bool(getattr(config, "suggest_tools", True)):
-            return None
-        system, prompt = self.prompts.build_suggestion_filter_prompt(
-            title=package.title,
-            hook=package.hook,
-            her_plan=decision.desc or "",
-            messages=messages,
-            red_lines=list(getattr(config, "red_lines", []) or []),
-        )
-        raw = await self._ask_judge(state.session_id, system, prompt)
-        self._count_tool_param(state)
-        return parse_suggestions(raw or "")
-
-    def _record_thread_contributions(
-        self,
-        thread: dict[str, Any],
-        suggestions: Any,
-        *,
-        user_id: str = "",
-        user_name: str = "",
-        session_id: str = "",
-        now: float = 0.0,
-    ) -> list[dict[str, Any]]:
-        """把群友这一轮的话记进线索（阶段 E3）：带上来源，才好判定与追溯。"""
-
-        rows = list(thread.get("contributions") or [])
-        keep = max(1, int(getattr(self.world.contributions, "keep_rounds", 12) or 12))
-        step = self._event_step_no(thread)
-        revision = thread_revision(thread)
-        added: list[dict[str, Any]] = []
-        for item in list(getattr(suggestions, "related", []) or []):
-            if not isinstance(item, dict):
-                continue
-            row = contribution_row(
-                item,
-                event_id=str(thread.get("id") or ""),
-                user_id=user_id,
-                user_name=str(item.get("from") or user_name or ""),
-                session_id=session_id,
-                step=step,
-                revision=revision,
-                now=now,
-            )
-            if not row.get("point"):
-                continue
-            rows.append(row)
-            added.append(row)
-        thread["contributions"] = rows[-keep:]
-        return added
-
-    def _contribution_rounds(self, thread: dict[str, Any]) -> int:
-        return max(0, int(thread.get("help_rounds") or 0))
-
-    async def _consume_help_reply(self, ctx: MessageContext) -> ReplyOutcome | None:
-        """她正在等协助时，群友的回应先给事件线看一眼：能消化就消化，否则照常回复。"""
-
-        if self.llm is None:
-            return None
-        async with self.session_state(ctx.session_id) as state:
-            info = state.pending_help or {}
-            if str(info.get("state") or "") not in ("active", "idle"):
-                return None
-            thread = self._thread_by_id(state, str(info.get("thread_id") or ""))
-            package = self._thread_package(thread)
-            if thread is None or package is None:
-                state.pending_help = {}
-                return None
-            decision = self._cached_decision(thread) or default_decision(package)
-            messages = [f"{ctx.user_name or '有人'}：{ctx.text}"]
-            suggestions = await self._filter_suggestions(state, package, decision, messages)
-            if suggestions is None or not suggestions.related:
-                return None
-            added = self._record_thread_contributions(
-                thread,
-                suggestions,
-                user_id=ctx.user_id,
-                user_name=ctx.user_name,
-                session_id=ctx.session_id,
-                now=self._event_time(),
-            )
-            window = max(0.0, float(getattr(self.world.contributions, "window_seconds", 0.0) or 0.0))
-            if window > 0 and not info.get("window_until") and not suggestions.useful:
-                # 短窗收集（阶段 E3）：头一句只是打气/起哄，先攒一会儿再一起处理，
-                # 这一轮照常走普通回复——她要先把话接住。
-                info = dict(info)
-                info["window_until"] = float(self._event_time()) + window
-                state.pending_help = info
-                await self._log_event(
-                    state,
-                    "help",
-                    {
-                        "title": package.title,
-                        "stage": "window",
-                        "text": _clip_log(" / ".join(messages)),
-                        "seconds": window,
-                        "note": "先攒一小会儿，把这段时间的话一起听",
-                    },
-                    outcome=None,
-                    # 这一轮回复发生在谁那儿就记谁（没有 outcome 可推，落点只能是它）
-                    target=ctx.session_id,
-                )
-                return None
-            rounds = self._contribution_rounds(thread)
-            limit = max(0, int(getattr(self.world.contributions, "max_rounds", 3) or 3))
-            # 有人对这件事说了话：事件线把这一轮吃掉，她不再走普通回复
-            state.pending_help = {}
-            node = self.node(state.node_id) or self.node(self.default_node_id())
-            outcome = TickOutcome(session_id=ctx.session_id)
-            outcome.place = ctx.session_id
-            await self._log_event(
-                state,
-                "help",
-                {
-                    "title": package.title,
-                    "stage": "reply",
-                    # 原文 + 保留条数：只写"摘要"时，全被丢掉就会剩一条空记录
-                    "text": _clip_log(" / ".join(messages)),
-                    "kept": len(list(getattr(suggestions, "related", []) or [])),
-                    "dropped": len(list(getattr(suggestions, "irrelevant", []) or [])),
-                    "digest": suggestions.digest(),
-                },
-                outcome=outcome,
-            )
-            await self._log_event(
-                state,
-                "help",
-                {
-                    "title": package.title,
-                    "stage": "contribution",
-                    "kinds": [str(item.get("kind") or "") for item in added],
-                    "who": str(ctx.user_name or ctx.user_id or ""),
-                    "step": self._event_step_no(thread) - 1,
-                    "revision": thread_revision(thread),
-                    "digest": contribution_digest(added),
-                    "useful": len(suggestions.useful),
-                    "round": rounds + 1,
-                },
-                outcome=outcome,
-            )
-            if rounds >= limit:
-                # 已经为群友的话改过太多次主意了：不再追问，按她自己的判断往下走
-                await self._log_event(
-                    state,
-                    "help",
-                    {
-                        "title": package.title,
-                        "stage": "rounds_exhausted",
-                        "rounds": rounds,
-                        "limit": limit,
-                        "note": "问过太多次了，这一轮她不再改主意",
-                    },
-                    outcome=outcome,
-                )
-                await self._resolve_event_step(
-                    state, node, outcome, thread, package, decision, suggestions=None
-                )
-                return ReplyOutcome(
-                    ok=True,
-                    messages=list(outcome.messages),
-                    debug_messages=list(outcome.debug_messages),
-                    debug_positions=list(outcome.debug_positions),
-                )
-            thread["help_rounds"] = rounds + 1
-            await self._log_event(
-                state,
-                "help",
-                {
-                    "title": package.title,
-                    "stage": "resolve",
-                    "note": "她把建议听进去了，重新拿主意",
-                },
-                outcome=outcome,
-            )
-            await self._run_event_step(
-                state,
-                node,
-                outcome,
-                thread,
-                package,
-                second_round=True,
-                suggestions=suggestions,
-            )
-            return ReplyOutcome(
-                ok=True,
-                messages=list(outcome.messages),
-                debug_messages=list(outcome.debug_messages),
-                debug_positions=list(outcome.debug_positions),
-            )
-
-    # ---------------- 简易人设（按人格缓存） ----------------
-
-    @staticmethod
-    def _persona_brief_key(persona: str) -> str:
-        """用主人设的指纹当键：人设一改，键就变了，自然"提示重新生成"。"""
-
-        import hashlib
-
-        body = " ".join(str(persona or "").split())
-        digest = hashlib.sha1(body.encode("utf-8")).hexdigest()[:12]
-        return f"persona_brief.{digest}"
-
     PERSONA_BRIEF_LATEST = "persona_brief.latest"
-    """最近一次保存的简易人设（不按人设指纹分）。
-
-    指纹变了（换人格、换了会话读出的人设不一样）时还能把它拿出来给用户看，
-    不然编辑器里那一段直接变空，看着就像"重装插件被重置了"。
-    """
-
-    async def persona_brief_state(self, session_id: str) -> dict[str, Any]:
-        """当前人格的简易人设：内容 + 是不是生成出来的 + 主人设长度。"""
-
-        persona = await self._persona_text(session_id)
-        key = self._persona_brief_key(persona)
-        payload = None
-        try:
-            payload = await self.db.call("kv_get", key)
-        except Exception:
-            payload = None
-        data = payload if isinstance(payload, dict) else {}
-        return {
-            "brief": str(data.get("brief") or "").strip(),
-            "source": str(data.get("source") or ""),
-            "at": float(data.get("at") or 0.0),
-            "key": key,
-            "persona_chars": len(persona or ""),
-            # 指纹对不上时编辑器还能拿这份兜底（并提示"建议重新生成"）
-            "latest": await self._latest_persona_brief(),
-        }
-
-    async def _latest_persona_brief(self) -> dict[str, Any]:
-        try:
-            payload = await self.db.call("kv_get", self.PERSONA_BRIEF_LATEST)
-        except Exception:
-            return {}
-        data = payload if isinstance(payload, dict) else {}
-        brief = str(data.get("brief") or "").strip()
-        if not brief:
-            return {}
-        return {
-            "brief": brief,
-            "source": str(data.get("source") or ""),
-            "at": float(data.get("at") or 0.0),
-            "key": str(data.get("key") or ""),
-        }
-
-    async def save_persona_brief(
-        self,
-        session_id: str,
-        brief: str,
-        *,
-        source: str = "manual",
-        persona_text: str = "",
-    ) -> str:
-        """存下这份简易人设。
-
-        按"当时用的那份人设"的指纹存：向导里用草稿生成时也按草稿存，
-        等用户把草稿保存成正式人设，指纹就对得上，不会一保存就变"建议重新生成"。
-        """
-
-        persona = str(persona_text or "").strip() or await self._persona_text(session_id)
-        key = self._persona_brief_key(persona)
-        text = " ".join(str(brief or "").split())[:800]
-        record = {"brief": text, "source": source, "at": self._now()}
-        try:
-            await self.db.call("kv_set", key, record)
-            if text:
-                # 最近一份：换了人格 / 换了会话时编辑器还能把它捞出来
-                await self.db.call(
-                    "kv_set", self.PERSONA_BRIEF_LATEST, {**record, "key": key}
-                )
-        except Exception as exc:
-            self._log("warning", f"简易人设存不进去：{exc}")
-        return text
-
-    async def generate_persona_brief(self, session_id: str, *, persona_text: str = "") -> str:
-        """用生成器模型把主人设压成一段摘要。
-
-        ``persona_text``：编辑器里刚改过、还没保存的角色卡。传了就用它——
-        向导里刚写完人设就点"生成"，读配置只会拿到旧人设，生成的摘要跟眼前这份对不上。
-        """
-
-        persona = str(persona_text or "").strip() or await self._persona_text(session_id)
-        if not persona.strip():
-            return ""
-        limit = int(getattr(self.world.events, "persona_brief_chars", 250) or 250)
-        system, prompt = self.prompts.build_persona_brief_prompt(
-            persona_text=persona, limit=limit
-        )
-        brief = await self._ask_creator(session_id, system, prompt) or ""
-        brief = " ".join(brief.split())[: max(80, limit * 2)]
-        if brief:
-            await self.save_persona_brief(
-                session_id, brief, source="generated", persona_text=persona
-            )
-        return brief
-
-    async def event_persona_brief(self, session_id: str) -> str:
-        """打杂模型用的那份人设：生成过的优先，否则退回主人设前 200 字。"""
-
-        state = await self.persona_brief_state(session_id)
-        brief = str(state.get("brief") or "").strip()
-        if brief:
-            return brief
-        persona = await self._persona_text(session_id)
-        return " ".join(str(persona or "").split())[:200]
-
-    # ---------------- 声音样例 ----------------
-
-    def persona_samples(self) -> list[dict[str, Any]]:
-        """挑中的样例（配置里存的，跟预设走）。"""
-
-        raw = list(getattr(self.world.persona, "samples", None) or [])
-        return [dict(item) for item in raw if isinstance(item, dict) and str(item.get("text") or "").strip()]
-
-    async def run_eval(
-        self,
-        session_id: str,
-        rounds: list[dict[str, Any]],
-        *,
-        llm: Any = None,
-        concurrency: int = 3,
-        user_name: str = "测试者",
-        variant: str = "full",
-        director_llm: Any = None,
-    ) -> dict[str, Any]:
-        """把剧本逐轮喂给"带着完整提示词的她"，**并发**收集她的真实回复。
-
-        和真机对话的区别只有一个：**不写任何状态**——水位线、记忆、心情、动作都不动，
-        所以可以反复跑、跑给它十遍也不会污染她的世界。它测的正是"这套提示词 + 这个模型"
-        在这一轮会说出什么。
-
-        ``variant="lean"`` 时用 :func:`core.prompt.lean_prompt` 剥掉劝导语，
-        用来做"提示词该不该减负"的 A/B。
-
-        ``variant="director"`` 时先让便宜模型写一份 3~6 行人话简报，主人格只拿
-        「人设 + 简报 + 最近三句 + 最小格式」——用来验证"决策层能不能顶替那一万六千字"。
-        """
-
-        model = llm or self.llm
-        if model is None:
-            return {"ok": False, "reason": "没有可用的模型"}
-        if not rounds:
-            return {"ok": False, "reason": "没有要问的问题"}
-        state = await self.load_state(session_id, cold_start=False)
-        node = self.node(state.node_id)
-        persona = await self._persona_text(session_id)
-        # 画像那一段要有人才渲染：用这个会话最近说话的人，和真机一致
-        actives = state.recent_active_users(1)
-        who_id = str((actives[0] or {}).get("user_id") or "") if actives else ""
-        who_name = str((actives[0] or {}).get("name") or "") if actives else ""
-        if who_id:
-            profile_text = self.profile_block(
-                state,
-                SimpleNamespace(session_id=session_id, user_id=who_id, user_name=who_name),
-            )
-        else:
-            profile_text = self.profile_block(state)
-        limit = max(1, min(8, int(concurrency or 3)))
-        gate = asyncio.Semaphore(limit)
-        recent_chat = self.chat_window(state, session_id)
-
-        async def one(
-            index: int, item: dict[str, Any], prev_analysis: str = ""
-        ) -> dict[str, Any]:
-            text = " ".join(str(item.get("user_text") or "").split())
-            row = {
-                "index": index + 1,
-                "scene": str(item.get("scene") or ""),
-                "user_text": text,
-                "watch": str(item.get("watch") or ""),
-                "taboo": str(item.get("taboo") or ""),
-                "reply": [],
-                "raw": "",
-                "error": "",
-            }
-            if not text:
-                row["error"] = "这一轮没问题文本"
-                return row
-            async with gate:
-                try:
-                    _cell, say_limit, style_text = self.style_for(state, session_id)
-                    system_prompt = self.prompts.build_autonomous_system_prompt(
-                        persona_text=persona,
-                        state=state,
-                        node=node,
-                        available_tools=self.available_tools(),
-                        memories=self.memory.recall(
-                            session_id=session_id,
-                            persona_id="",
-                            node_id=state.node_id,
-                            limit=self.world.limits.max_think_memory,
-                        ),
-                        engagement_hint=self.engagement.hint(state),
-                        max_messages=say_limit,
-                        recent_chat=list(recent_chat),
-                        reasoning=True,
-                        style_block=style_text,
-                        session_directory=self.session_directory(state),
-                        current_session=session_id,
-                        session_labels=self.session_labels(state),
-                        profile_text=profile_text,
-                        samples=self.voice_sample_lines(
-                            state, session_id, preview=True
-                        ),
-                        # 测评也要跟实跑完全一致：该有的字段一个都不能少
-                        wants_touch=self.extensions.wants("touch"),
-                        json_fields=self.extensions.json_fields(),
-                        hidden_actions=self.exhausted_actions(state),
-                        **await self.runtime_notes(
-                            session_id,
-                            situation=self._skill_situation(state),
-                            path="eval",
-                        ),
-                    )
-                    user_prompt = self.prompts.build_reply_user_prompt(
-                        user_name=user_name,
-                        text=text,
-                        is_private=True,
-                    )
-                    if variant == "lean":
-                        system_prompt = lean_prompt(system_prompt)
-                    elif variant == "analyst":
-                        channel = director_llm or self.judge_llm or self.helper_llm
-                        analysis = ""
-                        if channel is not None:
-                            a_system, a_user = self.prompts.build_analyst_prompt(
-                                state=state,
-                                node=node,
-                                user_text=text,
-                                user_name=user_name,
-                                recent_chat=recent_chat,
-                                profile_text=profile_text,
-                                memories=self.memory.recall(
-                                    session_id=session_id,
-                                    persona_id="",
-                                    node_id=state.node_id,
-                                    limit=self.world.limits.max_think_memory,
-                                ),
-                                other_context=str(
-                                    getattr(state, "last_other_context", "") or ""
-                                ),
-                                open_topics_text=self.prompts.open_topics_layer(
-                                    self.prompts._due_open_topics(state, session_id)
-                                ),
-                                prev_analysis=prev_analysis,
-                                pronoun=pronounce_for(self.world.gender),
-                            )
-                            try:
-                                a_reply = await channel.generate(
-                                    session_id=session_id,
-                                    system_prompt=a_system,
-                                    prompt=a_user,
-                                    temperature=0.2,
-                                )
-                                analysis = str(getattr(a_reply, "text", "") or "").strip()
-                            except Exception as exc:
-                                row["director_error"] = f"{type(exc).__name__}: {exc}"
-                        row["analysis"] = analysis
-                        extra = self.prompts.analyst_layer(
-                            analysis, pronoun=pronounce_for(self.world.gender)
-                        )
-                        if extra:
-                            # 补充而不是替换：原始信息照旧，分析贴在最后（近因位置）
-                            system_prompt = f"{system_prompt}\n\n{extra}"
-                    elif variant == "director":
-                        brief = ""
-                        channel = director_llm or self.judge_llm or self.helper_llm
-                        if channel is not None:
-                            d_system, d_user = self.prompts.build_director_prompt(
-                                persona_text=persona,
-                                state=state,
-                                node=node,
-                                recent_chat=recent_chat,
-                                profile_text=profile_text,
-                                open_topics_text=self.prompts.open_topics_layer(
-                                    self.prompts._due_open_topics(state, session_id)
-                                ),
-                                style_block=style_text,
-                                pronoun=pronounce_for(self.world.gender),
-                            )
-                            try:
-                                d_reply = await channel.generate(
-                                    session_id=session_id,
-                                    system_prompt=d_system,
-                                    prompt=d_user,
-                                    temperature=0.2,
-                                )
-                                brief = str(getattr(d_reply, "text", "") or "").strip()
-                            except Exception as exc:
-                                row["director_error"] = f"{type(exc).__name__}: {exc}"
-                        row["brief"] = brief
-                        system_prompt = self.prompts.build_director_reply_system(
-                            persona_text=persona,
-                            brief=brief or "照常回一句。",
-                            samples=self.voice_sample_lines(
-                                state, session_id, preview=True
-                            ),
-                            recent_chat=recent_chat,
-                            pronoun=pronounce_for(self.world.gender),
-                        )
-                    row["prompt_chars"] = len(system_prompt)
-                    reply = await model.generate(
-                        session_id=session_id,
-                        system_prompt=system_prompt,
-                        prompt=user_prompt,
-                    )
-                    raw = str(getattr(reply, "text", "") or "")
-                    row["raw"] = raw[:2000]
-                    # 动作这条线要和真机一致：用**真实白名单**解析，
-                    # 这样"她写了个现在做不了的动作"才会被丢掉并记下来
-                    allowed_ids = self._parseable_action_ids(state.node_id)
-                    parsed = parse_action_payload(
-                        raw,
-                        available_actions=allowed_ids,
-                        valid_nodes=set(self.world.node_map()),
-                        max_actions=self.world.limits.max_actions_per_message,
-                        max_messages=say_limit,
-                        json_fields=self.extensions.json_fields(),
-                    )
-                    for action in parsed.actions:
-                        if action.type == "say" and action.messages:
-                            row["reply"].extend(action.messages)
-                    if not row["reply"]:
-                        spoken = speakable_messages(
-                            extract_json_object(raw) or {}
-                        )
-                        if spoken:
-                            row["reply"] = spoken[:say_limit]
-                        elif raw.strip() and not raw.lstrip().startswith("{"):
-                            row["reply"] = [raw.strip()[:200]]
-                    if parsed.reasoning:
-                        row["reasoning"] = parsed.reasoning
-                    row["actions"] = [action.type for action in parsed.actions]
-                    row["tools"] = [
-                        {"action": action.type, "intent": str(action.intent or "")[:80]}
-                        for action in parsed.actions
-                        if str(action.intent or "").strip()
-                    ]
-                    row["actions_dropped"] = [
-                        item
-                        for item in (parsed.warnings or [])
-                        if "动作" in str(item) or "action" in str(item).lower()
-                    ][:4]
-                    # 提示词里那一轮能用哪些动作，也记一份：方便看"她是不是没用到手边的能力"
-                    row["actions_available"] = sorted(
-                        str(item) for item in allowed_ids if str(item) != "say"
-                    )[:20]
-                except Exception as exc:  # 一轮挂了不该让整份考卷作废
-                    row["error"] = f"{type(exc).__name__}: {exc}"
-            return row
-
-        if variant == "analyst":
-            # 分析层要能看到"上一轮说过什么"，所以按顺序跑（其余分支是并发的）
-            results = []
-            last = ""
-            for index, item in enumerate(rounds):
-                row = await one(index, item, prev_analysis=last)
-                last = str(row.get("analysis") or last)
-                results.append(row)
-        else:
-            results = list(
-                await asyncio.gather(
-                    *(one(index, item) for index, item in enumerate(rounds))
-                )
-            )
-        return {
-            "ok": True,
-            "count": len(results),
-            "concurrency": limit,
-            "results": sorted(results, key=lambda item: item["index"]),
-        }
-
-    async def generate_eval_script(self, session_id: str, rounds: int = 20) -> dict[str, Any]:
-        """生成测评剧本（**不进提示词**，只给用户拿去比模型）。"""
-
-        persona = self._persona_text_now()
-        if not persona.strip():
-            return {"ok": False, "reason": "还没有角色卡：先在「她」那一页填上，或从 AstrBot 导入一份"}
-        system, prompt = self.prompts.build_eval_script_prompt(
-            persona_text=persona,
-            pronoun=pronounce_for(self.world.gender),
-            rounds=rounds,
-        )
-        raw = await self._ask_creator(session_id, system, prompt)
-        if not raw:
-            return {"ok": False, "reason": "生成模型没有返回内容（检查插件配置里的「内容生成模型」）"}
-        payload = extract_json_object(raw)
-        if not isinstance(payload, dict):
-            return {"ok": False, "reason": "模型没给出 JSON", "raw": raw[:600]}
-        rows = []
-        for item in payload.get("rounds") or []:
-            if not isinstance(item, dict):
-                continue
-            text = " ".join(str(item.get("user_text") or "").split())
-            if not text:
-                continue
-            rows.append(
-                {
-                    "scene": " ".join(str(item.get("scene") or "").split())[:20],
-                    "user_text": text[:200],
-                    "watch": " ".join(str(item.get("watch") or "").split())[:120],
-                    "taboo": " ".join(str(item.get("taboo") or "").split())[:120],
-                }
-            )
-        if not rows:
-            return {"ok": False, "reason": "模型没给出可用的剧本", "raw": raw[:600]}
-        return {"ok": True, "rounds": rows, "count": len(rows)}
-
-    def _persona_text_now(self) -> str:
-        """插件自己那份角色卡正文（优化人设动的是它）。"""
-
-        return str(getattr(self.world.persona, "text", "") or "")
-
-    async def review_persona(self, session_id: str) -> dict[str, Any]:
-        """体检 + 给可逐条采纳的改动（**不落库**：人设是用户最在意的东西）。"""
-
-        persona = self._persona_text_now()
-        if not persona.strip():
-            return {
-                "ok": False,
-                "reason": "还没有插件自己的角色卡：先在「她」那一页填上，或从 AstrBot 导入一份",
-            }
-        length_hint = f"改完总长控制在原文的 {int(len(persona) * 0.8)}~{int(len(persona) * 1.5)} 字之间"
-        system, prompt = self.prompts.build_persona_review_prompt(
-            persona_text=persona,
-            pronoun=pronounce_for(self.world.gender),
-            length_hint=length_hint,
-        )
-        raw = await self._ask_creator(session_id, system, prompt)
-        if not raw:
-            return {"ok": False, "reason": "生成模型没有返回内容（检查插件配置里的「内容生成模型」）"}
-        payload = extract_json_object(raw)
-        if not isinstance(payload, dict):
-            return {"ok": False, "reason": "模型没给出 JSON", "raw": raw[:600]}
-
-        def clean(value: Any, limit: int = 200) -> str:
-            return " ".join(str(value or "").split())[:limit]
-
-        issues = []
-        for item in payload.get("issues") or []:
-            if not isinstance(item, dict):
-                continue
-            detail = clean(item.get("detail"))
-            if not detail:
-                continue
-            issues.append(
-                {
-                    "level": clean(item.get("level"), 20) or "建议改",
-                    "kind": clean(item.get("kind"), 20) or "其他",
-                    "detail": detail,
-                    "quote": clean(item.get("quote"), 120),
-                }
-            )
-        rewrites = []
-        for item in payload.get("rewrite") or []:
-            if not isinstance(item, dict):
-                continue
-            before = str(item.get("before") or "").strip()
-            after = str(item.get("after") or "").strip()
-            # 逐条替换的前提是 before 能在原文里逐字找到——找不到就不让它上桌
-            if not before or not after or before not in persona:
-                continue
-            rewrites.append(
-                {
-                    "before": before,
-                    "after": after,
-                    "why": clean(item.get("why"), 20),
-                    "found": True,
-                }
-            )
-        adds = []
-        for item in payload.get("add") or []:
-            if not isinstance(item, dict):
-                continue
-            text = clean(item.get("text"), 300)
-            if not text:
-                continue
-            adds.append(
-                {
-                    "field": clean(item.get("field"), 20) or "补充",
-                    "text": text,
-                    "why": clean(item.get("why"), 20),
-                }
-            )
-        return {
-            "ok": True,
-            "persona_chars": len(persona),
-            "length_hint": length_hint,
-            "ok_points": [clean(item) for item in (payload.get("ok") or []) if clean(item)],
-            "issues": issues,
-            "rewrite": rewrites,
-            "add": adds,
-            "questions": [clean(item) for item in (payload.get("questions") or []) if clean(item)],
-        }
-
-    def apply_persona_changes(
-        self, rewrites: list[dict[str, Any]] | None = None, adds: list[dict[str, Any]] | None = None
-    ) -> dict[str, Any]:
-        """把**你点过**的改动写进角色卡（写前留历史；找不到原文的条目跳过并报出来）。"""
-
-        persona = self._persona_text_now()
-        if not persona.strip():
-            return {"ok": False, "reason": "角色卡是空的，没什么可改"}
-        applied: list[str] = []
-        skipped: list[str] = []
-        text = persona
-        for item in rewrites or []:
-            if not isinstance(item, dict):
-                continue
-            before = str(item.get("before") or "")
-            after = str(item.get("after") or "")
-            if not before or not after:
-                continue
-            if before not in text:
-                skipped.append(f"找不到这段原文：{before[:20]}")
-                continue
-            text = text.replace(before, after, 1)
-            applied.append(f"改写：{before[:16]} → {after[:16]}")
-        appended: list[str] = []
-        for item in adds or []:
-            if not isinstance(item, dict):
-                continue
-            chunk = " ".join(str(item.get("text") or "").split())
-            if not chunk:
-                continue
-            field = " ".join(str(item.get("field") or "").split()) or "补充"
-            appended.append(f"{field}：{chunk}")
-        if appended:
-            text = text.rstrip() + "\n\n" + "\n".join(f"- {item}" for item in appended)
-            applied.extend(f"新增：{item[:24]}" for item in appended)
-        if not applied:
-            return {"ok": False, "reason": "没有可应用的改动", "skipped": skipped}
-        world = self.store.raw_world()
-        persona_raw = dict(world.get("persona") or {})
-        persona_raw["text"] = text
-        world["persona"] = persona_raw
-        warnings = self.store.save_world(world, reason="优化人设")
-        self.reload_config()
-        return {
-            "ok": True,
-            "applied": applied,
-            "skipped": skipped,
-            "warnings": warnings,
-            "chars": len(text),
-        }
-
-    async def generate_voice_samples(
-        self,
-        session_id: str,
-        scenes: list[str] | None = None,
-        *,
-        persona_text: str = "",
-    ) -> dict[str, Any]:
-        """让内容生成模型按场景出候选（**不落库**，交给编辑器挑）。
-
-        生成物一律先进草稿：样例是要长期占提示词位置的，不能被模型自己写进去。
-
-        ``persona_text`` 同 :meth:`generate_persona_brief`：编辑器里还没保存的角色卡优先。
-        """
-
-        persona = str(persona_text or "").strip() or await self._persona_text(session_id)
-        if not persona.strip():
-            return {"ok": False, "reason": "还没有人设：先去「她」那一页填角色卡或从 AstrBot 导入"}
-        system, prompt = self.prompts.build_voice_sample_prompt(
-            persona_text=persona,
-            pronoun=pronounce_for(self.world.gender),
-            name=str(getattr(self.world, "bot_name", "") or ""),
-            scenes=scenes,
-        )
-        raw = await self._ask_creator(session_id, system, prompt)
-        if not raw:
-            return {"ok": False, "reason": "生成模型没有返回内容（检查插件配置里的「内容生成模型」）"}
-        payload = extract_json_object(raw)
-        scenes_out: list[dict[str, Any]] = []
-        known = {key: label for key, label in self.prompts.VOICE_SCENES}
-        # 模型可能只回「被撩」这样的短名：用标签开头那一段当别名来认
-        alias_to_key = {}
-        for key, label in known.items():
-            head = label.split("：")[0].split("，")[0].strip()
-            if head:
-                alias_to_key[head] = key
-            alias_to_key[label] = key
-        if isinstance(payload, dict):
-            for item in payload.get("scenes") or []:
-                if not isinstance(item, dict):
-                    continue
-                scene_label = " ".join(str(item.get("scene") or "").split())
-                key = next(
-                    (
-                        value
-                        for alias, value in alias_to_key.items()
-                        if alias and (alias in scene_label or scene_label in alias)
-                    ),
-                    "",
-                )
-                candidates = []
-                for cand in item.get("candidates") or []:
-                    if not isinstance(cand, dict):
-                        continue
-                    text = " ".join(str(cand.get("text") or "").split())
-                    if not text:
-                        continue
-                    candidates.append(
-                        {
-                            "text": text[:120],
-                            "move": " ".join(str(cand.get("move") or "").split())[:20],
-                            "why": " ".join(str(cand.get("why") or "").split())[:20],
-                        }
-                    )
-                if candidates:
-                    scenes_out.append(
-                        {
-                            "scene": key,
-                            "label": scene_label or known.get(key, ""),
-                            "candidates": candidates[:4],
-                        }
-                    )
-        if not scenes_out:
-            return {"ok": False, "reason": "模型没给出可用的候选", "raw": raw[:600]}
-        return {"ok": True, "scenes": scenes_out}
 
     TONE_SIGNALS: dict[str, str] = {
         "praise": "positive",
@@ -9408,2678 +1456,16 @@ class VirtualWorldEngine:
         "positive": "positive",
         "negative": "negative",
     }
-    """主模型判的口吻 → 声音样例的场景组。``normal`` / 空不映射。"""
-
-    def tone_signal(self, state: WorldState, text: str = "") -> str:
-        """这一轮该按哪种场景抽样例。
-
-        先用上一轮主模型判的口吻（它认得反话），没有再用关键词表兜底
-        （"你可真行啊"这种反话，词表一定会认错）。
-        """
-
-        mapped = self.TONE_SIGNALS.get(str(getattr(state, "last_user_tone", "") or ""))
-        if mapped:
-            return mapped
-        return keyword_signal(text)
-
-    def voice_sample_lines(
-        self,
-        state: WorldState,
-        session_id: str,
-        *,
-        signal: str = "",
-        preview: bool = False,
-    ) -> list[dict[str, Any]]:
-        """这一轮抽哪几条样例进去：先按场景对，再轮换，避免连着两轮同一组。
-
-        ``signal`` 是**这一轮该按哪种场景说话**（``hug`` / ``negative`` / ``positive``），
-        由 ``tone_signal`` 算出来：主模型上一轮判的口吻最准，没有才退回关键词表。
-        ``preview=True`` 时只算不记账——预览不该把轮换状态往前推。
-        """
-
-        samples = self.persona_samples()
-        if not samples:
-            return []
-        limit = max(1, int(getattr(self.world.persona, "samples_per_turn", 3) or 3))
-        prefer: tuple[str, ...] = ()
-        if signal == "hug":
-            prefer = ("tease",)
-        elif signal == "negative":
-            prefer = ("snap", "ignored")
-        elif signal == "positive":
-            prefer = ("comfort", "tease")
-        wanted = [item for item in samples if str(item.get("scene") or "") in prefer]
-        rest = [item for item in samples if item not in wanted]
-        # 轮换：上一轮用过的排到后面，省得连着两轮同一组
-        used = set((state.last_voice_samples or []) if isinstance(
-            getattr(state, "last_voice_samples", None), list
-        ) else [])
-        def order(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            fresh = [item for item in items if str(item.get("id") or item.get("text") or "") not in used]
-            stale = [item for item in items if str(item.get("id") or item.get("text") or "") in used]
-            return [*fresh, *stale]
-
-        picked = [*order(wanted), *order(rest)][:limit]
-        if not preview:
-            state.last_voice_samples = [
-                str(item.get("id") or item.get("text") or "") for item in picked
-            ]
-        return picked
-
-    # ---------------- 对外接口（指令 / 编辑器 / 意图路由） ----------------
-
-    def voice_sample_candidates_from_chat(
-        self, state: WorldState, *, limit: int = 12
-    ) -> list[dict[str, Any]]:
-        """从近期留档里挑"她自己说过、而且被接住了"的话，当样例候选。
-
-        只挑被接住的：没人理的那几句进了样例库，等于把她教成"没人理也要继续说"。
-        每条都带上当时对方说的那一句，用户才知道这句话该不该学。
-        """
-
-        rows = [item for item in list(state.recent_chat or []) if isinstance(item, dict)]
-        out: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for index, item in enumerate(rows):
-            if not item.get("is_self"):
-                continue
-            name = str(item.get("name") or "")
-            if name.startswith("（") or item.get("internal"):
-                # 插件自己写的"她身上发生的事"，不是她说的话
-                continue
-            text = " ".join(str(item.get("text") or "").split())
-            if not text or len(text) > 60:
-                continue
-            if any(mark in text for mark in ("[图片]", "[表情", "［图片", "［这条消息", "（")):
-                continue
-            origin = str(item.get("origin") or "")
-            seq = int(item.get("seq") or 0)
-            # 后面得有人说话，才算"被接住了"
-            answered = any(
-                str(later.get("origin") or "") == origin
-                and not later.get("is_self")
-                and not later.get("internal")
-                and int(later.get("seq") or 0) > seq
-                for later in rows[index + 1 :]
-            )
-            if not answered:
-                continue
-            key = text.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            # 上一句别人说的话：当作这条样例的上下文
-            context = ""
-            for earlier in reversed(rows[:index]):
-                if str(earlier.get("origin") or "") != origin:
-                    continue
-                if earlier.get("is_self") or earlier.get("internal"):
-                    continue
-                context = " ".join(str(earlier.get("text") or "").split())[:40]
-                break
-            signal = keyword_signal(context)
-            scene = {"hug": "tease", "negative": "snap", "positive": "comfort"}.get(
-                signal, ""
-            )
-            out.append(
-                {
-                    "id": f"chat{len(out) + 1}",
-                    "scene": scene,
-                    "label": "",
-                    "move": "",
-                    "text": text[:120],
-                    "context": context,
-                    "source": "chat",
-                }
-            )
-            if len(out) >= max(1, int(limit)):
-                break
-        return out
-
-    async def pending_intervention(self, session_id: str) -> float:
-        """她正在等协助吗？返回结束时间戳（0 = 不在等）。
-
-        给「意图路由」用：这段时间里它会合并放行、免冷却，把群友的回应尽快交过来。
-        """
-
-        try:
-            state = await self.load_state(session_id, cold_start=False)
-        except Exception:
-            return 0.0
-        info = state.pending_help or {}
-        if str(info.get("state") or "") != "active":
-            return 0.0
-        try:
-            until = float(info.get("active_until") or 0.0)
-        except (TypeError, ValueError):
-            return 0.0
-        return until if until > self._now() else 0.0
-
-    async def submit_event(self, session_id: str, text: str) -> str:
-        """用户用指令投递一个事件（等于"强行掷骰命中"）。返回一句说明。"""
-
-        config = self.world.events
-        if not bool(getattr(config, "enabled", True)):
-            return "事件系统在全局设置里关着"
-        seed = " ".join(str(text or "").split())[:300]
-        if not seed:
-            return "要给她什么事？例如：/vw event 出门忘了带伞"
-        if not self.is_enabled(session_id):
-            return "这个会话还没启用虚拟世界"
-        outcome: TickOutcome | None = None
-        note = ""
-        async with self.session_state(session_id) as state:
-            self._ensure_abilities(state)
-            now = self._event_time()
-            # 忙就直说，**不排队**：排队会让人以为生效了，其实一直没发生
-            blocked = self._event_block_reason(state, now, manual=True)
-            # 名额分成两种：独占进行中 / 小事已经占满——文案要分得开（T15-S2）
-            exclusive = self._exclusive_thread(state)
-            ambient = self._ambient_threads(state)
-            ambient_limit = max(0, int(getattr(config, "ambient_max", 2) or 0))
-            slot_note = ""
-            if exclusive is not None:
-                title = str(exclusive.get("title") or "一件事")
-                slot_note = f"她手上有一件独占的事没完（{title}）。等它收尾再投新的吧。"
-            elif ambient:
-                title = str(ambient[0].get("title") or "一件事")
-                slot_note = (
-                    f"她手上还有 {len(ambient)} 件小事没完（{title} 之类，最多 {ambient_limit} 件）。"
-                    "等其中一件收尾再投吧。"
-                )
-            if blocked:
-                note = f"这次没安排上：{blocked}。等她闲下来再投一次。"
-            elif slot_note:
-                note = slot_note
-            else:
-                node = self.node(state.node_id) or self.node(self.default_node_id())
-                outcome = TickOutcome(session_id=session_id)
-                outcome.place = session_id
-                # 手动投递也算新开一轮（用户 m09264）
-                outcome.round_started_at = self.note_new_request(session_id)
-                state.event_recent_titles = list(state.event_recent_titles or [])
-                await self._start_event(
-                    state, node, outcome, tier="small", seed=seed, source="user"
-                )
-        if outcome is not None:
-            await self._deliver(outcome)
-        return note
-
-    async def advance_thread(self, session_id: str, thread_id: str = "") -> str:
-        """手动把没完的那件事往前推一幕（编辑器上的「立即推进」）。
-
-        正常节奏是等 ``step_gap_seconds`` 到了才续演；这里就是"别等了，现在就来"。
-        非要等群友拿主意的那件不推——那时候该等的是人，不是时钟。
-        """
-
-        config = self.world.events
-        if not bool(getattr(config, "enabled", True)):
-            return "事件系统在全局设置里关着"
-        if not self.is_enabled(session_id):
-            return "这个会话还没启用虚拟世界"
-        outcome: TickOutcome | None = None
-        note = ""
-        async with self.session_state(session_id) as state:
-            now = self._event_time()
-            thread = self._thread_by_id(state, thread_id) if thread_id else self._active_thread(state)
-            if thread is not None and thread_status(thread) == THREAD_DORMANT:
-                # 手动推进等于叫醒：挂起的跨天线索先回到 open 再往下走（T15-S2）
-                thread["status"] = THREAD_OPEN
-                thread["dormant_at"] = 0.0
-            if thread is None:
-                note = "她现在没有没完的事"
-            elif str(thread.get("status") or "open") != "open":
-                note = "这件事已经完结了"
-            elif self._thread_waiting_help(state, thread):
-                note = "这件事她在等群友拿主意，先别替她往下演"
-            elif not str(thread.get("pending_followup") or "").strip():
-                note = "这件事没有下一步了"
-            elif self._is_asleep(state) and not bool(getattr(config, "in_sleep", False)):
-                note = "她在睡觉，先叫醒再推进这件事"
-            else:
-                title = str(thread.get("title") or "一件事")
-                node = self.node(state.node_id) or self.node(self.default_node_id())
-                outcome = TickOutcome(session_id=session_id)
-                outcome.place = session_id
-                outcome.round_started_at = self.note_new_request(session_id)
-                # 把"到点时间"挪到现在：续演那条路只认时间，不改它就推不动
-                thread["next_step_at"] = float(now)
-                advanced = await self._continue_thread(
-                    state, node, outcome, now, thread_id=str(thread.get("id") or "")
-                )
-                if advanced:
-                    note = f"推进了一幕：{title}"
-                elif str(thread.get("status") or "") == "closed":
-                    note = f"这件事挂太久了，已经收尾：{title}"
-                else:
-                    note = f"这次没推进：{title}（她可能正忙着，或者这件事已经收尾）"
-        if outcome is not None:
-            await self._deliver(outcome)
-        return note
-
-    async def close_thread(self, session_id: str, thread_id: str = "") -> str:
-        """手动完结一件事（编辑器上的「立刻完结」）。
-
-        她不再往下演：线索标成已完结、等着的那条也放掉，记忆里留一句收尾。
-        """
-
-        config = self.world.events
-        if not bool(getattr(config, "enabled", True)):
-            return "事件系统在全局设置里关着"
-        if not self.is_enabled(session_id):
-            return "这个会话还没启用虚拟世界"
-        async with self.session_state(session_id) as state:
-            thread = self._thread_by_id(state, thread_id) if thread_id else self._active_thread(state)
-            if thread is None:
-                return "她现在没有正在进行的事"
-            if not thread_alive(thread):
-                return "这件事已经完结了"
-            now = self._event_time()
-            title = str(thread.get("title") or "一件事")
-            self._note_thread_closed(state, thread, now)
-            # 正在等群友回话的那条一起放掉：不然下一次有人说话还会被她当成"在帮忙"
-            info = dict(state.pending_help or {})
-            if str(info.get("thread_id") or "") == str(thread.get("id") or ""):
-                state.pending_help = {}
-            content = f"（{title}）这件事就到这里了"
-            settled = str(thread.get("line") or "").strip()
-            if settled:
-                content = f"{settled}；这件事就到这里了"[:220]
-            self.memory.remember(
-                session_id=state.session_id,
-                persona_id="",
-                node_id=str(thread.get("place") or state.node_id),
-                content=content,
-                memory_type=SCENE,
-                emotion=state.mood,
-                weight=0.3,
-                affect=state.affect,
-                valence=state.valence,
-            )
-            await self._log_event(
-                state,
-                "event_idle",
-                {"title": title, "stage": "stopped"},
-            )
-            return f"已完结：{title}"
-
-    def _thread_waiting_help(self, state: WorldState, thread: dict[str, Any]) -> bool:
-        """这条线索是不是正等着群友拿主意。"""
-
-        info = state.pending_help or {}
-        if str(info.get("state") or "") not in ("active", "idle"):
-            return False
-        return str(info.get("thread_id") or "") == str(thread.get("id") or "")
-
-    async def event_overview(self, session_id: str) -> dict[str, Any]:
-        """给编辑器与指令看的事件概览：能力值、当前这件事、以及最近的线索。
-
-        每条线索都带上**每一幕发生了什么**（她选了什么、判定如何、结果怎样），
-        编辑器的「历史事件」弹窗直接照着渲染，不用再拼日志。
-        """
-
-        state = await self.load_state(session_id, cold_start=False)
-        values = normalize_abilities(state.abilities or self.world.abilities.initial)
-        threads = [item for item in list(state.event_threads or []) if isinstance(item, dict)]
-        opened = [item for item in threads if str(item.get("status") or "open") == "open"]
-        info = state.pending_help or {}
-        now = self._event_time()
-        active = self._active_thread(state)
-        active_id = str((active or {}).get("id") or "")
-        help_thread_id = str(info.get("thread_id") or "")
-        help_state = str(info.get("state") or "")
-        return {
-            "abilities": {
-                name: {
-                    "value": round(values[name], 3),
-                    "label": ABILITY_LABELS[name],
-                    "hint": ability_hint(values[name]),
-                }
-                for name in ABILITIES
-            },
-            "ability_day": state.ability_day,
-            "ability_spent_today": dict(state.ability_spent_today or {}),
-            "enabled": bool(getattr(self.world.events, "enabled", True)),
-            "now": float(now),
-            "world_time": int(state.world_time),
-            "pending_help": {
-                "state": help_state,
-                "title": str(info.get("title") or ""),
-                "until": float(info.get("active_until") or info.get("idle_until") or 0.0),
-                "thread_id": help_thread_id,
-            },
-            "active_id": active_id,
-            "threads": [
-                self._thread_overview(
-                    state,
-                    item,
-                    now=now,
-                    active_id=active_id,
-                    help_thread_id=help_thread_id,
-                    help_state=help_state,
-                )
-                for item in threads[::-1]
-            ],
-            "open_count": len(opened),
-            "recent_titles": list(state.event_recent_titles or []),
-        }
-
-    def _thread_overview(
-        self,
-        state: WorldState,
-        thread: dict[str, Any],
-        *,
-        now: float,
-        active_id: str,
-        help_thread_id: str,
-        help_state: str,
-    ) -> dict[str, Any]:
-        """一条线索给编辑器看的细节（含每一幕）。"""
-
-        root = thread.get("root") or {}
-        status = str(thread.get("status") or "open")
-        tier = str(thread.get("tier") or "")
-        steps: list[dict[str, Any]] = []
-        for index, step in enumerate(list(thread.get("steps") or []), start=1):
-            if not isinstance(step, dict):
-                continue
-            steps.append(
-                {
-                    "index": index,
-                    "at": float(step.get("at") or 0.0),
-                    "desc": str(step.get("desc") or ""),
-                    "ability": str(step.get("ability") or ""),
-                    "tier": str(step.get("tier") or ""),
-                    "tier_label": str(
-                        step.get("tier_label")
-                        or TIER_LABELS.get(str(step.get("tier") or ""), "")
-                    ),
-                    "result": str(step.get("result") or ""),
-                    "ability_delta": {
-                        ABILITY_LABELS.get(str(name), str(name)): round(float(value), 3)
-                        for name, value in dict(step.get("ability_delta") or {}).items()
-                    },
-                    "suggestions": int(step.get("suggestions") or 0),
-                }
-            )
-        thread_id = str(thread.get("id") or "")
-        waiting_help = status == "open" and thread_id == help_thread_id and help_state in ("active", "idle")
-        can_advance = (
-            status == "open"
-            and bool(str(thread.get("pending_followup") or "").strip())
-            and not waiting_help
-        )
-        return {
-            "id": thread_id,
-            "title": str(thread.get("title") or "一件事"),
-            "hook": str(root.get("hook") or ""),
-            "status": status,
-            "tier": tier,
-            "tier_label": str(TIER_LABELS.get(tier, "")),
-            # 阶段 E1/E2：初始前提（root）不动，current_step 是现在这一幕
-            "revision": thread_revision(thread),
-            "phase": thread_phase(thread),
-            "current_title": str(current_step_payload(thread).get("title") or ""),
-            "kind": str(root.get("kind") or ""),
-            "critical": bool(root.get("critical")),
-            "imagined": str(root.get("mode") or "") == MODE_IMAGINED,
-            "place": str(thread.get("place") or ""),
-            "place_name": str(thread.get("place_name") or ""),
-            "genre": str(thread.get("genre") or ""),
-            "opened_at": float(thread.get("opened_at") or 0.0),
-            "updated_at": float(thread.get("updated_at") or 0.0),
-            "closed_at": float(thread.get("closed_at") or 0.0),
-            "line": str(thread.get("line") or ""),
-            "pending_followup": str(thread.get("pending_followup") or ""),
-            "next_step_at": float(thread.get("next_step_at") or 0.0),
-            "steps": steps,
-            "step_count": len(steps),
-            "is_active": thread_id == active_id,
-            "waiting_help": waiting_help,
-            "suspended": status == "open"
-            and self._thread_suspended(state, thread, now)
-            and not waiting_help,
-            "can_advance": can_advance,
-            "can_close": status == "open",
-        }
-
-
-
-    # ---------------- 睡觉时的门禁 ----------------
-
-    def _is_asleep(self, state: WorldState) -> bool:
-        """她现在算不算「睡着了」（小睡按配置决定要不要一起算）。"""
-
-        if state.state == STATE_NAPPING:
-            return bool(self.world.sleep.applies_to_nap)
-        return state.state == STATE_SLEEPING
-
-    def is_asleep(self, state: WorldState) -> bool:
-        """对外暴露的「她睡着了吗」（联动方用，例如意图路由直接不判断）。"""
-
-        return self._is_asleep(state)
-
-    def _wake_hit(self, ctx: MessageContext) -> bool:
-        """这条消息算不算「明确叫她起来」。"""
-
-        words = [
-            str(word).strip()
-            for word in (self.world.sleep.wake_words or [])
-            if str(word).strip()
-        ]
-        if not words:
-            return False
-        if self.world.sleep.wake_requires_mention and not (ctx.is_mentioned or ctx.is_private):
-            return False  # 没 @ 她的闲聊不能把她弄醒
-        text = ctx.text or ""
-        return any(word in text for word in words)
-
-    def _wake_note_text(self, ctx: MessageContext) -> str:
-        """被叫醒时给提示词的一句话。
-
-        重点是别让她"只顾着醒"：同一条消息里交代的事也要安排成动作。
-        """
-
-        note = (
-            "你刚被叫醒，可以迷糊一点；但对方如果在同一条消息里交代了要做的事，"
-            "先把那件事写成动作，再回一句话。"
-        )
-        if self._wake_leftover(ctx.text or ""):
-            note += "对方不只是叫你起来，还交代了事情。"
-        return note
-
-    def _wake_leftover(self, text: str) -> str:
-        """去掉唤醒词和标点之后，这条消息还剩什么（用来判断是不是还交代了事）。"""
-
-        result = text or ""
-        for word in self.world.sleep.wake_words or []:
-            word = str(word).strip()
-            if word:
-                result = result.replace(word, "")
-        cleaned = "".join(
-            char for char in result if not char.isspace() and char not in "，。！？、,.!?~～…:：;；"
-        )
-        return cleaned
-
-    @staticmethod
-    def _take_wake_note(state: WorldState) -> str:
-        """取走「刚被叫醒」这句提示（取走即失效，避免每轮都提）。"""
-
-        if not state.wake_note or state.world_time > state.wake_note_until:
-            state.wake_note = ""
-            return ""
-        note = state.wake_note
-        state.wake_note = ""
-        return note
-
-    def _sleep_reply_text(self, state: WorldState, ctx: MessageContext) -> str:
-        text = str(self.world.sleep.reply_text or "").strip()
-        if not text:
-            return ""
-        return self.render_template(
-            text,
-            state,
-            self.node(state.node_id),
-            PlannedAction(type="say", target=ctx.user_id),
-        ).strip()
-
-    def _sleep_reply_on_cooldown(self, state: WorldState) -> bool:
-        minutes = max(0, int(self.world.sleep.reply_cooldown_minutes))
-        if minutes <= 0 or not state.sleep_reply_at:
-            return False
-        return (self._now() - float(state.sleep_reply_at)) < minutes * 60
-
-    # ---------------- 迷糊惊醒 ----------------
-
-    def _startled_config(self):
-        return getattr(self.world.sleep, "startled", None)
-
-    # ================= T12 Step 1：执行层自主选择 =================
-    #
-    # 她可以在被要求做事时先问一句、说等会儿、或者只做一半——这才是"真正的预期违背"。
-    # 边界全写死在 `core/agency.py`（纯函数）：求助 / 急事永远照做、7 天最多 2 次、
-    # 本轮本来就有失败就照做。这里只做三件事：把状态翻译成那几个入参、按决定裁动作、
-    # 记一笔账。判定失败一律当 `comply`（fail-soft：宁可她这一轮没有自己的脾气，
-    # 也不能因为闸门出错把回复弄丢）。
-
-    def _agency_history_stamps(self, state: WorldState) -> list[float]:
-        """历史上每一次"没照做"的时间戳（照做那几次不记，记了只会把窗口撑爆）。"""
-
-        stamps: list[float] = []
-        for item in list(getattr(state, "agency_history", None) or []):
-            if not isinstance(item, dict):
-                continue
-            if str(item.get("mode") or "comply") == "comply":
-                continue
-            try:
-                stamps.append(float(item.get("at") or 0.0))
-            except (TypeError, ValueError):
-                continue
-        return stamps
-
-    def _agency_own_intention(self, state: WorldState, now: float) -> str:
-        """她手头那条还没过期、还没收尾的打算（空串 = 没有打算，一切照常）。"""
-
-        intention = normalize_intention(getattr(state, "intention", None))
-        if not intention or intention["state"] in INTENTION_TERMINAL_STATES:
-            return ""
-        try:
-            expires = float(intention.get("expires_at") or 0.0)
-        except (TypeError, ValueError):
-            expires = 0.0
-        if expires and float(now) >= expires:
-            return ""
-        return str(intention.get("text") or "").strip()
-
-    def _agency_is_familiar(self, profile: Any) -> bool:
-        """熟人判据：挂上了至少一档关系，或者好感到了线（陌生人只许协商）。"""
-
-        if profile is None:
-            return False
-        try:
-            if int(getattr(profile, "level_index", 0) or 0) >= 1:
-                return True
-        except (TypeError, ValueError):
-            pass
-        try:
-            affinity = float(getattr(profile, "affinity", 0.0) or 0.0)
-        except (TypeError, ValueError):
-            return False
-        return affinity >= agency_rules.AGENCY_FAMILIAR_AFFINITY
-
-    def _agency_gate(
-        self,
-        state: WorldState,
-        parsed: Any,
-        profile: Any,
-        *,
-        now: float,
-    ) -> agency_rules.AgencyDecision:
-        """这一轮她怎么执行他的请求（**只读状态**：不写库、不改动作）。
-
-        改动作在 :meth:`_agency_apply`，写库在 :meth:`_record_agency_choice`——
-        分开是为了让判定能被单测直接钉住（给它一个 state、一个 parsed 就够）。
-        """
-
-        try:
-            kind = agency_rules.normalize_kind(getattr(parsed, "request_kind", ""))
-            warnings = list(getattr(parsed, "warnings", None) or [])
-            try:
-                energy = float(getattr(state, "energy", 0.6))
-            except (TypeError, ValueError):
-                energy = 0.6
-            busy = bool(getattr(state, "current_action", None)) or bool(
-                getattr(state, "current_plan", None)
-            )
-            stamps = self._agency_history_stamps(state)
-            # 频率窗口由这里筛：纯函数只认"窗口里那几次"，它自己拿不到 now
-            recent = self._agency_recent_stamps(state, now)
-            days_since_last = (
-                max(0.0, (float(now) - max(stamps)) / 86400.0) if stamps else 999.0
-            )
-            user_id = str(getattr(profile, "user_id", "") or "")
-            seed = f"{state.session_id}|{int(float(now))}|{kind}|{len(stamps)}"
-            decision = agency_rules.decide_agency(
-                request_kind=kind,
-                is_owner=self.is_owner(user_id) if user_id else False,
-                is_familiar=self._agency_is_familiar(profile),
-                energy=energy,
-                busy=busy,
-                own_intention=self._agency_own_intention(state, now),
-                recent_modes=recent,
-                days_since_last=days_since_last,
-                rng_seed=seed,
-                splittable=agency_rules.splittable_request(
-                    getattr(parsed, "request_expect", "")
-                ),
-                had_failures=bool(warnings),
-            )
-            return self._agency_refine(
-                decision, parsed, seed=seed, days_since_last=days_since_last
-            )
-        except Exception as exc:  # noqa: BLE001 —— 判定失败必须当"照做"，不能弄丢这一轮
-            self._log("debug", f"自主选择判定失败，按「照做」处理：{exc}")
-            return agency_rules.AgencyDecision("comply", "no_trigger")
-
-    def _agency_refine(
-        self,
-        decision: agency_rules.AgencyDecision,
-        parsed: Any,
-        *,
-        seed: Any,
-        days_since_last: float,
-    ) -> agency_rules.AgencyDecision:
-        """把算出来的 ``ask_first`` 落回现实：没真问就照做，真有动作就只做一部分。
-
-        只改 ``ask_first``（其它档位原样返回）：求助 / 急事 / 本轮有失败 / 频率闸都在
-        :func:`core.agency.decide_agency` 里更早返回，这里根本碰不到它们。
-
-        改档之后措辞按新档位重挑（``ask_first`` 那句是反问，套到 ``partial`` 上会变成
-        一个没人回答的问句）；``comply`` 一律空 note，省得往提示词里塞一句没兑现的交代。
-        任何异常都退回原决定：这一轮宁可没有脾气，也不能丢。
-        """
-
-        if decision.mode != "ask_first":
-            return decision
-        try:
-            actions = list(getattr(parsed, "actions", None) or [])
-            mode, reason = agency_rules.refine_for_actions(
-                mode=decision.mode,
-                action_types=[
-                    str(getattr(item, "type", "") or "") for item in actions
-                ],
-                say_text=self._agency_say_text(actions),
-            )
-            if mode == decision.mode:
-                return decision
-            note = ""
-            if mode != "comply":
-                rng = random.Random(f"{agency_rules.AGENCY_SEED_PREFIX}|{seed}|{mode}")
-                note = agency_rules.pick_note(
-                    rng, mode, days_since_last=days_since_last
-                )
-            return replace(
-                decision, mode=mode, reason=reason or decision.reason, note=note
-            )
-        except Exception as exc:  # noqa: BLE001 —— 细化失败就用原判定
-            self._log("debug", f"自主选择的细化没走成，按原判定处理：{exc}")
-            return decision
-
-    @staticmethod
-    def _agency_say_text(actions: Sequence[Any]) -> str:
-        """这一轮她说出口的话（``say`` 的 messages / content 拼起来；取不到就空串）。"""
-
-        lines: list[str] = []
-        for item in actions:
-            if str(getattr(item, "type", "") or "") != "say":
-                continue
-            messages = getattr(item, "messages", None) or []
-            if isinstance(messages, str):
-                messages = [messages]
-            try:
-                lines.extend(str(line) for line in messages if str(line).strip())
-            except TypeError:  # 不是可迭代的：当没说
-                continue
-            content = str(getattr(item, "content", "") or "").strip()
-            if content:
-                lines.append(content)
-        return " ".join(lines)
-
-    def _agency_apply(
-        self,
-        parsed: Any,
-        decision: agency_rules.AgencyDecision,
-        *,
-        extra_notes: list[str] | None = None,
-    ) -> tuple[list[str], list[str]]:
-        """按决定裁 ``parsed.actions``；返回 (留下了哪些类型, 剔掉了哪些类型)。
-
-        ``comply`` 一个动作都不动（回归口径：照做路径与改动之前逐条相同）。
-        """
-
-        actions = list(getattr(parsed, "actions", None) or [])
-        if decision.mode == "comply" or not actions:
-            return [], []
-        types = [str(getattr(item, "type", "") or "") for item in actions]
-        keep, drop = agency_rules.agency_keep_indexes(types, decision.mode)
-        if extra_notes is not None and decision.note:
-            extra_notes.append(decision.note)
-        if len(keep) == len(actions):
-            return list(types), []
-        parsed.actions = [actions[index] for index in keep]
-        return [types[index] for index in keep], [types[index] for index in drop]
-
-    @staticmethod
-    def _agency_visible_actions(
-        parsed: Any, actions: list[Any]
-    ) -> list[Any]:
-        """裁完之后这一轮真正要执行的动作：只认 ``parsed.actions`` 里还在的那些。
-
-        按**对象身份**比，不从 ``parsed`` 重建：在它之前的闸（"被吵醒只准说话"）
-        可能已经把这一轮减过一次，重建会把那些动作放回来。
-        """
-
-        still_here = {id(item) for item in (getattr(parsed, "actions", None) or [])}
-        return [item for item in actions if id(item) in still_here]
-
-    async def _record_agency_choice(
-        self,
-        state: WorldState,
-        decision: agency_rules.AgencyDecision,
-        *,
-        kind: str,
-        kept: list[str] | None = None,
-        dropped: list[str] | None = None,
-        actions_before: list[str] | None = None,
-        actions_after: list[str] | None = None,
-        request: str = "",
-        intention_id: str = "",
-        outcome: TickOutcome | None = None,
-    ) -> None:
-        """记一笔自主选择：状态里留最近 20 条（频率闸吃它），再加一条 ``event_log``。
-
-        T12 Step 2 多带三样东西：
-
-        - ``actions_before`` / ``actions_after``：拦截点（``handle_reply``）在
-          :meth:`_agency_apply` **之前**与**之后**各取一份动作指纹（见
-          :meth:`_agency_action_signature`）。两个都给了且**逐项相等**时，这条
-          ``agency_choice`` 一个字都不写——动作没变的"选择"是假证据，宁可不记。
-        - ``request``：他让她做的那句话（截 40 字），给编辑器卡片认门。
-        - ``intention_id``：这一笔选择发生在哪条打算下面（没有就空串）。
-
-        照做也进 :attr:`WorldState.agency_choices` 流水账（卡片要显示"最近十次怎么选的"），
-        但**不进** ``agency_history``：那份只喂 7 天频率闸，记满照做会把窗口撑爆。
-
-        写失败只 WARN：这一笔账不该把已经做完的那一轮回复弄丢。
-        """
-
-        now = float(self._now())
-        has_diff = actions_before is not None and actions_after is not None
-        before = list(actions_before or []) if has_diff else []
-        after = list(actions_after or []) if has_diff else []
-        changed = bool(has_diff and before != after)
-        item = {
-            "at": now,
-            "mode": decision.mode,
-            "kind": str(kind or ""),
-            "reason": decision.reason,
-        }
-        if has_diff:
-            item["changed"] = changed
-            item["request"] = str(request or "")
-            if decision.note:
-                item["note"] = str(decision.note)
-        try:
-            if decision.mode != "comply":
-                history = [
-                    dict(row)
-                    for row in (getattr(state, "agency_history", None) or [])
-                    if isinstance(row, dict)
-                ]
-                history.append({key: item[key] for key in ("at", "mode", "kind", "reason")})
-                state.agency_history = history[-agency_rules.AGENCY_HISTORY_MAX :]
-        except Exception as exc:  # noqa: BLE001
-            self._log("warning", f"自主选择的历史没记上：{exc}")
-        try:
-            choices = [
-                dict(row)
-                for row in (getattr(state, "agency_choices", None) or [])
-                if isinstance(row, dict)
-            ]
-            choices.append(dict(item))
-            state.agency_choices = choices[-AGENCY_CHOICES_MAX:]
-        except Exception as exc:  # noqa: BLE001
-            self._log("warning", f"自主选择的流水没记上：{exc}")
-        if decision.mode != "comply" and decision.note:
-            self._agency_note_alternative(state, decision.note)
-        if has_diff and not changed:
-            # 动作一模一样：这一轮其实没被改，写 agency_choice 就是假证据。
-            # 但这里同时也是"她嘴上照做、手上不动"的唯一现场，补一条轻量事件
-            # （不改返回值、不动 agency_history，写失败也只 debug）。
-            await self._note_agency_unmet(
-                state,
-                decision,
-                kind=item["kind"],
-                actions_before=before,
-                actions_after=after,
-                outcome=outcome,
-            )
-            return
-        payload: dict[str, Any] = {
-            "mode": decision.mode,
-            "kind": item["kind"],
-            "reason": decision.reason,
-            "note": decision.note,
-            "kept_actions": list(kept or []),
-            "dropped_actions": list(dropped or []),
-        }
-        if changed:
-            payload.update(
-                {
-                    "request": str(request or ""),
-                    "actions_before": before,
-                    "actions_after": after,
-                    "intention_id": str(intention_id or ""),
-                }
-            )
-        try:
-            await self._log_event(
-                state,
-                "agency_choice",
-                payload,
-                outcome=outcome,
-                silent=True,
-            )
-        except Exception as exc:  # noqa: BLE001
-            self._log("warning", f"自主选择的日志没写上：{exc}")
-
-    async def _note_agency_unmet(
-        self,
-        state: WorldState,
-        decision: agency_rules.AgencyDecision,
-        *,
-        kind: str,
-        actions_before: list[str] | None = None,
-        actions_after: list[str] | None = None,
-        outcome: TickOutcome | None = None,
-    ) -> None:
-        """T12 可观测：她「嘴上照做、手上不动」时补一条 ``agency_unmet``。
-
-        这条路径以前什么都不写：:meth:`_record_agency_choice` 在"动作前后一模一样"
-        时直接 return（那是对的，动作没变的 ``agency_choice`` 是假证据），可它同时
-        也是"她答应了却什么也没做"的唯一现场——``event_log`` 里查不到，只能翻
-        ``state.agency_choices``。这里只补一条**观测**事件：不改
-        :meth:`_record_agency_choice` 的返回值语义，也不碰 ``agency_history`` 计数。
-
-        三个条件同时成立才写，免得刷屏：
-
-        * 这一轮本来就该照做（``AGENCY_UNMET_MODES``）；
-        * 他确实在让她做事（``kind`` ∈ ``AGENCY_UNMET_KINDS``）；
-        * ``actions_after`` 里除了 say / think / wait 之外**没有任何实际动作**
-          （动作指纹形如 ``"类型:描述"``，只取冒号前的类型判）。
-
-        同一会话同一 ``reason`` 10 分钟内只写一条（键与 ``_idle_skip`` 同一个写法：
-        ``(会话, reason) -> 上次写的时刻``）。任何一步出错都只 ``debug``：
-        可观测绝不该挡住已经做完的那一轮回复。
-        """
-
-        try:
-            mode = str(getattr(decision, "mode", "") or "")
-            if mode not in AGENCY_UNMET_MODES:
-                return
-            if str(kind or "") not in AGENCY_UNMET_KINDS:
-                return
-            signed = [str(item or "") for item in (actions_after or [])]
-            actual = [
-                item.split(":", 1)[0].strip() for item in signed if item.strip()
-            ]
-            if any(item and item not in AGENCY_VERBAL_ACTION_TYPES for item in actual):
-                return
-            # 会话键取**这一轮真正回话的会话**（``outcome.home()``），没有 outcome 才退回
-            # 状态所属：组里几个会话共用一份她，挨个记才能看出"她把哪个群晾着"。
-            session = str(getattr(state, "session_id", "") or "")
-            if outcome is not None:
-                try:
-                    session = str(outcome.home() or "") or session
-                except Exception:
-                    pass
-            reason = str(getattr(decision, "reason", "") or "")
-            now = float(self._now())
-            buckets = getattr(self, "_agency_unmet_at", None)
-            if not isinstance(buckets, dict):
-                # 老对象 / 测试替身没有这个格子：现补一个，不抛
-                buckets = {}
-                self._agency_unmet_at = buckets
-            key = (session, reason)
-            last = buckets.get(key)
-            if last is not None and now - float(last) < AGENCY_UNMET_THROTTLE_SECONDS:
-                return
-            buckets[key] = now
-            await self._log_event(
-                state,
-                "agency_unmet",
-                {
-                    "mode": mode,
-                    "kind": str(kind or ""),
-                    "reason": reason,
-                    "actions_before": list(actions_before or []),
-                    "actions_after": list(actions_after or []),
-                    "session": session,
-                },
-                outcome=outcome,
-                silent=True,
-                target=session,
-            )
-        except Exception as exc:  # noqa: BLE001 —— 可观测不该挡住主流程
-            self._log("debug", f"写 agency_unmet 失败：{exc}")
-
-    def _refresh_intention(self, state: WorldState, now: float) -> bool:
-        """tick 收尾时把**过期的**打算清掉——不再自动给她补一条新的。
-
-        T12 Step 2 修：这里原来会从 ``own_topics``（她自己记着的事）里挑最新的一条
-        转成"她打算做的事"。可 ``own_topics`` 常常只是聊天里冒出的半句技术细节、或者
-        一句客气话，于是系统替她"想"出一条她根本没打算做的计划，10 拍后判
-        ``no_progress`` 放弃，冷却过了再立一条——live 上每约 30 分钟一对
-        ``proposed → abandoned`` 的空转，源头就在这一步。
-
-        现在打算只有一个来源：她自己在本轮回复里说的（顶层 ``intent`` 字段，见
-        :meth:`_note_self_intention`）。``own_topics`` 照旧进提示词当背景
-        （``topic_steer.candidates`` 里 ``own_topic`` 那一条），只是不再变成打算。
-
-        返回值恒为 ``False``（没有"补上了新打算"这回事了），签名留着是因为 tick 第 8
-        步的调用方与老测试都按布尔结果用。
-        """
-
-        try:
-            current = dict(getattr(state, "intention", None) or {})
-            if not current:
-                return False
-            try:
-                expires = float(current.get("expires_at") or 0.0)
-            except (TypeError, ValueError):
-                expires = 0.0
-            if not expires or float(now) < expires:
-                return False
-            # 过期即清：昨天的打算今天不该还挡在她和别人中间
-            state.intention = {}
-            return False
-        except Exception as exc:  # noqa: BLE001
-            self._log("debug", f"过期的打算没清掉：{exc}")
-            return False
-
-    @staticmethod
-    def _agency_topic_at(item: dict[str, Any]) -> float:
-        """``own_topics`` 某一项的时间（读不出来当 0，排序用）。"""
-
-        try:
-            return float(item.get("at") or 0.0)
-        except (TypeError, ValueError):
-            return 0.0
-
-    @staticmethod
-    def _agency_own_topic_text(item: Mapping[str, Any]) -> str:
-        """``own_topics`` 某一项的正文，口径和"立打算"时一致（来源键才稳定）。"""
-
-        return agency_rules.clip_text(item.get("text"), agency_rules.AGENCY_INTENTION_CHARS)
-
-    @staticmethod
-    def _agency_topic_source(text: str) -> str:
-        """``own_topic`` 的**稳定来源键**：只认正文，不认带时间戳的 ``id``。
-
-        同一句话过一会儿又被提起，文本一样、``id`` 和时间戳却都会变；来源键必须落在
-        正文上，"冷却期"才认得出这跟刚放弃的是同一件事（live 里正是同一句在循环）。
-        """
-
-        return f"own_topic:{text}"
-
-    @staticmethod
-    def _agency_intention_source(intention: Mapping[str, Any]) -> str:
-        """一条打算的来源键：优先读记录里的 ``source``，老数据/旧日志按字段现推。"""
-
-        explicit = str(intention.get("source") or "").strip()
-        if explicit:
-            return explicit
-        origin = str(intention.get("origin") or "").strip() or "unknown"
-        commitment = str(intention.get("commitment_id") or "").strip()
-        if origin == "promise" and commitment:
-            return f"promise:{commitment}"
-        body = " ".join(str(intention.get("text") or "").split())
-        return f"{origin}:{body}"
-
-    def _agency_intention_quiet(self) -> dict[str, float]:
-        """进程内"这条来源最近说过/放弃过"的时刻表（懒建，单测不跑 ``__init__`` 也能用）。"""
-
-        table = getattr(self, "_intention_quiet_at", None)
-        if not isinstance(table, dict):
-            table = {}
-            self._intention_quiet_at = table
-        return table
-
-    def _agency_intention_quieted(
-        self,
-        state: WorldState,
-        source: str,
-        text: str,
-        to: str,
-        now: float,
-        window: float,
-    ) -> bool:
-        """``window`` 秒之内，这条来源是不是已经有过一条 ``to`` 状态。
-
-        先查内存表（重启后失效，但够挡住同一进程内的刷屏），再回头看
-        ``state.intention_log`` 里最近的流水账：老记录没有 ``source`` 字段，就按正文认。
-        表里过窗的旧账顺手清掉，免得这张表跟着会话数无限长。
-        """
-
-        quiet = self._agency_intention_quiet()
-        key = f"{getattr(state, 'session_id', '')}|{source}|{to}"
-        horizon = float(now) - max(float(window), self._AGENCY_INTENTION_QUIET_SECONDS)
-        for stale in [item for item, at in quiet.items() if float(at) < horizon]:
-            quiet.pop(stale, None)
-        stamp = quiet.get(key)
-        if stamp is not None and 0.0 <= float(now) - float(stamp) < float(window):
-            return True
-        for row in reversed(list(getattr(state, "intention_log", None) or [])):
-            if not isinstance(row, Mapping) or str(row.get("to") or "") != str(to):
-                continue
-            try:
-                at = float(row.get("at") or 0.0)
-            except (TypeError, ValueError):
-                continue
-            if not 0.0 <= float(now) - at < float(window):
-                continue
-            logged = str(row.get("source") or "").strip()
-            if logged:
-                if logged == source:
-                    return True
-                continue
-            if (
-                " ".join(str(row.get("text") or "").split())
-                == " ".join(str(text or "").split())
-            ):
-                return True
-        return False
-
-    def _agency_intention_mark_quiet(
-        self, state: WorldState, source: str, to: str, now: float
-    ) -> None:
-        key = f"{getattr(state, 'session_id', '')}|{source}|{to}"
-        self._agency_intention_quiet()[key] = float(now)
-
-    def _agency_intention_cooling(
-        self, state: WorldState, source: str, text: str, now: float
-    ) -> bool:
-        """这条来源刚被放弃过吗（放弃后的 :attr:`_AGENCY_INTENTION_COOLDOWN` 秒内不许自动再立）。"""
-
-        return self._agency_intention_quieted(
-            state, source, text, "abandoned", now, self._AGENCY_INTENTION_COOLDOWN
-        )
-
-    def _agency_intention_lived(self, intention: Mapping[str, Any], now: float) -> bool:
-        """这条打算"活过至少一拍"了吗：**推进过**（``rounds>=1``）**且**活了 90 秒。
-
-        T12 Step 2 修：原来是"或"——只要 ``rounds>=1`` 就放行，而 ``rounds`` 以前
-        只要她手上有**任何**动作就会 +1（见 :meth:`_agency_intention_progress`），
-        于是 90 秒的下限形同虚设，一条她压根没动过的打算第 10 拍就被判 ``no_progress``。
-        现在必须是"真的为这条打算推进过"（哪怕只推了一格）并且确实活了 90 秒：
-        刚立下就放弃的打算会一直留着，直到她真动手或者 TTL 到期。
-
-        ``created_at`` 缺失（手改存档 / 极老记录）时年龄不可知，就只按年龄这一条判：
-        没有证据说她"刚立下"，不拦。
-        """
-
-        try:
-            rounds = int(intention.get("rounds") or 0)
-        except (TypeError, ValueError):
-            rounds = 0
-        try:
-            created = float(intention.get("created_at") or 0.0)
-        except (TypeError, ValueError):
-            created = 0.0
-        if created <= 0.0:
-            return True
-        return rounds >= 1 and float(now) - created >= self._AGENCY_INTENTION_MIN_AGE
-
-    # ---------------- T12 Step 2：意图的一生 ----------------
-    #
-    # Step 1 只做到"有没有一条没过期的打算"；Step 2 得让这条打算**有始有终**：
-    # tick 里每拍结一次账（到期 expired / 被现成机制兑现 fulfilled / 连拍没推进
-    # abandoned），每次变化写一条轻量 ``intention_state``；她"怎么选的"另走
-    # ``agency_choice``，payload 里带**真的** actions diff。
-    #
-    # 全程 fail-soft、不新增后台线程：结账就挂在 ``_tick_session`` 第 8 步
-    # ``_refresh_intention`` 之前（同一把会话锁、同一个 now）。
 
     _AGENCY_INTENTION_IDLE_TICKS = 10
-    """连续这么多拍没有推进就当她放弃了：10 拍 ≈ 10 分钟，比 30 分钟的寿命短得多。"""
 
     _AGENCY_INTENTION_MIN_AGE = 90.0
-    """新打算至少活过这么久，才允许按 ``no_progress`` 判死。
-
-    刚立下、连一拍都没跑过的打算谈不上"没进展"；不看年龄就判死，tick 里
-    ``_sweep_intention`` 刚放弃、``_refresh_intention`` 立刻又从同一条 ``own_topic``
-    立一条，同一件事每 10 拍（live 约 50 秒）刷一对 ``proposed → abandoned``。
-    """
 
     _AGENCY_INTENTION_COOLDOWN = 30 * 60.0
-    """同一条来源被放弃之后，这么久之内不再从它自动立新打算。"""
 
     _AGENCY_INTENTION_QUIET_SECONDS = 30 * 60.0
-    """同一来源的 ``proposed`` / ``abandoned``，每种状态这么久之内只写一条事件。"""
 
     _AGENCY_INTENTION_QUIET_STATES = frozenset({"proposed", "abandoned"})
-    """只对这两种"高频、无信息增量"的状态去重；``kept → fulfilled/expired`` 照旧每次都写。"""
-
-    @staticmethod
-    def _agency_intention_id(text: str, now: float) -> str:
-        """一条打算的身份证：立下的时刻 + 内容摘要（不引随机数，重放也稳定）。"""
-
-        digest = hashlib.sha1(str(text or "").encode("utf-8")).hexdigest()[:6]
-        return f"int-{int(float(now or 0.0))}-{digest}"
-
-    def _agency_new_intention(
-        self,
-        *,
-        text: Any,
-        kind: str,
-        origin: str,
-        now: float,
-        target: str = "",
-        ttl: float = agency_rules.AGENCY_INTENTION_TTL,
-        **extra: Any,
-    ) -> dict[str, Any]:
-        """造一条带生命周期的打算（``state="proposed"``，计数器归零）。
-
-        只造 dict、不写任何地方：写进 ``state.intention`` 是调用方的事（tick 里补打算、
-        待办到点提醒两处都走这里，免得生命周期字段两边写岔）。
-        """
-
-        body = agency_rules.clip_text(text, agency_rules.AGENCY_INTENTION_CHARS)
-        record: dict[str, Any] = {
-            "text": body,
-            "kind": str(kind or "plan"),
-            "target": str(target or ""),
-            "origin": str(origin or "unknown"),
-            "state": "proposed",
-            "rounds": 0,
-            "idle_ticks": 0,
-            "alternative": "",
-            "created_at": float(now),
-            "expires_at": float(now) + float(ttl),
-            "fulfilled_at": 0.0,
-            "id": self._agency_intention_id(body, now),
-        }
-        record.update({key: value for key, value in extra.items() if value is not None})
-        if not str(record.get("source") or "").strip():
-            # 来源键（own_topic 正文 / promise 的 commitment_id）：生命周期里"同一件事"
-            # 的稳定身份，冷却和事件去重都靠它，id 里带时间戳不能拿来当键。
-            record["source"] = self._agency_intention_source(record)
-        return record
-
-    def _agency_intention_retired_until(
-        self, state: WorldState, text: Any, now: float
-    ) -> float:
-        """B：这句话还在退休期里吗——返回解禁时刻（不在退休期 / 到期了返回 ``0.0``）。
-
-        退休表是 ``state.intention_retired``（``{text_hash: until}``）；读坏了就当
-        "没退休"，绝不因为这道闸把回复链路弄断。
-        """
-
-        try:
-            return intention_policy.retired_until(
-                getattr(state, "intention_retired", None), text, now=float(now)
-            )
-        except Exception as exc:  # noqa: BLE001
-            self._log("debug", f"退休期没查成：{exc}")
-            return 0.0
-
-    def _agency_retire_intention(
-        self, state: WorldState, text: Any, now: float
-    ) -> dict[str, float]:
-        """B：把这句话写进退休表（``now + 24h``），顺手清过期、超 50 条裁最旧的。"""
-
-        try:
-            table = intention_policy.retire(
-                getattr(state, "intention_retired", None), text, now=float(now)
-            )
-            state.intention_retired = table
-            return table
-        except Exception as exc:  # noqa: BLE001
-            self._log("debug", f"退休期没写上：{exc}")
-            return {}
-
-    async def _note_self_intention(
-        self,
-        state: WorldState,
-        text: Any,
-        *,
-        session_id: str = "",
-        now: float = 0.0,
-    ) -> bool:
-        """C（T12 Step 2 修）：她自己说"我要去做某件事" → 立一条 ``source="self"`` 的打算。
-
-        以前这一步是系统替她做的（从 ``own_topics`` 里猜），于是"她惦记的事"和"她打算
-        做的事"混成一件。现在只认她自己说出口的那句话（reply JSON 顶层 ``intent``）：
-        ``kind`` 由 :func:`intention_policy.classify_kind` 粗分（``plan`` / ``promise``），
-        ``source`` 是 ``self:<正文>``，冷却与事件去重都靠它。
-
-        三道闸都保留（B 的退休期**不**对显式来源网开一面——同一句话反复立了又放，
-        不管是谁说的都算空转）：手头那条还没收尾就不覆盖、退休期内不许立、来源刚被
-        放弃过（30 分钟）也不立。全程 fail-soft，任何岔子都只是"这轮没有打算"。
-        """
-
-        try:
-            body = intention_policy.clean_intent(
-                text, agency_rules.AGENCY_INTENTION_CHARS
-            )
-            if not body or intention_policy.is_empty_talk(body):
-                return False
-            stamp = float(now or self._now())
-            current = dict(getattr(state, "intention", None) or {})
-            if (
-                current
-                and str(current.get("state") or "") not in INTENTION_TERMINAL_STATES
-            ):
-                try:
-                    expires = float(current.get("expires_at") or 0.0)
-                except (TypeError, ValueError):
-                    expires = 0.0
-                if not expires or stamp < expires:
-                    # 手上那条还没收尾：不覆盖，不然 rounds 永远归零、永远"刚立下"
-                    return False
-            if self._agency_intention_retired_until(state, body, stamp) > stamp:
-                self._log("debug", f"这句话还在退休期里，先不立：{body}")
-                return False
-            source = f"self:{body}"
-            if self._agency_intention_cooling(state, source, body, stamp):
-                self._log("debug", f"这句话刚被放弃过，先不立：{body}")
-                return False
-            record = self._agency_new_intention(
-                text=body,
-                kind=intention_policy.classify_kind(body),
-                origin="self",
-                now=stamp,
-                target="",
-                source=source,
-                session_id=str(session_id or ""),
-            )
-            if not record.get("text"):
-                return False
-            state.intention = record
-            # 立下的那一刻记一条 ``proposed``：live 的日志就靠这一对
-            # proposed → kept/abandoned 判断"她到底有没有真去做"。
-            await self._note_intention_state(
-                state, record, previous="", to="proposed", reason="self", now=stamp
-            )
-            return True
-        except Exception as exc:  # noqa: BLE001 —— 新来源出岔子绝不影响这一轮回复
-            self._log("debug", f"她自己说的打算没立上：{exc}")
-            return False
-
-    @staticmethod
-    def _agency_action_signature(actions: Any) -> list[str]:
-        """这一轮要执行的动作的**紧凑指纹**：``类型:描述``。
-
-        给 ``agency_choice`` 的 ``actions_before`` / ``actions_after`` 用：两个列表
-        逐项相等就是"这一轮其实没被改"，那种事件一条都不写（宁可少一条，也不要假证据）。
-        描述取 ``desc`` → ``intent`` → ``content`` 第一个非空的，截 24 字，够认出是哪条。
-        """
-
-        signature: list[str] = []
-        for item in actions or ():
-            if isinstance(item, Mapping):
-                kind = str(item.get("type") or "").strip()
-                desc = str(
-                    item.get("desc") or item.get("intent") or item.get("content") or ""
-                ).strip()
-            else:
-                kind = str(getattr(item, "type", "") or "").strip()
-                desc = str(
-                    getattr(item, "desc", "")
-                    or getattr(item, "intent", "")
-                    or getattr(item, "content", "")
-                    or ""
-                ).strip()
-            if not kind:
-                continue
-            signature.append(f"{kind}:{desc[:24]}" if desc else kind)
-        return signature
-
-    def _agency_current_intention_id(self, state: WorldState) -> str:
-        """现在这条打算的 id（没有 / 已收尾就是空串）。"""
-
-        try:
-            intention = normalize_intention(getattr(state, "intention", None))
-            if not intention or not intention_is_active(intention):
-                return ""
-            return str(intention.get("id") or "")
-        except Exception as exc:  # noqa: BLE001 —— 只为拼一条日志，读不出来就当没有
-            self._log("debug", f"打算的 id 没读出来：{exc}")
-            return ""
-
-    def _agency_note_alternative(self, state: WorldState, note: str) -> None:
-        """她这一轮没照做、给了一句交代 → 把这句话记成这条打算的"另一条路"。
-
-        设计稿 §6 要求"让步之后要给出替代方案"。这句话本来就在
-        :class:`~core.agency.AgencyDecision` 的 ``note`` 里（"等会儿再做"这种），
-        以前只随回复飘走、不落在状态里；这里把它挂到当前打算上，卡片与下一次
-        判定都看得到。没有正主（没打算 / 已收尾）就什么都不做——不凭空造一条。
-        """
-
-        text = str(note or "").strip()
-        if not text:
-            return
-        try:
-            intention = normalize_intention(getattr(state, "intention", None))
-            if not intention or not intention_is_active(intention):
-                return
-            intention["alternative"] = text
-            state.intention = intention
-        except Exception as exc:  # noqa: BLE001 —— 记账失败不能影响回复
-            self._log("debug", f"替代方案没记上：{exc}")
-
-    def _agency_recent_stamps(self, state: WorldState, now: float) -> list[float]:
-        """7 天窗口里"没照做"的那几次（频率闸与状态面板吃同一份）。"""
-
-        return [
-            stamp
-            for stamp in self._agency_history_stamps(state)
-            if 0.0 <= float(now) - stamp <= agency_rules.AGENCY_WINDOW_SECONDS
-        ]
-
-    def _agency_intention_progress(
-        self, state: WorldState, intention: dict[str, Any]
-    ) -> tuple[bool, str]:
-        """这一拍她有没有在动：返回 ``(在不在动, 为什么)``。
-
-        只用**现成的**信号，不新增任何计时器：
-
-        1. 手上正忙着（``current_action`` / ``current_plan``）：**一直算在动**——
-           忙本身就是她在过日子；这里故意不按"同一件动作持续了几拍"来判：读一本书
-           要二十拍，按拍数判会把一条正做着的打算硬生生放弃掉。
-           但**只有与这条打算对得上**的那一下才算推进（``rounds+1``）：T12 Step 2 修
-           之前是"换个动作就算动手了"，于是任何动作都能把 ``rounds`` 抬到 1，
-           90 秒的年龄下限当场失效（见 :meth:`_agency_intention_lived`）；
-        2. 那条 ``own_topic`` 又被提起（``at`` 比立下时更新）——她在惦记这件事。
-
-        对得上的判定在纯函数 ``intention_policy.matches_intention`` 里（正文与动作
-        ``type/desc``、计划步骤分词求交集），这里只负责取签名和记 ``last_sig``。
-
-        "在动但对不上"返回 ``(True, "")``：她没闲着，所以 ``idle_ticks`` 归零、状态
-        ``kept``，但这一拍不算她为这条打算做了什么。两条都不成立才算"没动"：
-        ``idle_ticks`` 加一，攒够 :attr:`_AGENCY_INTENTION_IDLE_TICKS` 就按 abandoned 收尾。
-        """
-
-        text = str(intention.get("text") or "")
-        kind = str(intention.get("kind") or "")
-        action = getattr(state, "current_action", None)
-        plan = getattr(state, "current_plan", None)
-        signature = ""
-        matched = False
-        if isinstance(action, Mapping) and action:
-            action_type = str(action.get("type") or "")
-            desc = str(action.get("desc") or "")
-            signature = f"A|{action_type}|{desc}"
-            matched = intention_policy.matches_intention(
-                text, f"{action_type} {desc}", "", kind=kind, action_type=action_type
-            )
-        elif plan:
-            step = ""
-            if isinstance(plan, Mapping):
-                step = str(plan.get("current_step") or plan.get("step") or "")
-            else:
-                step = str(getattr(plan, "current_step", "") or "")
-            signature = f"P|{step}"
-            matched = intention_policy.matches_intention(text, "", step, kind=kind)
-        if signature:
-            if signature != str(intention.get("last_sig") or ""):
-                intention["last_sig"] = signature
-                return True, ("开始动手了" if matched else "")
-            return True, ""
-        source_at = 0.0
-        try:
-            source_at = float(intention.get("source_at") or 0.0)
-        except (TypeError, ValueError):
-            source_at = 0.0
-        baseline = max(source_at, float(intention.get("created_at") or 0.0))
-        text = str(intention.get("text") or "")
-        for item in getattr(state, "own_topics", None) or []:
-            if not isinstance(item, dict):
-                continue
-            if str(item.get("text") or "") != text:
-                continue
-            if self._agency_topic_at(item) > baseline:
-                return True, "那件事又被提起了"
-        return False, ""
-
-    async def _note_intention_state(
-        self,
-        state: WorldState,
-        intention: Mapping[str, Any],
-        *,
-        previous: str,
-        to: str,
-        reason: str = "",
-        now: float = 0.0,
-    ) -> dict[str, Any]:
-        """记一次意图生命周期变化：状态里留一条流水账，``event_log`` 写一条轻量事件。
-
-        两处都 fail-soft：这个功能是"观测"，观测失败绝不能把已经做完的那一轮弄丢。
-        ``proposed`` / ``abandoned`` 按来源去重（同一来源 30 分钟一条），避免"立了又放"
-        把事件日志刷成一条河；流水账本身照记，``kept → fulfilled/expired`` 也照旧每次都写。
-        """
-
-        source = self._agency_intention_source(intention)
-        record = {
-            "at": float(now or self._now()),
-            "id": str(intention.get("id") or ""),
-            "text": str(intention.get("text") or ""),
-            "source": source,
-            "from": str(previous or ""),
-            "to": str(to or ""),
-            "reason": str(reason or ""),
-        }
-        quiet = str(to or "") in self._AGENCY_INTENTION_QUIET_STATES
-        duplicated = quiet and self._agency_intention_quieted(
-            state, source, record["text"], record["to"], record["at"], self._AGENCY_INTENTION_QUIET_SECONDS
-        )
-        if quiet and not duplicated:
-            self._agency_intention_mark_quiet(state, source, record["to"], record["at"])
-        try:
-            log = [
-                dict(row)
-                for row in (getattr(state, "intention_log", None) or [])
-                if isinstance(row, dict)
-            ]
-            log.append(record)
-            state.intention_log = log[-AGENCY_INTENTION_LOG_MAX:]
-        except Exception as exc:  # noqa: BLE001
-            self._log("warning", f"打算的流水账没记上：{exc}")
-        if duplicated:
-            return record
-        try:
-            await self._log_event(
-                state,
-                "intention_state",
-                {
-                    "id": record["id"],
-                    "text": record["text"],
-                    "from": record["from"],
-                    "to": record["to"],
-                    "reason": record["reason"],
-                    "rounds": int(intention.get("rounds") or 0),
-                },
-                silent=True,
-            )
-        except Exception as exc:  # noqa: BLE001
-            self._log("warning", f"打算的日志没写上：{exc}")
-        return record
-
-    async def _sweep_intention(
-        self, state: WorldState, now: float
-    ) -> list[dict[str, Any]]:
-        """tick 收尾那一下：给手上这条打算结账（到期 / 兑现 / 连拍没推进）。
-
-        就挂在 ``_tick_session`` 第 8 步 ``_refresh_intention`` **之前**：同一把会话锁、
-        同一个 ``now``，先结旧账再补新打算——不新增后台线程，也不额外读库。
-
-        - ``expired``：``expires_at`` 到点（``own_topics`` 那套过期语义搬过来）；
-        - ``fulfilled``：由现成机制先标好（待办 ``close_commitment(done)``、或者
-          ``own_topic_done`` 划掉她自己的事），这里只负责记一笔再清空；
-        - ``abandoned``：连续 :attr:`_AGENCY_INTENTION_IDLE_TICKS` 拍没有推进。
-
-        返回这一拍的（至多一条）变化记录，方便调用方/单测直接断言。
-        """
-
-        transitions: list[dict[str, Any]] = []
-        try:
-            raw = getattr(state, "intention", None)
-            current = normalize_intention(raw)
-            if not current:
-                if raw:
-                    state.intention = {}  # 没有 text 的垃圾值：清掉，别一直躺着
-                return transitions
-            stamp = float(now)
-            previous = str(current.get("state") or "proposed")
-            action = ""
-            reason = ""
-            if previous in INTENTION_TERMINAL_STATES:
-                action = previous
-                reason = str(current.get("close_reason") or "closed")
-            elif current.get("expires_at") and stamp >= float(current["expires_at"]):
-                action = "expired"
-                reason = "ttl"
-            else:
-                moving, progress = self._agency_intention_progress(state, current)
-                if moving:
-                    current["idle_ticks"] = 0
-                    if progress:
-                        current["rounds"] = int(current.get("rounds") or 0) + 1
-                    action = "kept"
-                    reason = progress or "still_busy"
-                else:
-                    current["idle_ticks"] = int(current.get("idle_ticks") or 0) + 1
-                    if (
-                        current["idle_ticks"] >= self._AGENCY_INTENTION_IDLE_TICKS
-                        and self._agency_intention_lived(current, stamp)
-                    ):
-                        action = "abandoned"
-                        reason = "no_progress"
-                        # B（T12 Step 2 修）：连拍没推进而放弃的那句话退休 24 小时，
-                        # 别让它在下一拍又被立起来（来源 30 分钟冷却拦不住"同一句话"）。
-                        self._agency_retire_intention(state, current.get("text"), stamp)
-            if action in INTENTION_TERMINAL_STATES:
-                current["state"] = action
-                if action == "fulfilled":
-                    current["fulfilled_at"] = stamp
-                state.intention = {}
-                record = await self._note_intention_state(
-                    state, current, previous=previous, to=action, reason=reason, now=stamp
-                )
-                transitions.append(record)
-                return transitions
-            if action == "kept":
-                current["state"] = "kept"
-                state.intention = current
-                # 只有"第一次开始推进"值得记一条：之后每换一件动作都记会把日志刷满
-                if previous != "kept":
-                    record = await self._note_intention_state(
-                        state,
-                        current,
-                        previous=previous,
-                        to="kept",
-                        reason=reason,
-                        now=stamp,
-                    )
-                    transitions.append(record)
-                return transitions
-            # 没推进、没到期：把计数存回去就完事（不写日志，不然每拍一条）
-            state.intention = current
-            return transitions
-        except Exception as exc:  # noqa: BLE001 —— 结账出错不许影响这一拍
-            self._log("warning", f"打算的结算没走成：{exc}")
-            return transitions
-
-    def _mark_own_topic_intention(self, state: WorldState, *, now: float) -> bool:
-        """她把自己那件事划掉了 → 这条 ``plan`` 打算就算**被后续动作兑现**。
-
-        只在"没有别的 ``own_topic`` 还在说同一件事"时才结账：同一条打算可能同时挂着
-        两件事，划掉一件不代表另一件也做完了。这里只改状态不写日志——日志由下一拍的
-        :meth:`_sweep_intention` 统一记（那一拍才在会话锁里、也才有 ``now``）。
-        """
-
-        try:
-            current = normalize_intention(getattr(state, "intention", None))
-            if not current or current["state"] in INTENTION_TERMINAL_STATES:
-                return False
-            if current["kind"] != "plan":
-                return False
-            text = current["text"]
-            for item in getattr(state, "own_topics", None) or []:
-                if isinstance(item, dict) and str(item.get("text") or "") == text:
-                    return False
-            current["state"] = "fulfilled"
-            current["fulfilled_at"] = float(now)
-            current["close_reason"] = "own_topic_done"
-            state.intention = current
-            return True
-        except Exception as exc:  # noqa: BLE001 —— 划事那一步出岔子不能挡住回复
-            self._log("debug", f"打算的兑现没记上：{exc}")
-            return False
-
-    def agency_section(self, state: WorldState, *, now: float | None = None) -> dict[str, Any]:
-        """「她自己的打算」那一块：当前意图 + 最近十次选择 + 本周让位几次。
-
-        编辑器卡片和 ``/vw status`` 读的是同一份快照（``snapshot()`` 里挂 ``agency``），
-        不新增任何接口。读失败一律给空面板：面板空着总好过整页 500。
-        """
-
-        stamp = float(now if now is not None else self._now())
-        try:
-            intention = normalize_intention(getattr(state, "intention", None))
-            panel: dict[str, Any] | None = None
-            if intention and intention_is_active(intention):
-                strength = intention_strength(intention, stamp)
-                panel = {
-                    "id": intention["id"],
-                    "text": intention["text"],
-                    "kind": intention["kind"],
-                    "state": intention["state"],
-                    "state_label": intention_state_label(intention["state"]),
-                    "origin": intention["origin"],
-                    "origin_label": intention_origin_label(intention["origin"]),
-                    "strength": round(strength, 3),
-                    "strength_label": intention_strength_label(strength),
-                    "created_at": intention["created_at"],
-                    "expires_at": intention["expires_at"],
-                    "fulfilled_at": intention["fulfilled_at"],
-                    "rounds": intention["rounds"],
-                    "alternative": intention["alternative"],
-                }
-            recent: list[dict[str, Any]] = []
-            for row in getattr(state, "agency_choices", None) or []:
-                if not isinstance(row, dict):
-                    continue
-                mode = str(row.get("mode") or "comply")
-                recent.append(
-                    {
-                        "kind": "choice",
-                        "at": float(row.get("at") or 0.0),
-                        "mode": mode,
-                        "mode_label": AGENCY_MODE_LABELS.get(mode, mode),
-                        "reason": str(row.get("reason") or ""),
-                        "request": str(row.get("request") or ""),
-                        "note": str(row.get("note") or ""),
-                        "changed": bool(row.get("changed")),
-                    }
-                )
-            for row in getattr(state, "intention_log", None) or []:
-                if not isinstance(row, dict):
-                    continue
-                recent.append(
-                    {
-                        "kind": "intention",
-                        "at": float(row.get("at") or 0.0),
-                        "state": str(row.get("to") or ""),
-                        "state_label": intention_state_label(row.get("to")),
-                        "text": str(row.get("text") or ""),
-                        "reason": str(row.get("reason") or ""),
-                    }
-                )
-            recent.sort(key=lambda item: float(item.get("at") or 0.0), reverse=True)
-            return {
-                "intention": panel,
-                "recent": recent[:10],
-                "yield_week": len(self._agency_recent_stamps(state, stamp)),
-                "yield_total": len(self._agency_history_stamps(state)),
-            }
-        except Exception as exc:  # noqa: BLE001 —— 面板读不出来不许影响 /vw status
-            self._log("debug", f"打算面板没读出来：{exc}")
-            return {"intention": None, "recent": [], "yield_week": 0, "yield_total": 0}
-
-    def _startled_active(self, state: WorldState) -> bool:
-        """现在是不是在"被吵醒的迷糊窗口"里（这段时间她还算睡着）。"""
-
-        return int(state.startled_until or 0) > int(state.world_time or 0)
-
-    def _note_sleep_noise(self, state: WorldState, ctx: MessageContext) -> None:
-        """记一笔"睡着时被吵"：滑动窗口里的条数，以及有几次是冲她来的。"""
-
-        config = self._startled_config()
-        if config is None or not bool(getattr(config, "enabled", True)):
-            return
-        now = self._now()
-        window = max(60.0, float(getattr(config, "window_minutes", 5) or 5) * 60)
-        if not state.sleep_noise_at or now - float(state.sleep_noise_at) > window:
-            state.sleep_noise_at = now
-            state.sleep_noise_count = 0
-            state.sleep_named_count = 0
-        state.sleep_noise_count = int(state.sleep_noise_count or 0) + 1
-        named = bool(ctx.is_mentioned or ctx.is_private)
-        if not named:
-            # 没 @ 她，但喊了她的名字也算冲她来的
-            named = self._named_at_her(state, ctx.text or "")
-        if named:
-            state.sleep_named_count = int(state.sleep_named_count or 0) + 1
-
-    def _named_at_her(self, state: WorldState, text: str) -> bool:
-        """她自己的名字出现在消息里没有（用来判断这条是不是冲她来的）。"""
-
-        body = text or ""
-        names = [
-            str(name)
-            for name in (
-                self.world.bot_name,
-                state.bot_base_nickname,
-            )
-            if str(name or "").strip()
-        ]
-        return any(name in body for name in names)
-
-    def _startled_threshold(self, state: WorldState) -> int:
-        config = self._startled_config()
-        if config is None:
-            return 0
-        if str(state.state) == STATE_NAPPING:
-            return max(1, int(getattr(config, "noise_threshold_nap", 5) or 5))
-        return max(1, int(getattr(config, "noise_threshold", 8) or 8))
-
-    async def _maybe_startle_wake(
-        self, state: WorldState, ctx: MessageContext
-    ) -> bool:
-        """吵到位了就"迷糊惊醒"一次；返回 True 表示这条消息放行让她回。"""
-
-        config = self._startled_config()
-        if config is None or not bool(getattr(config, "enabled", True)):
-            return False
-        if not self._is_asleep(state):
-            return False
-        if self._startled_active(state):
-            # 已经在窗口里：只放"冲她来的"那几条过去，别的照旧挡着——
-            # 刷屏的人不该因为她在半睡半醒就把每一句都塞给她
-            return bool(
-                ctx.is_mentioned
-                or ctx.is_private
-                or self._named_at_her(state, ctx.text or "")
-            )
-        max_times = max(0, int(getattr(config, "max_per_sleep", 1) or 0))
-        if int(state.startled_count or 0) >= max_times:
-            return False
-        # 刚睡着那一段不惊醒：那时候最沉，也正撞上第一次记忆整理
-        started = int(state.sleep_started_at or 0)
-        skip_ticks = max(0, int(getattr(config, "skip_first_minutes", 30) or 0)) * 60
-        if started and skip_ticks:
-            elapsed = max(0, int(state.world_time or 0) - started) * int(self.tick_seconds)
-            if elapsed < skip_ticks:
-                return False
-        named = int(state.sleep_named_count or 0)
-        threshold = self._startled_threshold(state)
-        if named >= max(1, int(getattr(config, "named_threshold", 2) or 2)):
-            reason = f"被连着叫了 {named} 次"
-        elif int(state.sleep_noise_count or 0) >= threshold:
-            reason = f"群里 {int(state.sleep_noise_count)} 条消息吵得厉害"
-        else:
-            return False
-        await self._startle(state, ctx, reason=reason)
-        return True
-
-    async def _startle(self, state: WorldState, ctx: MessageContext, *, reason: str) -> None:
-        """把"被吵醒"落到状态上：**不打断睡眠**，只开一个能说话的窗口。"""
-
-        config = self._startled_config()
-        quality = getattr(self.world.sleep, "quality", None)
-        awake_ticks = max(1, int(getattr(config, "awake_minutes", 3) or 3)) * 60
-        state.startled_until = int(state.world_time) + max(
-            1, int(round(awake_ticks / max(1.0, float(self.tick_seconds))))
-        )
-        state.startled_count = int(state.startled_count or 0) + 1
-        state.sleep_noise_count = 0
-        state.sleep_named_count = 0
-        state.sleep_noise_at = 0.0
-        penalty = abs(float(getattr(config, "energy_penalty", 0.05) or 0.0))
-        if penalty:
-            state.energy = max(0.0, float(state.energy) - penalty)
-        # 起床气只留给"被吵醒"：有人专门叫她（@、私聊、喊名字）时，她是**被找的人**，
-        # 半睡半醒、迷糊、慢一点就够了——正常陪聊不该被她演绎成"刚醒就冲人发脾气"。
-        aimed = bool(
-            ctx.is_mentioned
-            or ctx.is_private
-            or self._named_at_her(state, ctx.text or "")
-        )
-        if not aimed:
-            self._set_grumpy(
-                state,
-                minutes=int(getattr(config, "grumpy_minutes", 15) or 0),
-                valence=float(getattr(config, "grumpy_valence", -0.05) or 0.0),
-                affect=float(getattr(config, "grumpy_affect", 0.06) or 0.0),
-                note="你刚被吵醒，还在起床气里",
-            )
-        else:
-            # 上一段"起床气"的注记别留到这一次：这一次是有人专门找她，
-            # 留着旧注记就会把她写成"被叫醒还在生气"。
-            state.grumpy_until = 0
-            state.grumpy_note = ""
-        if aimed:
-            state.startled_note = (
-                "你刚才被叫醒了，现在是半睡半醒：有人专门找你，"
-                "只用「说话」回一两句，语气迷糊、慢一点、声音软一点；"
-                "**不要安排任何别的动作**，回完就接着睡，别把话题铺开。"
-            )
-        else:
-            state.startled_note = (
-                "你刚才被吵醒了，现在是半睡半醒：只用「说话」回一两句，"
-                "语气迷糊、可以带点起床气，偶尔打错一两个字也正常；"
-                "**不要安排任何别的动作**，回完就接着睡，别把话题铺开。"
-            )
-        state.add_event("startled", {"by": ctx.user_id, "reason": reason})
-        await self._log_event(
-            state,
-            "startled",
-            {
-                "user": ctx.user_name or ctx.user_id or "有人",
-                "reason": reason,
-                "aimed": aimed,
-                "awake_minutes": int(getattr(config, "awake_minutes", 3) or 3),
-                "energy_penalty": penalty,
-            },
-        )
-        self._log("info", f"[virtual_world] 她在睡觉，被吵醒了一次（{reason}）")
-
-    def _set_grumpy(
-        self,
-        state: WorldState,
-        *,
-        minutes: int,
-        valence: float,
-        affect: float,
-        note: str,
-    ) -> None:
-        """挂一段起床气：调效价 / 心潮，并在提示词里说清她这会儿是什么状态。"""
-
-        if minutes <= 0:
-            return
-        ticks = max(1, int(round(minutes * 60 / max(1.0, float(self.tick_seconds)))))
-        state.grumpy_until = max(
-            int(state.grumpy_until or 0), int(state.world_time) + ticks
-        )
-        state.grumpy_note = note
-        self.dynamics.apply_effects(
-            state,
-            {"valence": _signed(valence), "affect": _signed(affect)},
-            world=self.world,
-            now=self._now(),
-        )
-
-    def sleep_notes(self, state: WorldState) -> list[str]:
-        """睡着被吵醒 / 起床气这几句临时说明（提示词用，过期自动失效）。"""
-
-        notes: list[str] = []
-        # 「等会儿再睡」的延迟窗口：他说了再待一会儿，她也答应了——
-        # 这段时间别催他、别提睡觉；已经困了的话就是"半睡档"：软、慢、迷糊，但不睡过去。
-        delayed = state.sleep_delayed
-        delay_left = self.sleep_delay_minutes(state) if delayed else 0
-        # 只有真的在临睡期才说"困得不行"：只看那一步揣没揣着会出大问题——
-        # 她要是从别的路躺下了（被动回合里她自己说要睡），揣着的那一步没人清，
-        # 这句提示就会一直挂着，精力满着也会一天到晚说"我好困"。
-        if str(getattr(state, "state", "")) == STATE_DROWSY and not state.is_sleeping:
-            if delayed:
-                # 半睡档：她困得不行，但答应了再待一会儿，所以只是软下来，不许真睡
-                notes.append(
-                    f"你已经困得不行了，但他刚说了「等会儿再睡」，你答应了再陪他一会儿"
-                    f"（大约还有 {delay_left} 分钟）：**说话短、慢、软，断断续续的**，"
-                    "可以含含糊糊地撒娇、赖着不走；**别提睡觉、别催他、也别自己睡过去**。"
-                )
-            else:
-                # 临睡期：她已经困得不行了，只是还没躺下
-                notes.append(
-                    "你现在困得不行了（正要睡）：**说话短、断断续续、迷迷糊糊的**——"
-                    "可以只说半句、只说一个词、或者说到一半就没下文；别安排事情、别长篇解释，"
-                    "也别主动挑话题。"
-                )
-        elif delayed:
-            notes.append(
-                f"他刚说了「等会儿再睡」，你答应了再待一会儿（大约还有 {delay_left} 分钟）："
-                "这段时间**别催他、别主动提睡觉**，也不用急着安排去睡的事。"
-            )
-        if self._startled_active(state) and state.startled_note:
-            notes.append(state.startled_note)
-        elif int(state.startled_until or 0) and int(state.startled_until) <= int(
-            state.world_time or 0
-        ):
-            state.startled_note = ""
-        if int(state.grumpy_until or 0) > int(state.world_time or 0):
-            note = state.grumpy_note or "你现在有点起床气"
-            notes.append(
-                f"{note}：说话短一点、耐心少一点，别主动撒娇示好，也别急着安排大事。"
-            )
-        elif state.grumpy_note:
-            state.grumpy_note = ""
-        return notes
-
-    # ---------------- 临睡期与晚安 / 早安 ----------------
-
-    def _should_drowse(self, state: WorldState, definition: ActionDef, *, skip_drowsy: bool = False) -> bool:
-        """这一步是不是"夜里睡前"——要不要先进入临睡期。
-
-        只有**睡整觉**（不是小睡）走这一套，而且一天最多一次（回笼觉就直接躺）。
-        极端保护的强制补觉不拖：那是她已经透支了。
-        """
-
-        if skip_drowsy or definition.id != "sleep":
-            return False
-        if not bool(getattr(self.world.sleep, "drowsy", True)):
-            return False
-        if str((active_plan(state) or {}).get("source") or "") == "forced":
-            return False
-        if state.state == STATE_DROWSY or state.drowsy_sleep_step:
-            return False
-        return str(state.drowsy_day or "") != self.world_day_key(self._now())
-
-    async def _enter_drowsy(
-        self,
-        state: WorldState,
-        node: NodeDef | None,
-        outcome: TickOutcome,
-        definition: ActionDef,
-        action: PlannedAction,
-        depth: int,
-    ) -> None:
-        """进入临睡期：把"真的睡"那一步先揣着，先迷糊一会儿。
-
-        这一段她还在（能回消息、会说晚安），等安静下来才真的躺下。
-        """
-
-        now = self._now()
-        payload = (
-            action.model_dump(mode="json")
-            if hasattr(action, "model_dump")
-            else asdict(action)
-        )
-        state.drowsy_sleep_step = dict(payload or {})
-        state.drowsy_started_world_time = int(state.world_time or 0)
-        state.drowsy_started_at = float(now)
-        state.drowsy_day = self.world_day_key(now)
-        state.current_action = None
-        state.state = STATE_DROWSY
-        state.add_event("drowsy", {"action": definition.id})
-        await self._log_event(
-            state,
-            "drowsy",
-            {
-                "action": definition.id,
-                "note": (
-                    f"困了，先临睡一会儿（安静 {int(getattr(self.world.sleep, 'drowsy_minutes', 5) or 5)} "
-                    f"分钟、最多 {int(getattr(self.world.sleep, 'drowsy_max_minutes', 30) or 30)} 分钟后去睡）"
-                ),
-            },
-            outcome=outcome,
-        )
-        # 睡前这一段：要不要说声晚安，由她自己定（发给谁、发不发都行）
-        await self._maybe_say_goodnight(state, node, outcome)
-
-    async def _drowsy_tick(
-        self, state: WorldState, node: NodeDef | None, outcome: TickOutcome
-    ) -> None:
-        """临睡期的一拍：够安静了（或者拖太久了）就真的去睡。"""
-
-        if self._plan_has_pending_step(state):
-            # 手里还有一份没走完的计划：先让计划走，别抢在它前面躺下。
-            return
-        if not state.drowsy_sleep_step:
-            # 没揣着那一步（老存档 / 中途被清）：就当它结束了
-            state.state = STATE_IDLE
-            state.drowsy_started_world_time = 0
-            state.drowsy_started_at = 0.0
-            return
-        if state.sleep_delayed:
-            # 「等会儿再睡」的延迟窗口：就这么挂着——人已经软下来了（临睡期的语气还在），
-            # 但不许真睡过去，不然外面的互动（接触、开场景）一条都进不来。
-            # 窗口一过，下面那两条判断照旧：安静够了 / 拖太久了，就真的去睡。
-            return
-        config = self.world.sleep
-        quiet_minutes = max(1, int(getattr(config, "drowsy_minutes", 5) or 5))
-        max_minutes = max(quiet_minutes, int(getattr(config, "drowsy_max_minutes", 30) or 30))
-        ticks = max(1, int(round(max_minutes * 60 / max(1.0, self.tick_seconds))))
-        elapsed = max(0, int(state.world_time or 0) - int(state.drowsy_started_world_time or 0))
-        # "安静了多久"从进临睡期的这一刻算起，不能被更早的那次发言提前满足
-        base = max(float(state.drowsy_started_at or 0.0), float(state.last_user_activity_at or 0.0))
-        idle_seconds = self._now() - base
-        if elapsed >= ticks:
-            await self._go_to_sleep(state, node, outcome, reason="拖太久了，去睡吧")
-            return
-        if idle_seconds >= quiet_minutes * 60:
-            await self._go_to_sleep(state, node, outcome, reason="安静下来了，去睡吧")
-
-    async def _go_to_sleep(
-        self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, *, reason: str
-    ) -> None:
-        """临睡期结束：把揣着的那一步睡觉真的执行掉。"""
-
-        step = dict(state.drowsy_sleep_step or {})
-        state.drowsy_sleep_step = {}
-        state.drowsy_started_world_time = 0
-        state.drowsy_started_at = 0.0
-        state.state = STATE_IDLE
-        definition = self.world.action_map().get("sleep")
-        if not step or definition is None:
-            return
-        outcome.notes.append(reason)
-        # 存的是 PlannedAction 的字段（``type``），这里换回计划步骤的写法（``action``）
-        action = self._step_to_action({**step, "action": step.get("type") or "sleep"})
-        # 这一步已经在临睡期里"等过了"：直接睡（skip_drowsy）
-        await self._execute_actions(
-            state,
-            node,
-            outcome,
-            [action],
-            depth=0,
-            autonomous=True,
-            from_plan=False,
-            skip_drowsy=True,
-        )
-
-    async def _maybe_say_goodnight(
-        self, state: WorldState, node: NodeDef | None, outcome: TickOutcome
-    ) -> bool:
-        """睡前一次机会：要不要说晚安、发给谁——**由她自己决定**，也可以不发。"""
-
-        if not bool(getattr(self.world.sleep, "goodnight", True)) or self.llm is None:
-            return False
-        if str(state.goodnight_day or "") == self.world_day_key(self._now()):
-            return False
-        now = self.local_now()
-        hint = (
-            f"这会儿你困得不行，正准备睡（现在是 {now.strftime('%H:%M')}，{period_of(now.hour)}）。\n"
-            "**要不要说声晚安，由你自己决定**：\n"
-            "- 想发就写一条 `say`，写清 `send_to`——发给谁、发到哪个会话都看你："
-            "想单独跟谁道晚安就发他的私聊，想让大家都看到就发群里，"
-            "也可以分别给几个人各发一条；\n"
-            "- **不想发就什么都不写**（返回空 actions）：今天没人理你、你懒得开口、"
-            "或者白天刚聊过，都可以不说，不会被记成「没礼貌」；\n"
-            "- 要说就说得短一点、迷迷糊糊的（「睡了啊…明天再聊」「困死了，先躺了」），"
-            "别写小作文，也别挨个点名问候。\n"
-            "你手边能说话的地方见上面的「你能说话的地方」。"
-        )
-        plan = await self._ask_llm_for_plan(state, node, outcome, force=True, hint=hint)
-        if plan is None or not self.plan_speaks(plan):
-            # 她决定不说了：记一笔，今天不再问
-            state.goodnight_day = self.world_day_key(self._now())
-            await self._log_event(state, "goodnight", {"said": False}, outcome=outcome)
-            return False
-        outcome.session_id = self._freeze_plan_target(
-            state, outcome, plan, fallback=state.session_id
-        )
-        await self._apply_plan(state, node, outcome, plan)
-        state.goodnight_day = self.world_day_key(self._now())
-        await self._tick_plan(state, node, outcome, depth=0)
-        await self._log_event(
-            state,
-            "goodnight",
-            {"said": True, "note": str(plan.get("reason") or "")[:80]},
-            outcome=outcome,
-        )
-        return True
-
-    async def _maybe_say_goodmorning(
-        self, state: WorldState, node: NodeDef | None, outcome: TickOutcome
-    ) -> bool:
-        """睡醒后一次机会：要不要说早安、发给谁——同样由她自己决定。"""
-
-        if not bool(getattr(self.world.sleep, "goodmorning", True)) or self.llm is None:
-            return False
-        if str(state.goodmorning_day or "") == self.world_day_key(self._now()):
-            return False
-        state.goodmorning_day = self.world_day_key(self._now())
-        now = self.local_now()
-        hint = (
-            f"你刚睡醒（现在是 {now.strftime('%H:%M')}，{period_of(now.hour)}）。\n"
-            "**要不要说声早安，由你自己决定**：\n"
-            "- 想发就写一条 `say` 并写清 `send_to`：单独跟谁说就发私聊，想让大家都看到就发群里；\n"
-            "- **不想发就什么都不写**（返回空 actions）——刚醒还没缓过来、或者昨天没人接你的话，"
-            "都可以不主动冒头；\n"
-            "- 要说就短一点、带着刚醒的迷糊（「早…」「醒了，有点渴」），别写成问候模板。\n"
-            "你手边能说话的地方见上面的「你能说话的地方」。"
-        )
-        plan = await self._ask_llm_for_plan(state, node, outcome, force=True, hint=hint)
-        if plan is None or not self.plan_speaks(plan):
-            await self._log_event(state, "goodmorning", {"said": False}, outcome=outcome)
-            return False
-        outcome.session_id = self._freeze_plan_target(
-            state, outcome, plan, fallback=state.session_id
-        )
-        await self._apply_plan(state, node, outcome, plan)
-        await self._tick_plan(state, node, outcome, depth=0)
-        await self._log_event(
-            state,
-            "goodmorning",
-            {"said": True, "note": str(plan.get("reason") or "")[:80]},
-            outcome=outcome,
-        )
-        return True
-
-    def _apply_wake_quality(
-        self, state: WorldState, *, slept_minutes: float, startled: int = 0
-    ) -> None:
-        """睡整觉结束时的结算：睡饱 -> 清爽；没睡够 / 被吵过 -> 起床气。"""
-
-        config = getattr(self.world.sleep, "quality", None)
-        if config is None or not bool(getattr(config, "enabled", True)):
-            return
-        full = max(1, int(getattr(config, "full_minutes", 360) or 360))
-        if slept_minutes >= full and not startled:
-            self.dynamics.apply_effects(
-                state,
-                {
-                    "valence": _signed(
-                        float(getattr(config, "rested_valence", 0.08) or 0.0)
-                    ),
-                    "affect": _signed(
-                        float(getattr(config, "rested_affect", -0.05) or 0.0)
-                    ),
-                },
-                world=self.world,
-                now=self._now(),
-            )
-            return
-        if slept_minutes >= full:
-            # 睡够了但中途被吵醒：算不上起床气，清爽也打个折
-            self.dynamics.apply_effects(
-                state,
-                {
-                    "valence": _signed(
-                        round(
-                            float(getattr(config, "rested_valence", 0.08) or 0.0) / 3, 4
-                        )
-                    ),
-                    "affect": _signed(
-                        round(
-                            abs(float(getattr(config, "rested_affect", -0.05) or 0.0)) / 2,
-                            4,
-                        )
-                    ),
-                },
-                world=self.world,
-                now=self._now(),
-            )
-            self._set_grumpy(
-                state,
-                minutes=int(getattr(config, "grumpy_minutes", 30) or 0),
-                valence=0.0,
-                affect=0.0,
-                note="你睡够了，但中途被吵醒过，还有点没缓过来",
-            )
-            return
-        self._set_grumpy(
-            state,
-            minutes=int(getattr(config, "grumpy_minutes", 30) or 0),
-            valence=float(getattr(config, "grumpy_valence", -0.12) or 0.0),
-            affect=float(getattr(config, "grumpy_affect", 0.10) or 0.0),
-            note="你没睡够，这会儿有起床气",
-        )
-
-    def sleep_delay_minutes(self, state: WorldState) -> int:
-        """「等会儿再睡」还剩多少分钟（不在窗口里就是 0）。"""
-
-        if not state.sleep_delayed:
-            return 0
-        left = int(state.sleep_delay_until) - int(state.world_time)
-        return max(0, int(left * self.tick_seconds // 60))
-
-    def delay_sleep(
-        self,
-        state: WorldState,
-        *,
-        minutes: int | float | None = None,
-        reason: str = "",
-        by: str = "",
-    ) -> int:
-        """把「她要睡了」往后推一个窗口：返回新的 ``sleep_delay_until``（世界时间 tick）。
-
-        - ``minutes=None`` 用配置里的 ``sleep.delay_minutes``（默认 20 分钟）；
-        - 连着说要续期：取"更晚的那个"，不会把已有的窗口缩短；
-        - 窗口里规则不排睡觉、日程与 LLM 排的睡觉会被跳过、提示词不催她睡，
-          她照样可以是迷迷糊糊的临睡状态（``STATE_DROWSY``）——但不会真的睡过去，
-          所以外面的互动（接触、开场景）照常生效；
-        - ``reason`` / ``by`` 只用来显示与排查（面板、提示词里说明是谁推迟的）。
-        """
-
-        config = self.world.sleep
-        try:
-            wait = int(minutes) if minutes is not None else int(getattr(config, "delay_minutes", 20) or 20)
-        except (TypeError, ValueError):
-            wait = int(getattr(config, "delay_minutes", 20) or 20)
-        if wait <= 0:
-            return int(state.sleep_delay_until or 0)
-        ticks = max(1, int(round(wait * 60 / max(1.0, self.tick_seconds))))
-        state.sleep_delay_until = max(
-            int(state.sleep_delay_until or 0), int(state.world_time) + ticks
-        )
-        if str(reason or ""):
-            state.sleep_delay_reason = str(reason)
-        if str(by or ""):
-            state.sleep_delay_by = str(by)
-        state.add_event(
-            "sleep_delay",
-            {"minutes": wait, "until": int(state.sleep_delay_until), "reason": str(reason or ""), "by": str(by or "")},
-        )
-        return int(state.sleep_delay_until)
-
-    def relieve_sleep_pressure(
-        self, state: WorldState, amount: int | float | None = None, *, reason: str = ""
-    ) -> float:
-        """把困意压下去一点（有人跟她说话、被碰一碰、亲密接触）。
-
-        亲密场景优先：他还在跟她待着的时候，困意不该自己涨到阈值把她送进睡眠。
-        返回压完之后的困意。
-        """
-
-        config = self.world.sleep
-        if amount is None:
-            try:
-                amount = float(getattr(config, "pressure_chat_relief", 0.05) or 0.0)
-            except (TypeError, ValueError):
-                amount = 0.0
-        try:
-            delta = max(0.0, float(amount))
-        except (TypeError, ValueError):
-            delta = 0.0
-        if not delta:
-            return float(state.sleep_pressure or 0.0)
-        state.sleep_pressure = max(0.0, min(1.0, float(state.sleep_pressure or 0.0) - delta))
-        return float(state.sleep_pressure)
-
-    def _sleep_delay_hit(self, ctx: MessageContext, state: WorldState) -> str:
-        """这句话是不是「等会儿再睡」：命中返回那个词，否则返回 ""。"""
-
-        if self._is_asleep(state):
-            # 已经睡着了就没有"再等会儿"可言了——那是叫醒的事，走 wake_words
-            return ""
-        if self.is_plugin_command(ctx.text):
-            return ""
-        config = self.world.sleep
-        if bool(getattr(config, "delay_requires_mention", True)) and not (
-            ctx.is_mentioned or ctx.is_private
-        ):
-            return ""
-        text = str(ctx.text or "")
-        if not text:
-            return ""
-        for word in tuple(getattr(config, "delay_words", ()) or ()):
-            key = str(word or "").strip()
-            if key and key in text:
-                return key
-        return ""
-
-    async def _wake_up_state(self, state: WorldState, ctx: MessageContext) -> None:
-        """把「被叫醒」落到状态上：停下动作、可选地清掉排队计划、给一段保护期。"""
-
-        config = self.world.sleep
-        if config.clear_plan_on_wake:
-            await self._cancel_plan_executions(state.current_plan)
-        # 被叫醒之前手上那件事就此中止：终态 failed，别在账里挂着
-        await self._end_current_action(
-            state,
-            status=ToolStatus.FAILED,
-            reason=f"被{ctx.user_name or '人'}叫醒了，手上的事停在这里",
-        )
-        # 叫醒这件事**不管手上有没有动作**都要回到 IDLE（临睡期揣着的那一步没有
-        # current_action，但 state 还停在 drowsy），所以这里再明确写一次
-        state.state = STATE_IDLE
-        state.mood_override_until = 0
-        # 醒着以后不许再挂着"正要睡"：临睡期的记账、揣着的那一步一起清掉
-        state.drowsy_sleep_step = {}
-        state.drowsy_started_world_time = 0
-        state.drowsy_started_at = 0.0
-        if config.clear_plan_on_wake:
-            state.current_plan = None
-        grace_minutes = max(0, int(config.wake_grace_minutes))
-        if grace_minutes:
-            grace_ticks = max(1, int(round(grace_minutes * 60 / self.tick_seconds)))
-            state.no_sleep_until = max(
-                int(state.no_sleep_until), int(state.world_time) + grace_ticks
-            )
-        # 群名片要立刻从「睡觉中」改回来，所以顺手把冷却清零
-        state.last_nickname_update_at = 0.0
-        state.add_event("wake_up", {"by": ctx.user_id})
-        # 「刚被叫醒」这句提示：接管这一轮会用到，写在状态里统一取
-        state.wake_note = self._wake_note_text(ctx)
-        state.wake_note_until = int(state.world_time) + 2
-
-    async def should_block_sleep(self, ctx: MessageContext) -> bool:
-        """睡着时要不要把这条消息整个挡下来（挡在其它插件之前）。
-
-        默认只挡「没 @ 她」的消息：她被 @ 了、消息是 ``/指令``、或者本来就是私聊，
-        都放行给后面的正常流程（@ 她会拿到固定文案，或者命中唤醒词被叫醒）。
-        ``sleep.block_scope = all`` 时连「@ 了她但没说唤醒词」的消息也一起挡。
-        """
-
-        config = self.world.sleep
-        if not config.block_plugins or not self.is_enabled(ctx.session_id):
-            return False
-        if ctx.is_private:
-            return False  # 私聊等同被叫，永远放行
-        if self._wake_hit(ctx):
-            return False  # 明确叫醒 -> 放行
-        if ctx.is_mentioned and config.block_scope != "all":
-            return False  # @ 了她但没说唤醒词 -> 交给 sleep_gate 回固定文案
-        async with self.session_state(ctx.session_id) as state:
-            if not self._is_asleep(state):
-                return False
-            # 挡下来之前先记一笔：她醒来还得知道群里发生过什么
-            self._note_presence(state, ctx)
-            # 也是"吵"的一笔：吵到位就把这条放行，让她迷糊回一句（她还算睡着）
-            self._note_sleep_noise(state, ctx)
-            if await self._maybe_startle_wake(state, ctx):
-                return False
-            # 睡着的时候群里刷屏，不能每来一条就写一条日志——日志页会被刷爆。
-            # 每 10 分钟最多记一条，并带上这段时间一共挡下了多少条。
-            now = self._now()
-            state.sleep_skip_count = int(state.sleep_skip_count) + 1
-            if state.sleep_skip_at and now - float(state.sleep_skip_at) < 600.0:
-                return True
-            suppressed = int(state.sleep_skip_count)
-            state.sleep_skip_count = 0
-            state.sleep_skip_at = now
-            await self._log_event(
-                state,
-                "sleep_skip",
-                {
-                    "user": ctx.user_name or ctx.user_id or "有人",
-                    "reason": "她在睡觉，这条消息被整个挡下（其它插件也不会执行）",
-                    "count": suppressed,
-                },
-            )
-            return True
-
-    async def sleep_gate(self, ctx: MessageContext) -> SleepReply | None:
-        """她在睡觉时挡在回复路径前面的那道门。
-
-        返回 ``None`` 表示照常回复（没在睡，或者这条消息把她叫醒了）；
-        否则调用方按返回的 ``mode`` 处理，并且**不要**再交给主人格。
-        """
-
-        config = self.world.sleep
-        if config.reply_mode == "normal" or not self.is_enabled(ctx.session_id):
-            return None
-        if not self._passes_safety(ctx.text):
-            return None
-        async with self.session_state(ctx.session_id) as state:
-            if not self._is_asleep(state):
-                return None
-            if self._wake_hit(ctx):
-                return None  # 正常路径会负责叫醒她
-            # @ 她 / 私聊也算"吵"：连着来几次就把她吵醒一次，之后三分钟里她能真回话
-            self._note_sleep_noise(state, ctx)
-            if await self._maybe_startle_wake(state, ctx):
-                return None
-            if self._startled_active(state):
-                return None  # 迷糊窗口里：让她自己回，而不是那句固定文案
-            who = ctx.user_name or ctx.user_id or "有人"
-            echo = TickOutcome(session_id=ctx.session_id)
-            echo.place = ctx.session_id
-            if not (ctx.is_mentioned or ctx.is_private):
-                await self._log_event(
-                    state,
-                    "sleep_skip",
-                    {"user": who, "reason": "她在睡觉，而且这条消息没 @ 她"},
-                    outcome=echo,
-                )
-                self._queue_echo(ctx.session_id, echo.debug_messages)
-                return SleepReply(mode="silent", reason="没在跟她说话")
-            if config.reply_mode == "silent":
-                await self._log_event(
-                    state,
-                    "sleep_skip",
-                    {"user": who, "reason": "配置成睡觉时保持安静"},
-                    outcome=echo,
-                )
-                self._queue_echo(ctx.session_id, echo.debug_messages)
-                return SleepReply(mode="silent", reason="睡觉时保持安静")
-            text = self._sleep_reply_text(state, ctx)
-            if not text:
-                return SleepReply(mode="silent", reason="固定文案是空的")
-            if self._sleep_reply_on_cooldown(state):
-                await self._log_event(
-                    state,
-                    "sleep_skip",
-                    {"user": who, "reason": "刚回睡觉文案不久，先安静着"},
-                    outcome=echo,
-                )
-                self._queue_echo(ctx.session_id, echo.debug_messages)
-                return SleepReply(mode="silent", reason="固定文案还在冷却")
-            state.sleep_reply_at = self._now()
-            # 睡觉时回的这句也是"被搭话后的回复"，同样要压一压后面的主动搭话
-            self.engagement.note_passive_reply(state, tick_seconds=self.tick_seconds)
-            await self._log_event(
-                state, "sleep_reply", {"user": who, "text": text}, outcome=echo
-            )
-            self._queue_echo(ctx.session_id, echo.debug_messages)
-            return SleepReply(mode="template", messages=[text], reason="她在睡觉")
-
-    async def handle_incoming(self, ctx: MessageContext) -> str | None:
-        """处理一条用户消息：非空 = **这条归插件管**，None = 不归我管。
-
-        - 不在白名单 / 内容安全拦截 -> 返回 None（本插件完全不干预，交给宿主；
-          接管失败也不会回落成"主人格替她答"）；
-        - 计数、状态、日志、"待总结"缓冲这些副作用都在这里完成；
-        - 提示词不在这里拼：接管路径自己组装（见 :meth:`handle_reply`）。
-        """
-
-        if not self.is_enabled(ctx.session_id):
-            return None
-        if not self._passes_safety(ctx.text):
-            return None
-
-        async with self.session_state(ctx.session_id) as state:
-            node = self.node(state.node_id)
-            if node is None:
-                state.node_id = self.default_node_id()
-                node = self.node(state.node_id)
-
-            extra_notes, woke = await self._record_user_message(state, ctx)
-            if self._pending_absorb_logs:
-                # ``register_incoming`` 是同步的（吞掉重投时只能先记内存），这里补记账：
-                # 手上有状态就顺手写掉，省一次开锁
-                pending_absorbs = self._take_absorb_logs(ctx.session_id)
-                if pending_absorbs:
-                    await self._write_absorb_logs(state, pending_absorbs)
-            if extra_notes:
-                # 「刚被叫醒 / 冷启动」这类临时提示要等真正组装提示词时才写得进去
-                # （接管路径在 handle_reply 里组装）：先按会话存着，取走即失效。
-                self._incoming_notes[ctx.session_id] = list(extra_notes)
-            # 刚被搭话（她马上要回一句）：接下来一段时间别再因为孤独感主动开口
-            self.engagement.note_passive_reply(state, tick_seconds=self.tick_seconds)
-            if woke:
-                echo = TickOutcome(session_id=ctx.session_id)
-                echo.place = ctx.session_id
-                await self._log_event(
-                    state,
-                    "wake_up",
-                    {"by": ctx.user_name or ctx.user_id},
-                    persona_id=ctx.persona_id,
-                    outcome=echo,
-                )
-                self._queue_echo(ctx.session_id, echo.debug_messages)
-
-            # 把这次对话放进"待总结"缓冲：一段聊完或她离开这个地点时，
-            # 才让模型把它压成一条记忆（逐条存「谁说了什么」没有信息量）。
-            self.note_dialogue(
-                state,
-                user_id=ctx.user_id,
-                name=ctx.user_name or ctx.user_id,
-                text=ctx.text,
-                persona_id=ctx.persona_id,
-            )
-            await self._log_event(
-                state,
-                "user_message",
-                {
-                    "user": ctx.user_name or ctx.user_id,
-                    "wake": ctx.is_wake,
-                    "len": len(ctx.text or ""),
-                    "text": (ctx.text or "")[:120],
-                },
-                persona_id=ctx.persona_id,
-                place=ctx.session_id,
-                origin_session=ctx.session_id,
-            )
-            return "takeover"
-
-    # ---------------- 对话记忆：攒片段，再总结 ----------------
-
-    def note_dialogue(
-        self,
-        state: WorldState,
-        *,
-        user_id: str = "",
-        name: str = "",
-        text: str = "",
-        is_self: bool = False,
-        persona_id: str = "",
-    ) -> None:
-        """把一条「她参与的对话」放进待总结缓冲（不立刻写记忆）。"""
-
-        # 用户 m00001 的 M3：折行先按中文规则粘回去（`在海\n滨步道` 不该变 `在海 滨步道`），
-        # 再压成一行；英文 / 数字两侧照旧一个空格。
-        clean = _one_line_glued(text)
-        if not clean:
-            return
-        if not state.pending_memory:
-            state.pending_memory_node = state.node_id
-        state.pending_memory.append(
-            {
-                "user_id": "" if is_self else str(user_id or ""),
-                "name": "我" if is_self else str(name or user_id or "有人"),
-                "text": _clip_text(clean, 160),
-                "is_self": bool(is_self),
-                "persona_id": str(persona_id or ""),
-                "at": self._now(),
-                "world_time": int(state.world_time),
-            }
-        )
-        limit = 60
-        if len(state.pending_memory) > limit:
-            state.pending_memory = state.pending_memory[-limit:]
-
-    def note_memory_hint(self, state: WorldState, hint: str) -> None:
-        """大模型顺手写的一句话总结，作为写记忆时的提示（不会单独成为一条记忆）。"""
-
-        text = _one_line_glued(hint)
-        if not text:
-            return
-        state.memory_hints.append(_clip_text(text, 80))
-        if len(state.memory_hints) > 5:
-            state.memory_hints = state.memory_hints[-5:]
-
-    def _memory_flush_reason(self, state: WorldState) -> str:
-        """这段对话该总结了吗？返回触发原因，空字符串表示再攒攒。"""
-
-        config = self.world.memory
-        if not config.dialogue_summary or not state.pending_memory:
-            return ""
-        if state.memory_flush_wanted:
-            return "她换地方了"
-        if len(state.pending_memory) >= max(1, int(config.summary_trigger_messages)):
-            return "这段对话够长了"
-        idle_minutes = max(0, int(config.summary_idle_minutes))
-        if idle_minutes:
-            last_at = float(state.pending_memory[-1].get("at") or 0.0)
-            if last_at and (self._now() - last_at) >= idle_minutes * 60:
-                return "这段聊完了"
-        return ""
-
-    @staticmethod
-    def _fallback_memory_text(entries: list[dict[str, Any]]) -> str:
-        """模型不可用时的兜底：把这段对话压成一行，而不是什么都不记。"""
-
-        recent = entries[:6]
-        if recent and all(item.get("is_self") for item in recent):
-            # 只有她自己：直接留下她自己说的话，别套「我说」那层壳
-            own = [
-                _clip_text(str(item.get("text") or ""), 50)
-                for item in recent
-                if str(item.get("text") or "").strip()
-            ]
-            return _clip_text("；".join(part for part in own if part), 120)
-        parts: list[str] = []
-        for item in recent:
-            text = _clip_text(str(item.get("text") or ""), 40)
-            if not text:
-                continue
-            who = "我" if item.get("is_self") else str(item.get("name") or "有人")
-            parts.append(f"{who}说「{text}」")
-        if not parts:
-            return ""
-        return _clip_text("；".join(parts), 120)
-
-    async def flush_pending_memory(self, session_id: str) -> TickOutcome | None:
-        """把攒着的对话片段总结成一条记忆（攒够 / 聊完 / 换地点三种触发）。"""
-
-        config = self.world.memory
-        if not config.dialogue_summary or not self.is_enabled(session_id):
-            return None
-        async with self.session_state(session_id) as state:
-            reason = self._memory_flush_reason(state)
-            if not reason:
-                return None
-            entries = [dict(item) for item in state.pending_memory]
-            hints = list(state.memory_hints)
-            node_id = state.pending_memory_node or state.node_id
-            persona_id = next(
-                (
-                    str(item.get("persona_id") or "")
-                    for item in reversed(entries)
-                    if item.get("persona_id")
-                ),
-                "",
-            )
-            mood = state.mood
-            affect = float(state.affect)
-            valence = float(state.valence)
-            state.pending_memory = []
-            state.memory_hints = []
-            state.pending_memory_node = ""
-            state.memory_flush_wanted = False
-            state.memory_flush_at = self._now()
-
-        outcome = TickOutcome(session_id=session_id)
-        outcome.notes.append(f"总结这段对话（{reason}）")
-        summary = ""
-        if self.llm is not None:
-            where = self.node(node_id)
-            system_prompt, prompt = self.prompts.build_memory_summary_prompt(
-                node_name=(where.name if where else "") or "",
-                lines=[
-                    f"{item.get('name') or '有人'}: {item.get('text')}" for item in entries
-                ],
-                hints=hints,
-                max_chars=max(10, int(config.summary_max_chars)),
-            )
-            reply = await self._ask_llm(session_id, system_prompt, prompt)
-            outcome.llm_calls += 1
-            summary = self._clean_memory_summary(reply)
-        if not summary:
-            summary = self._fallback_memory_text(entries)
-        if not summary:
-            return outcome
-
-        users = [
-            str(item.get("user_id"))
-            for item in entries
-            if item.get("user_id")
-        ]
-        users = list(dict.fromkeys(users))
-        async with self.session_state(session_id) as state:
-            echo_marker = await self._event_marker(state)
-            self.memory.remember(
-                session_id=session_id,
-                persona_id=persona_id,
-                node_id=node_id,
-                content=summary,
-                memory_type=INTERACTION,
-                related_users=users,
-                emotion=mood,
-                weight=0.5,
-                source="llm" if summary else "runtime",
-                affect=affect,
-                valence=valence,
-            )
-            await self._log_event(
-                state,
-                "memory",
-                {"content": summary, "reason": reason, "where": node_id},
-            )
-            await self._echo_events_since(state, outcome, echo_marker)
-        return outcome
-
-    @staticmethod
-    def _clean_memory_summary(reply: str | None) -> str:
-        """模型有时候会带引号、前缀或者多写几行，这里只取第一句有用的。"""
-
-        # 用户 m00001 的 M1：线上 7 条脏记忆就是这么来的——`在海\n滨步道` 被压成
-        # `在海 滨步道`。折行先按中文规则粘回去，再压成一行；英文 / 数字两侧照旧一个空格。
-        text = _one_line_glued(reply)
-        if not text:
-            return ""
-        if any(hint in text for hint in MEMORY_REFUSAL_HINTS):
-            # 她一个人做事的时候，模型偶尔会反过来"要人名"。
-            # 这种话不是记忆，丢掉，让调用方用兜底文案重写一条。
-            return ""
-        for quote in ("「", "『", '"', "'"):
-            if text.startswith(quote) and text.endswith(quote) and len(text) > 2:
-                text = text[1:-1]
-        text = text.strip("。；;，,")
-        return _clip_text(text, 80)
-
-    def _passes_safety(self, text: str) -> bool:
-        blocked = self.world.content_safety.blocked_words or []
-        if not blocked or not text:
-            return True
-        return not any(word and word in text for word in blocked)
-
-    @staticmethod
-    def command_words(text: str) -> list[str]:
-        """把一条指令拆成词：``/vw event h`` 和斜杠被吃掉的 ``vw event h`` 都认。"""
-
-        parts = [item for item in str(text or "").strip().split() if item]
-        if not parts:
-            return []
-        parts[0] = parts[0].lstrip("/／!！").lower()
-        return parts
-
-    @classmethod
-    def is_plugin_command(cls, text: str) -> bool:
-        """是不是「本插件的指令」（``/vw …``）。
-
-        这种消息是管理入口，不是有人在跟她讲话：不能进她的聊天记录，
-        否则她会把「/vw event 逛街被跟了」当成"主人讲给我听的一件事"。
-        """
-
-        raw = str(text or "").strip()
-        body = str(text or "").strip().lower()
-        for prefix in ("/vw", "！vw", "!vw", "／vw"):
-            if body.startswith(prefix):
-                return True
-        # AstrBot 在派发指令时会把**开头的斜杠**吃掉：她那边看到的其实是
-        # 「vw event h」。光认带斜杠那几种写法挡不住，这里再按「第一个词 + 子命令」认一次，
-        # 不然指令会被记成"他刚说的话"，她会一本正经地回一句"你怎么又敲这指令"。
-        parts = cls.command_words(raw)
-        if not parts or parts[0] not in ("vw", "世界", "virtualworld"):
-            return False
-        if len(parts) == 1:
-            return True
-        return parts[1] in cls.PLUGIN_SUBCOMMANDS
-
-    @classmethod
-    def is_event_command(cls, text: str) -> bool:
-        """``/vw event …``（斜杠被吃掉也算）：这一条是"开一件事"，不是"跟她说话"。"""
-
-        parts = cls.command_words(text)
-        return bool(
-            len(parts) >= 2
-            and parts[0] in ("vw", "世界", "virtualworld")
-            and parts[1] in ("event", "事件")
-        )
 
     PLUGIN_SUBCOMMANDS = frozenset(
         {
@@ -12093,137 +1479,12 @@ class VirtualWorldEngine:
             "help", "帮助", "?",
         }
     )
-    """``/vw <这些>`` 认得出来的子命令：斜杠被吃掉之后靠它兜底。"""
-
-    # ---------------- 这句话是不是「对她说的」 ----------------
-
-    def bot_names(self, state: WorldState) -> list[str]:
-        """她的各种叫法：全局设置里的 Bot 名称 + 当前 / 原始群名片。"""
-
-        names = [
-            str(self.world.bot_name or "").strip(),
-            str(state.bot_current_nickname or "").strip(),
-            str(state.bot_base_nickname or "").strip(),
-        ]
-        return [name for name in dict.fromkeys(names) if name]
 
     PROFILE_HINT_WORDS = (
         "我是", "我叫", "我的名字", "我生日", "我今年", "我喜欢", "我不喜欢", "我不吃",
         "我讨厌", "我爱吃", "我住", "以后叫我", "叫我", "我上班", "我工作", "我养",
         "我老婆", "我老公", "我女朋友", "我男朋友", "我妈", "我爸",
     )
-    """他的话里出现这些词，通常是在说"关于他自己"的稳定信息。"""
-
-    def remember_hint(self, text: str, *, ctx: MessageContext | None = None) -> str:
-        """他说了关于自己的事时，提醒她顺手把这条写进通讯录。
-
-        「记住」这个动作以前藏在七十多个动作的清单里，说明里还写着"日常寒暄不要用"，
-        于是实际上几乎没人用它——档案全靠睡前整理补。这里只在真的像"个人信息"的那一轮
-        加一句，平时不啰嗦。
-        """
-
-        if not bool(getattr(self.world.profile, "enabled", True)):
-            return ""
-        body = str(text or "")
-        if not body or not any(word and word in body for word in self.PROFILE_HINT_WORDS):
-            return ""
-        who = str(getattr(ctx, "user_id", "") or "").strip()
-        target = (
-            f"`user` 填他的号码 `{who}`"
-            if who
-            else "`user` 填他的号码（上面聊天记录里名字后面括号里那串）"
-        )
-        return (
-            "# 顺手记进通讯录\n"
-            "他这句里有关于他自己的信息（称呼、喜好、生日、工作、关系这类以后还用得上的事）。\n"
-            "回话之外，**再写一个 `remember` 动作**把它记进通讯录："
-            f"{target}，`text` 一句话说清是什么，`evidence` 填**他的原话**（必填），"
-            "`kind` 选 喜好 / 厌恶 / 习惯 / 基本信息 / 关系 / 约定。\n"
-            "只写进 `memory` 是不够的：那是你自己的回忆，不进他的档案，"
-            "下次问起你还是答不出来。\n"
-            "如果这句只是玩笑、或者他并没有真的说清楚，就别写。\n"
-        )
-
-    def reply_addressing(self, state: WorldState, ctx: MessageContext) -> str:
-        """这次回复是「对她说」还是「群里在聊、她去插一句」。
-
-        只有 @ 了她、私聊、叫了她的名字，或者紧接着她自己那句话往下说，
-        才算对她说；其余一律按插话处理——否则群里随便一句话都会被她当成
-        "有人在指使我"，答非所问还会乱做动作。
-        """
-
-        if ctx.is_private or ctx.is_mentioned:
-            return "direct"
-        if ctx.is_soft_wake:
-            # 没人 @ 她，但路由判定这句就是冲她说的：按"对她说"处理，
-            # 只是提示词里会写清"没人点名"，别写成"有人 @ 你"。
-            return "soft"
-        text = str(ctx.text or "")
-        for name in self.bot_names(state):
-            if name and name in text:
-                return "direct"
-        # 上下文里最后一条通常就是刚记下的这条消息（先记后回），
-        # 把它去掉，看前一条是谁说的：她刚说完话就有人接上，多半还在同一个话题里。
-        context = self.chat_context(state)
-        prior = list(context)
-        if prior and not prior[-1].get("is_self"):
-            prior = prior[:-1]
-        if prior and prior[-1].get("is_self"):
-            return "direct"
-        return "interject"
-
-    def speech_density_hint(self, state: WorldState, *, direct: bool = False) -> str:
-        """「最近话太密」的提示：把事实摆给模型，让她这轮少说多做。
-
-        ``direct``（有人正在跟她说话）时不劝她闭嘴——只提醒别刷屏。
-        不然一群人围着逗她，她反而被自己的"话太密"提示按成一句不说，看着就很呆。
-        """
-
-        style = getattr(self.world, "reply_style", None)
-        if style is None:
-            return ""
-        window_minutes = max(1, int(getattr(style, "dense_window_minutes", 10) or 10))
-        limit = max(1, int(getattr(style, "dense_max_lines", 4) or 4))
-        since = self._now() - window_minutes * 60
-        mine = [
-            item
-            for item in state.recent_chat
-            if item.get("is_self") and float(item.get("at") or 0) >= since
-        ]
-        if len(mine) < limit:
-            return ""
-        if direct:
-            return (
-                f"# 说话密度提醒\n"
-                f"最近 {window_minutes} 分钟里你已经说了 {len(mine)} 句，偏多。"
-                "这一轮**照常接话**，但每句短一点、别连着刷："
-                "一句能说清就别拆成一串，该回的还是要回。\n"
-            )
-        return (
-            f"# 说话密度提醒\n"
-            f"最近 {window_minutes} 分钟里你已经说了 {len(mine)} 句，密度偏高。"
-            "这一轮尽量少说话：能只做动作（发呆、走动、戳一下、想事情…）就别开口；"
-            "真有必要回一句时，短一点，或者干脆安静地做自己的事。"
-        )
-
-    def chat_is_group(self, session_id: str) -> bool:
-        """这个会话是不是群聊。续说那条路径拿不到 ctx，所以从会话配置取。"""
-
-        session = self.session_config(session_id)
-        return getattr(session, "type", "group") != "private"
-
-    def _group_is_lively(self, state: WorldState, *, now: float | None = None) -> bool:
-        """群里这几分钟是不是聊得很热闹（带动一下她的心潮）。"""
-
-        stamp = self._now() if now is None else float(now)
-        window = min(300.0, max(60.0, float(self.world.decider.chat_window_minutes) * 60))
-        recent = [
-            item
-            for item in state.recent_chat
-            if not item.get("is_self") and stamp - float(item.get("at") or 0.0) <= window
-        ]
-        need = max(3, int(self.world.decider.min_messages_to_interject) + 2)
-        return len(recent) >= need
 
     TONE_EVENTS = {
         "praise": "positive_words",
@@ -12233,4713 +1494,44 @@ class VirtualWorldEngine:
         "positive": "positive_words",
         "negative": "negative_words",
     }
-    """口吻 → 情绪脉冲。``normal`` / 空不产生任何脉冲。"""
-
-    def _she_was_hurting(self, state: WorldState, *, user_id: str = "") -> bool:
-        """她这会儿是不是真的难受着——决定"被理解"算不算数。
-
-        不设这道门的话，对方随手一句"我懂你"就能加一次心情，那条通道会变成免费回血。
-        三个信号随便中一个就算：效价偏低、心里搁着一件事、或者本来就在记他的账。
-        """
-
-        if float(state.valence) < 0.45:
-            return True
-        if str(getattr(state, "heart_knot", "") or "").strip():
-            return True
-        uid = str(user_id or "")
-        if uid:
-            try:
-                if self.grudge_for(state, uid):
-                    return True
-            except Exception:
-                pass
-        return False
 
     ROUTER_LOOKBACK = 12
-    """盖路由判定时往回复查几条留档：一批默认 5 条，宽一点够用，又不会乱认到旧消息。"""
-
-    @staticmethod
-    def _router_row_fields(row: dict | None) -> dict[str, Any]:
-        """路由判定 → 留档字段（认不出就是空 dict）。
-
-        认两种来源：路由给的那一行原始判定（键是 ``directed`` / ``to`` / ``reason``），
-        或者**已经盖过章的留档**（键是 ``router_directed`` / ``router_to`` /
-        ``router_reason``，渲染时要原样带出去）。两样都没有——比如一条普通聊天记录——
-        就返回空 dict，绝不凭空写一个"不是在跟你说话"。
-
-        只写路由自己的字段，**绝不碰** ``addressing``：那个是主模型回完之后自己标的
-        （见 :meth:`_mark_reply_addressing`），事后会无条件覆盖，两边各占各的。
-        """
-
-        if not isinstance(row, dict):
-            return {}
-        if "directed" in row:
-            directed = bool(row.get("directed"))
-            to_value, reason_value = row.get("to"), row.get("reason")
-        elif "router_directed" in row:
-            directed = bool(row.get("router_directed"))
-            to_value, reason_value = row.get("router_to"), row.get("router_reason")
-        else:
-            return {}
-        fields: dict[str, Any] = {"router_directed": directed}
-        to = " ".join(str(to_value or "").split())
-        if to:
-            fields["router_to"] = to[:40]
-        reason = " ".join(str(reason_value or "").split())
-        if reason:
-            fields["router_reason"] = reason[:160]
-        return fields
-
-    @staticmethod
-    def _router_row_for(ctx: MessageContext) -> dict[str, Any] | None:
-        """ctx 上那份判定里属于**这条消息**的那一条（认不出就是 None）。"""
-
-        view = ctx.router if isinstance(ctx.router, dict) else {}
-        rows = view.get("batch") if isinstance(view.get("batch"), list) else []
-        key = str(ctx.message_id or "").strip()
-        if key:
-            for row in rows:
-                if (
-                    isinstance(row, dict)
-                    and str(row.get("message_id") or "").strip() == key
-                ):
-                    return row
-        if len(rows) == 1 and isinstance(rows[0], dict):
-            return rows[0]
-        return None
-
-    @staticmethod
-    def _router_line_matches(row: dict, item: dict) -> bool:
-        """老平台没有事件身份时，一条判定算不算这条留档的「谁说的 + 正文」。
-
-        正文可能被留档那一步掐短、或带上注释尾巴，所以不比逐字：一边是另一边的
-        开头也算同一条（短的那边至少 4 个字）；发言人给得出就必须对得上。
-        """
-
-        def same_line(left: Any, right: Any) -> bool:
-            left = chat_core_text(str(left or ""))
-            right = chat_core_text(str(right or ""))
-            if not left or not right:
-                return False
-            if left == right:
-                return True
-            short, long = (left, right) if len(left) <= len(right) else (right, left)
-            return len(short) >= 4 and long.startswith(short)
-
-        if not same_line(row.get("text"), item.get("text")):
-            return False
-        uid = str(item.get("user_id") or "")
-        sender = str(row.get("sender_id") or "")
-        return not uid or not sender or sender == uid
-
-    def _stamp_router_view(
-        self, state: WorldState, ctx: MessageContext, recorded: dict | None = None
-    ) -> int:
-        """按事件身份把意图路由的事前判定盖到对应留档上；返回盖了几条。
-
-        路由一次给的是**整批**判定，而它重投的只有最后一条：前面几条早在到达时就
-        留过档了（本插件旁观钩子的优先级比路由高，先记）。所以这里不新建记录，
-        只用 ``message_id`` 认领已有那几条补一段标注——正文根本没进这一轮请求的
-        那几条，也就只有这份判定能说明它们冲谁说。
-
-        实在拿不到事件身份（老平台）才退回「谁说的 + 正文」，而且**必须认得唯一**：
-        同一句话两个人说过就不猜，宁可不标。
-        """
-
-        view = ctx.router if isinstance(ctx.router, dict) else {}
-        rows = view.get("batch") if isinstance(view.get("batch"), list) else []
-        if not rows:
-            return 0
-        index: dict[str, dict] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            key = str(row.get("message_id") or "").strip()
-            if not key:
-                continue
-            old = index.get(key)
-            # 同一条被发了两次（理论上不该有）：以真正放行的那条为准
-            if old is None or (row.get("released") and not old.get("released")):
-                index[key] = row
-        history = [
-            item
-            for item in list(state.recent_chat or [])[-self.ROUTER_LOOKBACK :]
-            if isinstance(item, dict)
-        ]
-        stamped = 0
-        for item in history:
-            key = str(item.get("message_id") or "").strip()
-            row = index.get(key) if key else None
-            if row is None:
-                continue
-            item.update(self._router_row_fields(row))
-            stamped += 1
-        if index:
-            return stamped
-        # 一条身份都对不上：只可能是老平台，按正文认——一条判定只认一条留档
-        claimed: set[int] = set()
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            candidates = [
-                item
-                for item in history
-                if id(item) not in claimed and self._router_line_matches(row, item)
-            ]
-            if len(candidates) != 1:
-                continue
-            candidates[0].update(self._router_row_fields(row))
-            claimed.add(id(candidates[0]))
-            stamped += 1
-        return stamped
-
-    def _mark_reply_addressing(
-        self, state: WorldState, ctx: MessageContext, addressing: str
-    ) -> str:
-        """把"这句其实是在跟别人说话"记在那条消息上。
-
-        结构化信息（@ 名单、引用对象）只能认出"明说"的情况；一句没有 @ 的
-        「你倒是说啊」得靠主模型判。它说是别人就信它：下一轮渲染聊天记录时
-        会带上「（这句是冲别人说的，不是在问你）」，免得她再揽一次。
-        """
-
-        kind = str(addressing or "")
-        if kind not in ("me", "others"):
-            return ""
-        for item in reversed(list(state.recent_chat or [])[-5:]):
-            if not isinstance(item, dict):
-                continue
-            if str(item.get("user_id")) != str(ctx.user_id or ""):
-                continue
-            item["addressing"] = kind
-            return kind
-        return ""
-
-    def _comfort_pulse(
-        self, state: WorldState, tone: str, *, user_id: str = ""
-    ) -> str:
-        """安慰类的口吻走"安抚通道"：不占当天的聊天额度（见 dynamics.soothed）。
-
-        - ``hug``：他哄她、贴一贴——她正低落才算；
-        - ``comfort``：他还听懂了她说的那几句——要求多一点，效果也强一点。
-        """
-
-        now = self._now()
-        if str(tone or "") == "comfort":
-            if not self._she_was_hurting(state, user_id=user_id):
-                return ""
-            if self.dynamics.soothed(state, kind="understood", now=now):
-                return "understood"
-            return ""
-        if self.dynamics.soothed(state, kind="soothed", now=now):
-            return "soothed"
-        return ""
 
     INTIMACY_CACHE_KEY = "action_intimacy"
-    """动作"亲密度"标签的缓存键（存在 kv 表，不写进世界配置 / 预设）。"""
-
-    def _intimacy_traits(self) -> dict[str, Any]:
-        cache = getattr(self, "_intimacy_traits_data", None)
-        if not isinstance(cache, dict):
-            cache = {}
-            self._intimacy_traits_data = cache
-        return cache
-
-    @staticmethod
-    def _action_fingerprint(definition: ActionDef) -> str:
-        """动作改过（名字或说明变了）就重新判一次，别拿旧标签糊弄。"""
-
-        raw = f"{definition.name or ''}|{definition.description or ''}"
-        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:10]
-
-    def intimacy_of(self, definition: ActionDef | None) -> float | None:
-        """这个动作有多"亲密"（0~1）：决定它能不能走安抚通道。
-
-        默认动作库靠效果就能认出来（冲着某个人、降孤独 / 抬心潮），不用问模型；
-        用户自己加的动作看不出来时返回 ``None``，交给便宜模型判一次（判完记住）。
-        """
-
-        if definition is None:
-            return 0.0
-        if str(getattr(definition, "target_type", "") or "") != "user":
-            return 0.0
-        complete = getattr(definition, "on_complete", None)
-        effects = dict(getattr(complete, "effects", {}) or {})
-        warm = any(
-            str(effects.get(key) or "").strip().startswith(sign)
-            for key, sign in (("loneliness", "-"), ("affect", "+"))
-        )
-        if warm:
-            return 1.0
-        cached = self._intimacy_traits().get(str(definition.id))
-        if isinstance(cached, dict) and str(cached.get("fp") or "") == self._action_fingerprint(
-            definition
-        ):
-            return float(cached.get("score") or 0.0)
-        return None
-
-    async def _ensure_intimacy_traits(self) -> None:
-        """把缓存的标签读进来（每个进程一次）。"""
-
-        if getattr(self, "_intimacy_traits_loaded", False):
-            return
-        self._intimacy_traits_loaded = True
-        try:
-            value = await self.db.call("kv_get", self.INTIMACY_CACHE_KEY)
-        except Exception:
-            value = None
-        if isinstance(value, dict):
-            self._intimacy_traits_data = {
-                str(key): dict(item)
-                for key, item in value.items()
-                if isinstance(item, dict)
-            }
-
-    async def _classify_intimacy(
-        self, state: WorldState, definition: ActionDef
-    ) -> float:
-        """让便宜模型判一次"这个动作算不算亲昵接触"，判完缓存（不会每轮都问）。"""
-
-        channel = self.helper_llm or self.llm
-        if channel is None:
-            return 0.0
-        system = (
-            "你在给一个角色插件的动作分类。判断这个动作是不是**亲昵的身体接触**"
-            "（抱、亲、贴、拉手、摸头、靠肩膀这类，重点是「主动贴近某个人」）。"
-            "\n只输出 JSON：{\"intimacy\": 1} 或 {\"intimacy\": 0}"
-        )
-        prompt = (
-            f"动作 id：{definition.id}\n"
-            f"动作名字：{definition.name or definition.id}\n"
-            f"动作说明：{definition.description or '（没有说明）'}\n"
-            f"它的目标：{getattr(definition, 'target_type', '') or '无'}"
-        )
-        try:
-            reply = await channel.generate(
-                session_id=state.session_id,
-                system_prompt=system,
-                prompt=prompt,
-                temperature=0.0,
-            )
-        except Exception as exc:
-            self._log("debug", f"判断动作亲密度失败：{exc}")
-            return 0.0
-        text = getattr(reply, "text", "") if getattr(reply, "ok", False) else ""
-        payload = extract_json_object(str(text or ""))
-        score = 0.0
-        if isinstance(payload, dict):
-            try:
-                score = 1.0 if float(payload.get("intimacy") or 0) >= 0.5 else 0.0
-            except (TypeError, ValueError):
-                score = 0.0
-        else:
-            body = str(text or "").strip()
-            if body.startswith("{"):
-                return 0.0
-            score = 1.0 if ("亲密" in body or "是" == body[:1]) else 0.0
-        cache = self._intimacy_traits()
-        cache[str(definition.id)] = {"fp": self._action_fingerprint(definition), "score": score}
-        try:
-            await self.db.call("kv_set", self.INTIMACY_CACHE_KEY, cache)
-        except Exception:
-            pass
-        return score
-
-    async def _maybe_soothe_from_action(
-        self,
-        state: WorldState,
-        definition: ActionDef | None,
-        *,
-        outcome: TickOutcome | None = None,
-    ) -> bool:
-        """她主动贴过来这一下，如果她正低落，也算一次安抚（不占聊天额度）。"""
-
-        if definition is None or float(state.valence) >= SOOTHE_VALENCE_BELOW:
-            return False
-        await self._ensure_intimacy_traits()
-        score = self.intimacy_of(definition)
-        if score is None:
-            score = await self._classify_intimacy(state, definition)
-        if float(score or 0.0) < 0.5:
-            return False
-        if not self.dynamics.soothed(state, kind="soothed", now=self._now()):
-            return False
-        await self._log_event(
-            state,
-            "soothed",
-            {
-                "kind": "soothed",
-                "cause": f"她自己贴过来（{definition.name or definition.id}）",
-                "valence": round(float(state.valence), 3),
-            },
-            outcome=outcome,
-        )
-        return True
-
-    async def _apply_tone_pulse(
-        self,
-        state: WorldState,
-        tone: str,
-        *,
-        user_id: str = "",
-        outcome: TickOutcome | None = None,
-        intimate: bool = False,
-    ) -> str:
-        """按"对方这一轮的口吻"给一次情绪脉冲（心潮 / 孤独感的来源之一）。
-
-        主路径是主模型在 JSON 里写的 ``tone``；只有它没写时才用关键词表兜底——
-        表只认字面，遇到反话就会判错（"你可真行啊"当年被当成夸奖）。
-
-        安慰类（``hug`` / ``comfort``）还额外走一次"安抚通道"：她低潮时那一下不占
-        当天的聊天额度，见 ``_comfort_pulse``。
-        ``intimate=True``：这一轮是亲密互动，正向效价走更宽的那本每日额度
-        （见 ``dynamics.intimacy_valence_cap``）。
-        """
-
-        key = str(tone or "").strip().lower()
-        event = self.TONE_EVENTS.get(key)
-        if not event:
-            return ""
-        magnitude = self._tone_magnitude(state, event, user_id)
-        # 扩展可以给这一下打折（例如"正演着那一场戏，他说的重话是玩闹"）：
-        # 没扩展表态就是 1.0，一切照旧。
-        scale = self.extensions.tone_scale(state, key)
-        if event == "negative_words":
-            # 连着被伤递减：第一次最疼，之后麻木一点（不然每轮都疼到同一个程度）
-            streak_scale = self._negative_streak_scale(state)
-            scale = scale * streak_scale if scale != 1.0 else streak_scale
-        if scale != 1.0:
-            magnitude = round(magnitude * scale, 4)
-            if outcome is not None:
-                outcome.notes.append(f"这一轮的口吻脉冲按 {scale:g} 倍走")
-        before_valence = float(state.valence)
-        self.dynamics.apply_event(
-            state,
-            event,
-            magnitude=magnitude,
-            now=self._now(),
-            intimate=bool(intimate) and event == "hug_bot",
-        )
-        state.bump_mood_version()
-        if event == "negative_words":
-            # 一句话最多让她掉这么多（含基线连带）：不然特别亲近的人一句重话
-            # 就能把她打进冷脸，还挂半天。
-            self._cap_negative_valence(state, before_valence)
-        if key in ("hug", "comfort"):
-            kind = self._comfort_pulse(state, key, user_id=user_id)
-            if kind:
-                await self._log_event(
-                    state,
-                    "soothed",
-                    {
-                        "kind": kind,
-                        "cause": (
-                            "他听懂了你那几句" if kind == "understood" else "被安抚了一会儿"
-                        ),
-                        "valence": round(float(state.valence), 3),
-                    },
-                    outcome=outcome,
-                )
-            # 被他撩了一下（这一轮只是嘴上/氛围上，不是真的碰到）：想被碰一碰的劲头跳一点。
-            # 同一句口吻连着来不重复算，越亲近的人越撩得动她。
-            if key != str(getattr(state, "last_user_tone", "") or ""):
-                gained = self.dynamics.tease_desire(
-                    state, scale=self._desire_tease_scale(state, user_id)
-                )
-                if gained > 0 and outcome is not None:
-                    outcome.notes.append(f"被撩了一下：欲求 +{gained:.2f}")
-        return event
-
-    def _desire_tease_scale(self, state: WorldState, user_id: str) -> float:
-        """这一下撩动她多少：按关系档位从 0.3 涨到 1.6（跟"被怼多疼"同一套档位）。"""
-
-        uid = str(user_id or "")
-        if not uid or not self.profiles.enabled():
-            return 1.0
-        try:
-            view = self.profiles.view(state.session_id, uid)
-        except Exception:
-            return 1.0
-        if view is None:
-            return DESIRE_TEASE_FLOOR
-        levels = list(getattr(self.world.profile, "levels", None) or [])
-        if len(levels) <= 1:
-            return 1.0
-        index = max(0, min(int(getattr(view, "level_index", 0) or 0), len(levels) - 1))
-        ratio = index / (len(levels) - 1)
-        return round(DESIRE_TEASE_FLOOR + (DESIRE_TEASE_CEIL - DESIRE_TEASE_FLOOR) * ratio, 3)
-
-    def _tone_magnitude(self, state: WorldState, event: str, user_id: str) -> float:
-        """这一句话在她这儿有多重：**越亲近的人，伤她越深**。
-
-        路人怼她一句几乎不往心里去（0.2 倍），特别的人说一句顶得多一些（1.15 倍）。
-        只对负面口吻（``negative_words``）加权：正面那几条本来就压得很小、还带"连着被哄会麻木"，
-        再按亲密度放大反而会让熟人一句夸奖把她顶满。
-
-        "连着被伤会递减"不在这里算，见 :meth:`_negative_streak_scale`：
-        这里只回答"这句话按亲密度该有多重"。
-        """
-
-        if event != "negative_words":
-            return 1.0
-        uid = str(user_id or "")
-        if not uid or not self.profiles.enabled():
-            return 1.0
-        try:
-            view = self.profiles.view(state.session_id, uid)
-        except Exception:
-            return 1.0
-        if view is None:
-            return TONE_INTIMACY_FLOOR
-        levels = list(getattr(self.world.profile, "levels", None) or [])
-        if len(levels) <= 1:
-            return 1.0
-        index = max(0, min(int(getattr(view, "level_index", 0) or 0), len(levels) - 1))
-        # 归一化到 0~1 再上一条幂曲线：低档更平（路人几乎没感觉），高档更陡
-        ratio = index / (len(levels) - 1)
-        return round(
-            TONE_INTIMACY_FLOOR + (TONE_INTIMACY_CEIL - TONE_INTIMACY_FLOOR) * ratio**1.6,
-            3,
-        )
-
-    def _negative_streak_scale(self, state: WorldState) -> float:
-        """连着被伤时这一笔打几折：第一次最疼，之后递减（隔一天重新算）。
-
-        一直戳同一处，人不该每次都疼到同一个程度。
-        """
-
-        now = self._now()
-        last = float(getattr(state, "negative_tone_at", 0.0) or 0.0)
-        streak = int(getattr(state, "negative_tone_streak", 0) or 0)
-        if not last or (now - last) > NEGATIVE_TONE_FRESH_HOURS * 3600.0:
-            streak = 0
-        state.negative_tone_streak = streak + 1
-        state.negative_tone_at = now
-        return NEGATIVE_TONE_STREAK_SCALE[
-            min(streak, len(NEGATIVE_TONE_STREAK_SCALE) - 1)
-        ]
-
-    def _cap_negative_valence(
-        self, state: WorldState, before: float, *, now: float | None = None
-    ) -> None:
-        """一轮里负面情绪最多把效价压低 ``NEGATIVE_VALENCE_ROUND_CAP``。
-
-        这一笔可能来自口吻脉冲、也可能来自主模型自己写的 ``valence_delta``；两笔
-        还会顺手把孤独 / 心潮推上去，从而**带低效价基线**——所以这里量的是
-        "看得见的效价掉了多少"，超出的部分补回 offset，等于这一句没那么伤。
-        已经低于 ``NEGATIVE_VALENCE_LOW_LINE``（正在冷脸）时一点不再往下压。
-        """
-
-        now = float(now if now is not None else self._now())
-        after = float(state.valence)
-        dropped = float(before) - after
-        if dropped <= 0:
-            return
-        last = float(getattr(state, "negative_valence_at", 0.0) or 0.0)
-        used = (
-            float(getattr(state, "negative_valence_sum", 0.0) or 0.0)
-            if last and (now - last) <= NEGATIVE_VALENCE_ROUND_WINDOW
-            else 0.0
-        )
-        budget = 0.0 if float(before) <= NEGATIVE_VALENCE_LOW_LINE else NEGATIVE_VALENCE_ROUND_CAP
-        allowed = max(0.0, budget - used)
-        if dropped > allowed:
-            excess = dropped - allowed
-            state.valence_offset = max(
-                -0.5, min(0.5, float(state.valence_offset or 0.0) + excess)
-            )
-            # 补回 offset 之后要把"看得见的效价"重算一遍，不然它还是掉下去的那个值
-            try:
-                self.dynamics.refresh(state, now=now)
-            except Exception:
-                pass
-            dropped = allowed
-        state.negative_valence_at = now
-        state.negative_valence_sum = used + dropped
-
-    def note_open_topic(self, state: WorldState, ctx: Any, text: str) -> None:
-        """记下"他没说完的事"。空字符串 = 这轮没有，什么都不做。
-
-        同一件事反复说只刷新时间；同一个人身上最多留两件——攒多了她会变成回访客服。
-        """
-
-        body = " ".join(str(text or "").split())[:80]
-        if not body:
-            return
-        config = self.world.context
-        delay = max(5, int(getattr(config, "open_topic_delay_minutes", 60) or 60)) * 60
-        per_person = max(1, int(getattr(config, "open_topic_per_person", 2) or 2))
-        now = self._now()
-        who = str(getattr(ctx, "user_id", "") or "")
-        session = str(getattr(ctx, "session_id", "") or state.session_id)
-        items = [dict(item) for item in (state.open_topics or []) if isinstance(item, dict)]
-        for item in items:
-            existing = str(item.get("text") or "")
-            if str(item.get("who") or "") != who:
-                continue
-            if existing == body or (existing and (existing in body or body in existing)):
-                item["text"] = body
-                item["at"] = now
-                item["next_ask_at"] = now + delay
-                item["asked"] = 0
-                state.open_topics = items
-                return
-        items.append(
-            {
-                "text": body,
-                "who": who,
-                "who_name": str(getattr(ctx, "user_name", "") or ""),
-                "session": session,
-                "at": now,
-                "next_ask_at": now + delay,
-                "asked": 0,
-            }
-        )
-        mine = [item for item in items if str(item.get("who") or "") == who]
-        if len(mine) > per_person:
-            keep_ids = {id(item) for item in mine[-per_person:]}
-            items = [item for item in items if item not in mine or id(item) in keep_ids]
-        state.open_topics = items[-8:]
-        self._log("debug", f"记下一件没聊完的事：{body}")
-
-    def mark_open_topics_asked(self, state: WorldState, ctx: Any) -> None:
-        """这一轮跟他说过话：把到点的那几件标成"已经问过"，并按次数退避。"""
-
-        if not state.open_topics:
-            return
-        config = self.world.context
-        delay = max(5, int(getattr(config, "open_topic_delay_minutes", 60) or 60)) * 60
-        max_asks = max(1, int(getattr(config, "open_topic_max_asks", 2) or 2))
-        keep_days = max(1, int(getattr(config, "open_topic_days", 7) or 7))
-        now = self._now()
-        who = str(getattr(ctx, "user_id", "") or "")
-        session = str(getattr(ctx, "session_id", "") or state.session_id)
-        kept: list[dict[str, Any]] = []
-        for item in state.open_topics:
-            if not isinstance(item, dict):
-                continue
-            topic_session = str(item.get("session") or "")
-            due = float(item.get("next_ask_at") or 0.0)
-            aged = now - float(item.get("at") or 0.0) >= keep_days * 86400
-            same_person = str(item.get("who") or "") == who
-            same_place = not topic_session or topic_session == session
-            if aged:
-                continue
-            if same_person and same_place and (not due or due <= now):
-                asked = int(item.get("asked") or 0) + 1
-                if asked >= max_asks:
-                    continue
-                item["asked"] = asked
-                item["next_ask_at"] = now + delay * (asked + 1)
-            kept.append(item)
-        state.open_topics = kept
-
-    def _apply_valence_delta(
-        self, state: WorldState, raw: float, *, intimate: bool = False
-    ) -> None:
-        """把模型给的 -1~1 心情变化落到效价上（单轮上限 + 每天额度）。
-
-        日常聊天是最高频的事，所以这里卡得比"她真经历了一件事"更紧：
-        单轮最多 ``chat_valence_cap``（模型给 1.0 也只有这么多），
-        一天的正向累计最多 ``chat_valence_daily_cap``（额度在 dynamics 那层统一扣，
-        关键词兜底的正面脉冲也走同一份额度）。
-        没有这两道闸，随便撩两句就能把效价顶满，那"100 = 极端"就不成立了，
-        表达格子也会永远落在同一格（看起来就是死板）。
-
-        ``intimate=True``（这一轮在亲密互动）：换用 ``intimacy_valence_cap``
-        与亲密那本每日额度。日常那本账一点没松——见
-        ``state_dynamics.intimacy_valence_cap`` 的说明。
-        """
-
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            return
-        cap_field, fallback = (
-            ("intimacy_valence_cap", 0.18) if intimate else ("chat_valence_cap", 0.05)
-        )
-        try:
-            per_turn = float(
-                getattr(self.world.state_dynamics, cap_field, fallback) or 0.0
-            )
-        except (TypeError, ValueError):
-            per_turn = fallback
-        delta = max(-1.0, min(1.0, value)) * per_turn
-        if not delta:
-            return
-        # 这一轮聊下来的感受：记成"心情来源"，她下一轮就知道自己为什么这样
-        cause = "刚才这几句聊得开心" if delta > 0 else "刚才这几句聊得不舒服"
-        before_valence = float(state.valence)
-        self.dynamics.apply_event_delta(
-            state,
-            "valence",
-            delta,
-            now=self._now(),
-            cause=cause,
-            chat=True,
-            intimate=intimate,
-        )
-        state.bump_mood_version()
-        if delta < 0:
-            # 和口吻脉冲共用同一份额度：一轮里负面最多压这么多
-            self._cap_negative_valence(state, before_valence)
-
-    # ---------------- 亲密互动 / 有人陪着 ----------------
-
-    def _intimate_turn(self, state: WorldState, parsed, actions) -> bool:
-        """这一轮算不算**亲密互动**（走更宽的效价量程）。
-
-        三种都算：模型判的亲昵口吻（``hug`` / ``comfort``）、声明了要转给扩展的
-        触碰（``touch``）、以及这一轮真做了 ``DEFAULT_INTIMACY`` 里那些肢体接触动作
-        （抱、亲、蹭、牵…）。只判"有没有"，数值仍由配置决定。
-        """
-
-        tone = str(getattr(parsed, "tone", "") or "").strip().lower()
-        if self.TONE_EVENTS.get(tone) == "hug_bot":
-            return True
-        if getattr(parsed, "touch", None):
-            return True
-        try:
-            mapping = self.world.action_map()
-        except Exception:
-            return False
-        for item in actions or ():
-            definition = mapping.get(str(getattr(item, "type", "") or ""))
-            if definition is None:
-                continue
-            if action_intimacy(definition) > 0:
-                return True
-        return False
-
-    def _company_relief(self, state: WorldState, ctx, parsed) -> float:
-        """这一轮**确实是在陪她说话**：孤独感落一小截（数值逻辑在 dynamics 里）。
-
-        条件卡得比"收到一条消息"严：得是**冲着她说的**（私聊，或群里点了她的名，
-        或模型判了 ``addressing == "me"``）、她**这一轮也接上了话**（写了
-        ``response: false`` 不算继续聊）、而且不是插件命令。群里没点到她的旁观
-        一句都不算——那才该维持孤独感。
-
-        回落多少由 ``dynamics.company_relief`` 按关系档位和每小时上限算。
-        """
-
-        if self.is_plugin_command(getattr(ctx, "text", "") or ""):
-            return 0.0
-        if bool(getattr(parsed, "silent", False)):
-            return 0.0
-        # "冲着她说的"两种：私聊，或群里点了她的名（跟 :meth:`reply_addressing`
-        # 判 direct 的条件一致）；模型自己判了 addressing == "me" 也算。
-        if not (
-            bool(getattr(ctx, "is_private", False))
-            or bool(getattr(ctx, "is_mentioned", False))
-        ):
-            addressing = str(getattr(parsed, "addressing", "") or "").strip().lower()
-            if addressing != "me":
-                return 0.0
-        user_id = str(getattr(ctx, "user_id", "") or "")
-        return self.dynamics.company_relief(
-            state, intimacy=self._closeness(state, user_id), now=self._now()
-        )
-
-    def _closeness(self, state: WorldState, user_id: str) -> float:
-        """这个人离她多近：0（生人 / 没开画像）~ 1（最亲近的那一档）。
-
-        跟 :meth:`_tone_magnitude` 用同一套关系档位，只是方向相反——
-        被陪着说话这件事，越亲近的人越管用。
-        """
-
-        uid = str(user_id or "")
-        if not uid or not self.profiles.enabled():
-            return 1.0
-        try:
-            view = self.profiles.view(state.session_id, uid)
-        except Exception:
-            return 1.0
-        if view is None:
-            return 0.0
-        levels = list(getattr(self.world.profile, "levels", None) or [])
-        if len(levels) <= 1:
-            return 1.0
-        index = max(0, min(int(getattr(view, "level_index", 0) or 0), len(levels) - 1))
-        return round(index / (len(levels) - 1), 3)
-
-    # ---------------- 数值历史（给编辑器画曲线） ----------------
-
-    async def _record_history(self, state: WorldState, node: NodeDef | None) -> None:
-        """每个 tick 记一帧数值快照，顺手做数量裁剪。"""
-
-        try:
-            await self.db.call(
-                "add_state_history",
-                session_id=state.session_id,
-                world_time=state.world_time,
-                at=self._now(),
-                values=self.dynamics.values(state),
-            )
-        except Exception as exc:  # 画曲线失败不能影响世界运行
-            self._log("debug", f"写数值历史失败：{exc}")
-            return
-        count = self._history_writes.get(state.session_id, 0) + 1
-        self._history_writes[state.session_id] = count
-        if count % 60 == 0:
-            try:
-                await self.db.call(
-                    "trim_state_history",
-                    session_id=state.session_id,
-                    keep=max(120, int(self.world.limits.max_history_rows)),
-                )
-            except Exception:
-                pass
-
-    async def state_history(self, session_id: str, *, hours: int = 24) -> dict[str, Any]:
-        """取最近一段数值历史，并算出「她这段时间过得怎么样」的三个指标。"""
-
-        span = max(1, int(hours)) * 3600
-        since = self._now() - span
-        rows = await self.db.call(
-            "query_state_history",
-            session_id=session_id,
-            since=since,
-            limit=max(120, int(self.world.limits.max_history_rows)),
-        )
-        series: list[dict[str, Any]] = []
-        swing = 0.0
-        peak_arousal = 0.0
-        low_minutes = 0.0
-        previous: dict[str, Any] | None = None
-        for row in rows:
-            item = {
-                "at": float(row.get("at") or 0.0),
-                "world_time": int(row.get("world_time") or 0),
-                "affect": round(_as_float(row.get("affect")), 4),
-                "valence": round(_as_float(row.get("valence"), 0.5), 4),
-            }
-            series.append(item)
-            peak_arousal = max(peak_arousal, item["affect"])
-            if previous is not None:
-                minutes = max(0.0, (item["at"] - previous["at"]) / 60.0)
-                swing += abs(item["affect"] - previous["affect"]) + abs(
-                    item["valence"] - previous["valence"]
-                )
-                if item["valence"] < 0.35:
-                    low_minutes += minutes
-            previous = item
-        return {
-            "session_id": session_id,
-            "hours": int(hours),
-            "points": series,
-            # 起伏：单位时间内的平均变化量；峰值：这段时间最激动到哪
-            "metrics": {
-                "swing_per_hour": round(swing / max(1.0, int(hours)), 3),
-                "peak_arousal": round(peak_arousal, 3),
-                "low_minutes": round(low_minutes, 1),
-            },
-        }
-
-    # ================= 谈资、曝光与续说去重（阶段C） =================
 
     TOPIC_PAGE_LIMIT = 100
-    """谈资列表一页的硬上限（计划 §7 C6「分页上限 100」）。"""
-
-    # 2026-10-26 删除 ``topic_expression_hint()``：它把 world.topics 里的三个配置数字
-    # （share_purpose_weight / experience_willingness / expression_length）格式化后
-    # 每轮念给模型听。这是给开发者看的参数，模型既读不懂也无法把它当语义用。
-    # 配置本身仍然生效（topic_settings 里照常读取），只是不再印进提示词。
-
-    def topics_enabled(self) -> bool:
-        """``topics.enabled``（默认开着；老配置由 models 的迁移补上）。认不出的配置一律当关。"""
-
-        return bool(getattr(getattr(self.world, "topics", None), "enabled", False))
-
-    def topic_scope(self, session_id: str) -> str:
-        """一条谈资属于哪个范围：分过组就是整个组（组里的群/私聊共用一批素材）。"""
-
-        return self.scope_id(session_id)
-
-    def _claim_ttl(self) -> float:
-        """续说租约多长（秒）；配置认不出就回默认，不猜。"""
-
-        try:
-            raw = getattr(getattr(self.world, "topics", None), "claim_ttl_seconds", 120.0)
-            return max(0.0, float(raw))
-        except (TypeError, ValueError):
-            return 120.0
-
-    def _proactive_limit(self) -> int:
-        """一轮最多主动提几件谈资（默认 1；0 = 一件都不主动提，问到才说）。
-
-        硬上限由 experience 那边夹住；这里只保证 0 不被夹成 1——配置写 0
-        就是"这一轮不主动开口"（``core/state.py`` 那个"0 被当成不限"的坑不重演）。
-        """
-
-        from .topic_settings import topic_effective_config
-        return topic_effective_config(self.world).proactive_limit
-
-    def _recall_limit(self) -> int:
-        """一轮最多想起几件谈资当素材（默认 3；0 = 这一轮完全不翻自己的经历）。"""
-
-        from .topic_settings import topic_effective_config
-        return topic_effective_config(self.world).recall_limit
-
-    def _proactive_min_importance(self) -> float:
-        """多要紧的谈资才值得主动提（默认 0.5；0 = 不按重要度过滤）。"""
-
-        from .topic_settings import topic_effective_config
-        return topic_effective_config(self.world).proactive_min_importance
-
-    async def topic_pool(self) -> TopicPool | None:
-        """谈资池：进程内索引，第一次用时把库里的行读回来。关着返回 ``None``。"""
-
-        if not self.topics_enabled():
-            return None
-        if self._topic_pool is None:
-            self._topic_pool = TopicPool(self._now)
-        if not self._topics_loaded:
-            self._topics_loaded = True
-            rows: list[dict[str, Any]] = []
-            try:
-                rows = list(await self.db.call("list_topics", limit=1000) or [])
-            except Exception as exc:  # pragma: no cover - 读库失败不该挡住回复
-                self._log("debug", f"谈资读库失败，先当空池：{exc}")
-            self._topic_pool.load_snapshot(rows)
-        return self._topic_pool
-
-    async def _require_topic_pool(self) -> TopicPool:
-        """页面/接口用：关着要给一句明确的错，而不是悄悄返回空列表。"""
-
-        pool = await self.topic_pool()
-        if pool is None:
-            raise ExperienceError("谈资功能没开（world.json 里的 topics.enabled）")
-        return pool
-
-    async def followup_coordinator(self) -> FollowupCoordinator | None:
-        """续说租约：同一个 ``(source_id, revision, session_id)`` 至多一个活跃 claim。"""
-
-        if not self.topics_enabled():
-            return None
-        if self._followup_claims is None:
-            self._followup_claims = FollowupCoordinator(
-                self._now, default_ttl=self._claim_ttl()
-            )
-            rows: list[dict[str, Any]] = []
-            try:
-                rows = list(await self.db.call("list_claims", limit=1000) or [])
-            except Exception as exc:  # pragma: no cover
-                self._log("debug", f"续说租约读库失败，先当空的：{exc}")
-            self._followup_claims.restore(rows)
-        return self._followup_claims
-
-    async def _save_topic(self, topic: Topic) -> bool:
-        """把一条谈资写回库：先插（新条）再按新版本覆盖。
-
-        库里那一行版本更高（别的进程改过）时返回 ``False``——调用方自己决定
-        要不要报冲突（页面要 409，聊天链路只需要一条 debug 日志）。
-        """
-
-        try:
-            await self.db.call("record_topic", topic)
-            return bool(await self.db.call("update_topic", topic))
-        except Exception as exc:  # pragma: no cover
-            self._log("debug", f"谈资写库失败：{exc}")
-            return False
-
-    async def _save_claim(self, claim: ShareClaim) -> bool:
-        """把一次 claim 写回库（新建或更新状态）。租约是软锁，写不进去也不影响本轮。"""
-
-        try:
-            await self.db.call("record_claim", claim)
-            return bool(await self.db.call("update_claim", claim))
-        except Exception as exc:  # pragma: no cover
-            self._log("debug", f"续说租约写库失败：{exc}")
-            return False
-
-    async def shares_of_source(
-        self, source_id: str, *, revision: int | None = None
-    ) -> list[dict[str, Any]]:
-        """这个来源已经发出过哪些 share（"这一版说过没有"只认它，不看正文 hash）。"""
-
-        key = str(source_id or "").strip()
-        if not key:
-            return []
-        try:
-            return list(await self.db.call("shares_for_source", key, revision=revision) or [])
-        except Exception as exc:  # pragma: no cover
-            self._log("debug", f"读分享登记失败：{exc}")
-            return []
-
-    async def sweep_topic_expiry(self) -> dict[str, int]:
-        """按时把到期谈资转 ``expired``、把过租约的续说占位释放（清单 §2.4）。
-
-        挂在 tick 上（每拍一次），不是"想提的时候才判"：判定两边都做了，但只有按时
-        扫一遍，库里的状态才跟"已经不能用了"这件事一致，页面也才不会一直显示 available。
-
-        返回 ``{"topics": n, "claims": m}`` 只为日志和测试好断言；出错不抛，谈资的
-        过期失败不该把整轮 tick 带崩。
-
-        ``TopicPool.expire_due`` 只在内存快照上判（快照是老库前 1000 条），所以真正的
-        权威判定在 :func:`db.expire_topics_due`；内存池跟着同步一份，避免"库里已经
-        expired、这一轮还拿去提"。
-        """
-
-        counts = {"topics": 0, "claims": 0}
-        if not self.topics_enabled():
-            return counts
-        now = self._now()
-        try:
-            counts["topics"] = int(await self.db.call("expire_topics_due", now=now) or 0)
-        except Exception as exc:  # pragma: no cover
-            self._log("debug", f"谈资过期扫描失败：{exc}")
-        if counts["topics"]:
-            pool = await self.topic_pool()
-            if pool is not None:
-                # 内存池里那些也标一下，省得"库里 expired、内存里还 available"
-                pool.expire_due(now=now)
-        try:
-            counts["claims"] = int(
-                await self.db.call("expire_claims", now=now, ttl=self._claim_ttl()) or 0
-            )
-        except Exception as exc:  # pragma: no cover
-            self._log("debug", f"续说占位过期扫描失败：{exc}")
-        if counts["topics"] or counts["claims"]:
-            self._log(
-                "debug",
-                f"谈资到期 {counts['topics']} 条、占位释放 {counts['claims']} 个",
-            )
-        return counts
-
-    async def retract_source(self, event_id: str, *, now: float | None = None) -> list[str]:
-        """撤回一条来源，连坐作废由它派生的谈资（清单 §2.4）。
-
-        返回被连坐软删的 ``topic_id``。来源撤回之后**源事件行和原始消息都还在**——
-        soft delete 只是"以后别再用它"（计划 §4），所以这里只标不删。内存池里的那几条
-        也同步标掉，否则这一轮还可能拿它去提。
-        """
-
-        target = str(event_id or "").strip()
-        if not target or not self.topics_enabled():
-            return []
-        try:
-            removed = list(
-                await self.db.call("retract_source_event", target, now=self._now() if now is None else now)
-                or []
-            )
-        except Exception as exc:  # pragma: no cover
-            self._log("warning", f"来源撤回失败 event={target}: {exc}")
-            return []
-        if removed:
-            pool = await self.topic_pool()
-            if pool is not None:
-                for topic_id in removed:
-                    # 池子是快照，可能根本没有这条（用户没打开过页面时它就是空的），
-                    # 那也没什么要同步的——库里的软删才是权威
-                    if pool.get(topic_id) is None:
-                        continue
-                    pool.delete(topic_id, soft=True)
-        return removed
-
-    # ---- T8-2/T8-3 谈资收尾：来源闸 / 质量闸 / 去重 / 每日外发上限 ----
-
-    def _topic_daily_share_limit(self) -> int:
-        """一天最多主动外发几条谈资（``topics.topic_daily_share_limit``，默认 2；<=0 不限）。"""
-
-        config = getattr(self.world, "topics", None)
-        try:
-            value = int(getattr(config, "topic_daily_share_limit", 2))
-        except (TypeError, ValueError):
-            value = 2
-        return max(0, value)
-
-    def _talk_min_importance(self) -> float:
-        """谈资的质量底线（T8-2 的 0.35）：低于它的事不值得当谈资讲。"""
-
-        from .topic_policy import TALK_MIN_IMPORTANCE
-
-        return float(TALK_MIN_IMPORTANCE)
-
-    def _topic_day_start(self, now: float = 0.0) -> float:
-        """引擎时钟那一刻的"今天零点"（本地时区，和日志里的日期同一口径）。"""
-
-        moment = time.localtime(float(now or self._now()))
-        return time.mktime((moment.tm_year, moment.tm_mon, moment.tm_mday, 0, 0, 0, 0, 0, -1))
-
-    async def shared_today(self, *, now: float = 0.0) -> int:
-        """今天（本地零点起）已经**主动**外发过几条谈资。
-
-        只数 :data:`core.experience.PROACTIVE_ACTS`（introduce / progress / outcome）：
-        "问到才说"的 answer / reference 不是外发。读失败返回 0——宁可多给她一次
-        机会，也不要因为一次读库失败让她整天开不了口。
-        """
-
-        from .experience import PROACTIVE_ACTS
-
-        try:
-            rows = list(await self.db.call("list_shares", limit=200) or [])
-        except Exception as exc:  # pragma: no cover - 读不出来只影响本轮的克制程度
-            self._log("debug", f"读今日外发记录失败：{exc}")
-            return 0
-        start = self._topic_day_start(now)
-        count = 0
-        for row in rows:
-            if str(row.get("communicative_act") or "") not in PROACTIVE_ACTS:
-                continue
-            try:
-                created = float(row.get("created_at") or 0.0)
-            except (TypeError, ValueError):
-                continue
-            if created >= start:
-                count += 1
-        return count
-
-    def topic_source_label(self, topic: Any, *, speaker: str = "") -> str:
-        """注入提示词时必须带的来源标记（群里听来的 / 私聊 / 事件 / 她自己做的）。"""
-
-        from .topic_policy import talk_source_label
-
-        details = getattr(topic, "details", None)
-        data: Mapping[str, Any] = details if isinstance(details, Mapping) else {}
-        who = str(data.get("speaker") or speaker or "")
-        return talk_source_label(
-            getattr(topic, "source_kind", ""),
-            heard_in=str(data.get("heard_in") or ""),
-            speaker=who,
-        )
-
-    async def _talk_recent(self, session_id: str, ids: Iterable[str], body: str) -> bool:
-        """这件事最近是不是已经当过谈资了（T8-3 的去重口径）。
-
-        - **同一 source 只说一次**：这条来源已经挂在某条谈资上 → ``True``；
-        - **同一 topic 冷却 7 天**：内容相同（去空白标点后同一串）的谈资 7 天内
-          不重复建 → ``True``。
-        读不到就当"没有"：宁可让她多说一次，也不要因为一次读库失败让她记不住事。
-        """
-
-        from .topic_policy import TALK_COOLDOWN_SECONDS, talk_cooldown_active, talk_text_key
-
-        wanted = {str(one) for one in ids if str(one or "").strip()}
-        if not wanted:
-            return False
-        key = talk_text_key(body)
-        now = self._now()
-        try:
-            page = await self.db.call(
-                "list_topics_page", scope_id=self.topic_scope(session_id), limit=100, now=now)
-        except Exception as exc:  # pragma: no cover - 读不出来不挡登记
-            self._log("debug", f"读最近的谈资失败：{exc}")
-            return False
-        for row in list((page or {}).get("items") or ()):
-            if not isinstance(row, Mapping):
-                continue
-            try:
-                existing = {str(one) for one in json.loads(
-                    str(row.get("source_event_ids_json") or "[]"))}
-            except (TypeError, ValueError):
-                existing = set()
-            if existing & wanted:
-                self._log("debug", f"这条来源已经有谈资了，不再重复登记：{body}")
-                return True
-            if key and talk_text_key(row.get("summary")) == key and talk_cooldown_active(
-                    row.get("created_at"), now, seconds=TALK_COOLDOWN_SECONDS):
-                self._log("debug", f"这件事 7 天内已经当过谈资了：{body}")
-                return True
-        return False
-
-    async def record_chat_share(
-        self,
-        state: WorldState,
-        text: str,
-        *,
-        source_event_ids: Iterable[str] = (),
-        facts: Iterable[str] = (),
-        session_id: str = "",
-        heard_in: str = "",
-        speaker: str = "",
-        importance: float = 0.5,
-        details: Mapping[str, Any] | None = None,
-    ) -> Any:
-        """把"这一轮听到/想到的一件事"过质量闸后写成谈资（``source=chat``）。
-
-        口径（用户 2026-10-23）：
-
-        - 私聊、群聊都算 ``chat``；``origin`` 就是当前会话；
-        - 质量闸：必须说得出具体动作或结果、不是第三人称叙述、有可讲的来源
-          （``source_event_ids`` 非空）、重要度不低于
-          :data:`core.topic_policy.TALK_MIN_IMPORTANCE`；
-        - **同一 source 只说一次**：这条来源已经有过 share 就不登记；
-        - 摘要不当 fact：``facts`` 用原话（调用方传），不传时
-          :meth:`register_source_topic` 会退回 summary，这是已知取舍（见报告）。
-
-        返回登记出来的 :class:`core.experience.Topic`，没过闸 / 重复 / 写库失败返回
-        ``None``（调用方不必区分：谈资登记失败不该影响回话）。
-        """
-
-        if not self.topics_enabled():
-            return None
-        from .topic_policy import TALK_MIN_IMPORTANCE, TALK_TEXT_LIMIT, talk_text_reason
-
-        body = " ".join(str(text or "").split())[:TALK_TEXT_LIMIT]
-        reason = talk_text_reason(body)
-        if reason:
-            self._log("debug", f"谈资没过质量闸（{reason}）：{body}")
-            return None
-        ids = tuple(dict.fromkeys(
-            str(one) for one in source_event_ids if str(one or "").strip()
-        ))
-        if not ids:
-            self._log("debug", f"谈资没有可讲的来源，不登记：{body}")
-            return None
-        if float(importance or 0.0) < TALK_MIN_IMPORTANCE:
-            self._log("debug", f"谈资重要度不够（{importance}），不登记：{body}")
-            return None
-        for one in ids:
-            if await self.shares_of_source(one):
-                # 同一 source 只说一次：说过的来源不再做成新谈资
-                self._log("debug", f"这条来源已经说过了，不再登记谈资：{one}")
-                return None
-        origin = str(session_id or getattr(state, "session_id", "") or "")
-        if await self._talk_recent(origin, ids, body):
-            return None
-        merged: dict[str, Any] = dict(details or {})
-        if heard_in:
-            merged.setdefault("heard_in", str(heard_in))
-        if speaker:
-            merged.setdefault("speaker", str(speaker))
-        merged.setdefault("origin", "chat_share")
-        raw_facts = tuple(" ".join(str(one).split()) for one in facts if str(one or "").strip())
-        try:
-            return await self.register_source_topic(
-                state,
-                summary=body,
-                source_kind=SOURCE_KIND_CHAT,
-                facts=raw_facts,
-                source_event_ids=ids,
-                importance=max(TALK_MIN_IMPORTANCE, float(importance or 0.5)),
-                details=merged,
-                origin_session_id=origin,
-            )
-        except Exception as exc:  # pragma: no cover - 谈资写不进去不影响回话
-            self._log("warning", f"谈资登记失败：{exc}")
-            return None
-
-    def reference_hint_note(self, candidates: Iterable[Any], request_text: str = "") -> str:
-        """reference 的注入文案：先接住对方那句话里的具体词，再讲自己想起的事。
-
-        没有钩子词就**明确禁止**"我想起 / 让我想起"这种句式——否则她一张嘴就是
-        "这让我想起…"，把旧事硬贴到完全无关的话上（T8-3 口径）。
-        """
-
-        from .topic_policy import reference_hooks
-
-        rows: list[dict[str, Any]] = []
-        for candidate in candidates or ():
-            topic = getattr(candidate, "topic", candidate)
-            summary = " ".join(str(getattr(topic, "summary", "") or "").split())
-            if not summary:
-                continue
-            rows.append({
-                "topic_id": str(getattr(topic, "topic_id", "") or ""),
-                "summary": summary,
-                "unreal": str(getattr(topic, "source_kind", "")) == SOURCE_KIND_DREAM,
-                "来源": self.topic_source_label(topic),
-            })
-        if not rows:
-            return ""
-        note = "可选谈资背景（无关就不提，不要求发言）：" + json.dumps(
-            rows, ensure_ascii=False)[:2000]
-        hooks = reference_hooks(request_text)
-        if hooks:
-            note += (
-                "\n要用上面那件事：先用对方这句话里的一个词接住"
-                f"（{'/'.join(hooks)}），再接你自己想起的事；"
-                "接不上就别提，别硬把旧事贴到这句话上。"
-            )
-        else:
-            note += (
-                "\n对方这句话里没有能借的具体词：这一轮**别**用「我想起」「让我想起」"
-                "这种句式，也别硬讲旧事。"
-            )
-        return note
-
-    # ---- C1：素材生成 ----
-
-    async def register_source_topic(
-        self,
-        state: WorldState,
-        *,
-        summary: str,
-        source_kind: str = SOURCE_KIND_ACTIVITY,
-        facts: Iterable[str] = (),
-        episode_id: str = "",
-        source_event_ids: Iterable[str] = (),
-        details: Mapping[str, Any] | None = None,
-        importance: float = 0.0,
-        new_information: bool = True,
-        topic_id: str = "",
-        sensitivity: Any = "",
-        persons: Iterable[str] = (),
-        person_ids: Iterable[str] = (),
-        lock: bool = False,
-        origin_session_id: str = "",
-    ) -> Topic | None:
-        """把一段经历登记成候选谈资；``None`` = 谈资关着，或者信号说这不算素材。
-
-        「值不值得当谈资」由 :func:`should_make_topic` 按**结构化信号**判，不认关键词
-        （计划 §7 C1）。动作续说那条传 ``topic_id=source_id``，让续说和谈资共用同一个
-        去重 key（§7 C3「谈资同 key 不能抢」）。
-
-        ``sensitivity`` / ``person_ids`` / ``lock`` 是**许可声明**（清单 §2.2）：
-        来源素材在哪个范围里能提，从登记这一刻就写死在来源事件上——之后任何一次
-        "要不要提"都读它，而不是靠当时在场的人是谁去猜。模型的建议值在这里过
-        :func:`build_visibility`，只会被收紧（认出更宽的值一律丢），不存在
-        "模型说公开就公开"。
-
-        ``persons`` 只是模型点名的"这条在说谁"，**不参与授权**：当事人只认说话的人
-        （``person_ids``）。把不在场的人并进当事人会让 policy 要求"所有当事人都在场"，
-        这条素材反而在哪儿都提不出来；模型给的名字留在 ``details["model_subjects"]`` 里备查。
-        """
-
-        pool = await self.topic_pool()
-        if pool is None:
-            return None
-        clean = " ".join(str(summary or "").split())
-        if not clean:
-            return None
-        scope = self.topic_scope(state.session_id)
-        # 来源会话：调用方没给就用这次登记所在的会话（来源就是在这里发生的那件事）
-        origin = str(origin_session_id or state.session_id or "")
-        # 人物档的当事人**只认说话的人**（person_ids）：这条素材是"谁在场说的"，
-        # 就只关谁的事。模型点名的人（persons）不作许可依据——把不在场的人并进去，
-        # policy 会要求"所有当事人都在场"，这条反而在哪儿都提不出来；名字只留档。
-        everyone = tuple(
-            dict.fromkeys(
-                str(item).strip() for item in person_ids or () if str(item).strip()
-            )
-        )
-        suggested = tuple(
-            dict.fromkeys(
-                str(item).strip() for item in persons or () if str(item).strip()
-            )
-        )
-        visibility = build_visibility(
-            scope_id=scope,
-            origin_session_id=origin,
-            sensitivity=sensitivity or "",
-            persons=everyone,
-            hard=bool(lock),
-        )
-
-        if topic_id:
-            # 这件事已经有谈资了（同一个 episode）：拿回来就好，别拿新对象盖旧版本
-            existing = pool.get(str(topic_id), scope_id=scope)
-            if existing is not None:
-                return existing
-        clean_facts = tuple(str(item).strip() for item in facts if str(item).strip())
-        # 有摘要没事实（手动登记的常见写法）时，摘要本身就是这条素材的内容——
-        # 否则 should_make_topic 会把它当成"没有内容"退回。
-        signal = SourceSignal(
-            source_kind=str(source_kind or SOURCE_KIND_CHAT),
-            new_information=bool(new_information),
-            facts=clean_facts or (clean,),
-            importance=float(importance or 0.0),
-        )
-        verdict = should_make_topic(signal)
-        if not verdict:
-            self._log("debug", f"这条不当谈资：{verdict.reason}")
-            return None
-        merged = dict(details or {})
-        stored_facts = clean_facts or (clean,)
-        merged.setdefault("facts", list(stored_facts))
-        if suggested:
-            # 模型说"这条在说谁"：留档备查，不参与许可（见方法 docstring）
-            merged.setdefault("model_subjects", list(suggested))
-        # 自产素材（梦、动作）身上没有来源事件可写 visibility_json，所以声明要跟
-        # 谈资一起存进 details——读取端在"没有来源可查"时就回落到这里（见
-        # share_candidates 的 visibility_for）。两条路二选一，不能两条都空。
-        merged.setdefault("visibility", dict(visibility))
-        events = tuple(
-            str(item).strip() for item in source_event_ids or () if str(item).strip()
-        )
-        if not events:
-            from .source_events import SourceEvent, REALITY_FICTION, REALITY_GENERATED
-            from .topic_policy import build_policy
-            source_id = f"material:{topic_id or uuid.uuid4().hex}"
-            policy = build_policy(scope_id=scope, origin_session_id=origin,
-                sensitivity=str(sensitivity or "private"), subject_ids=everyone, hard_private=bool(lock))
-            merged["visibility"] = policy
-            source = SourceEvent(event_id=source_id, scope_id=scope, origin_session_id=origin,
-                event_kind=signal.source_kind, occurred_at=self._now(), payload={"text": clean, "facts": list(stored_facts)},
-                reality_kind=REALITY_FICTION if signal.source_kind == SOURCE_KIND_DREAM else REALITY_GENERATED,
-                visibility=policy)
-            try:
-                await self.db.call("record_source_event", source)
-            except Exception as exc:
-                self._log("warning", f"自产素材来源登记失败：{exc}")
-                return None
-            events = (source_id,)
-        try:
-            topic = pool.create(
-                scope_id=scope,
-                summary=_clip_text(clean, 200),
-                source_kind=signal.source_kind,
-                episode_id=str(episode_id or ""),
-                source_event_ids=events,
-                details=merged,
-                importance=float(importance or 0.0),
-                topic_id=str(topic_id or ""),
-                # 有效期在**登记这一刻**就按当时那一档算好（清单 §2.4）：
-                # 之后"能不能说"只看 expires_at，不再回头问配置。
-                expires_at=self._now() + (7 if signal.source_kind == SOURCE_KIND_DREAM else 180 if signal.source_kind in {SOURCE_KIND_ACTIVITY, SOURCE_KIND_MANUAL} else 30) * 86400,
-            )
-        except ExperienceError as exc:
-            self._log("debug", f"谈资建不出来：{exc}")
-            return None
-        await self._save_topic(topic)
-        # 许可声明是**素材自带的属性**，不是"提的那一刻再问你"：它决定这条素材
-        # 能在哪个范围里被说，所以要和素材一起落库（清单 §2.2）。
-        if not all(event.startswith("material:") for event in events):
-            await self._write_source_visibility(events, visibility)
-        # 阶段B1（WP3）：登记成功就**幂等**入队一条索引作业。真正的向量化交给
-        # tick 里的批量（:meth:`_drive_topic_index`）；未注入队列 / 未配置时
-        # :meth:`TopicIndexQueue.enqueue` 自己安静跳过，不产生宿主调用。
-        await self._enqueue_topic_index(topic, scope=scope, facts=stored_facts)
-        return topic
-
-    def _topic_expires_at(self, sensitivity: Any) -> float | None:
-        """按敏感度档位算这条谈资的有效期（``None`` = 永不过期）。"""
-
-        ttl = self._topic_ttl(sensitivity)
-        if ttl <= 0:
-            return None
-        return self._now() + ttl
-
-    def _topic_ttl(self, sensitivity: Any) -> float:
-        """这一档谈资能存多久（秒）；``0`` = 永不过期（清单 §2.4 + §9 的口径）。
-
-        越私密的事留得越久：``normal`` 30 天（日常闲聊，过期就该忘）、
-        ``person`` 14 天（关于某个人的事，关系会变，留短一点）、``private`` 90 天
-        （用户自己的私事，她自己不介意存着就别急着清）。**锁定档恒为 0**：
-        用户明确说了"别外传"，那就由她自己决定什么时候删，代码不替她忘。
-        """
-
-        topics = getattr(self.world, "topics", None)
-        key = str(sensitivity or "") or VISIBILITY_NORMAL
-        if key == VISIBILITY_LOCKED:
-            return 0.0
-        if key == VISIBILITY_PERSON:
-            return self._positive_seconds(getattr(topics, "person_ttl_seconds", 14 * 86400), 14 * 86400)
-        if key == VISIBILITY_PRIVATE:
-            return self._positive_seconds(getattr(topics, "private_ttl_seconds", 90 * 86400), 90 * 86400)
-        return self._positive_seconds(getattr(topics, "normal_ttl_seconds", 30 * 86400), 30 * 86400)
-
-    @staticmethod
-    def _positive_seconds(value: Any, fallback: float) -> float:
-        """配置里的秒数：读不出来 / 非正数就用兜底值（0 在这里等于"没配"）。"""
-
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            return float(fallback)
-        return number if number > 0 else float(fallback)
-
-    async def _write_source_visibility(
-        self, event_ids: Iterable[str], visibility: Mapping[str, Any]
-    ) -> None:
-        """把许可声明写进每一条来源事件（清单 §2.2；失败只记日志，不影响登记）。"""
-
-        for event_id in event_ids or ():
-            try:
-                await self.db.call(
-                    "set_source_event_visibility", {"event_id": str(event_id)}, visibility
-                )
-            except Exception as exc:
-                self._log(
-                    "debug",
-                    f"来源许可写不进去（这条来源按最保守处理）event={event_id}: {exc}",
-                )
-
-    # ---- C2：分享选择 ----
-
-    async def share_candidates(self, state: WorldState, *, session_id: str = '', limit: int | None = None,
-        usage: str = 'introduce', request_evidence: Any = None, request_text: str = '',
-        request_event_id: str = '', **budget) -> tuple[Candidate, ...]:
-        """Compatibility wrapper; callers needing coverage use query_topic_candidates."""
-        return (await self.query_topic_candidates(state, session_id=session_id, limit=limit, usage=usage,
-            request_evidence=request_evidence, request_text=request_text, request_event_id=request_event_id,
-            **budget))['candidates']
-
-    @staticmethod
-    def topic_query_terms(text: str) -> tuple[str, ...]:
-        """Bounded literal fragments of the actual user turn; no inferred synonyms."""
-        tokens = re.findall(r'[\u4e00-\u9fff]+|[A-Za-z0-9_%!\\\\]+', str(text or '')[:512])
-        terms = []
-        for token in tokens:
-            parts = [token] if len(token) <= 16 else [token[index:index + 8] for index in range(0, min(len(token), 32), 8)]
-            if re.search(r'[\u4e00-\u9fff]', token) and len(token) > 4:
-                parts.extend(token[index:index + 2] for index in range(0, min(len(token) - 1, 12), 2))
-            for part in parts:
-                if 2 <= len(part) <= 32 and part not in terms and sum(map(len, terms)) + len(part) <= 128:
-                    terms.append(part)
-                if len(terms) == 8:
-                    return tuple(terms)
-        return tuple(terms)
-
-    @staticmethod
-    def _topic_recall_trace(request_text: str, coverage: dict[str, Any], examined: dict[str, Any],
-                            allowed: dict[str, Any], semantic_scores: dict[str, Any],
-                            candidates: tuple[Any, ...], limit: int = 8) -> dict[str, Any]:
-        """这一次召回的观测轨迹：编辑器「最近召回」拿它给管理员看，不碰 IO、不改 coverage。
-
-        隐私红线：只有过了 authorize 的谈资才写 ``summary``；被挡下的只留编号和原因，
-        它们本来就是私聊/跨群的素材，编辑器里也不该看到内容。注入的排在前面。
-        """
-
-        def cosine(topic_id: str) -> float:
-            value = semantic_scores.get(topic_id)
-            return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
-
-        injected = [item.topic.topic_id for item in candidates]
-        injected_ids = set(injected)
-        ranked = sorted(set(allowed) | set(examined) | set(semantic_scores) | injected_ids,
-            key=lambda topic_id: (-cosine(topic_id), topic_id))
-        thought = coverage.get('semantic')
-        rows: list[dict[str, Any]] = []
-        for topic_id in [*injected, *(item for item in ranked if item not in injected_ids)]:
-            authorized = topic_id in allowed
-            topic = allowed.get(topic_id) or examined.get(topic_id)
-            if topic_id in injected_ids:
-                reason = 'injected'
-            elif authorized:
-                reason = 'authorized_but_over_limit'
-            else:
-                reason = 'blocked_by_policy'
-            rows.append({'topic_id': topic_id,
-                'summary': (str(topic.summary or '')[:80] if authorized and topic is not None else ''),
-                'injected': topic_id in injected_ids, 'authorized': authorized,
-                'lexical': topic_id in examined,
-                'semantic': (cosine(topic_id) if topic_id in semantic_scores else None),
-                'reason': reason})
-            if len(rows) >= max(1, int(limit)):
-                break
-        return {'query_text': str(request_text or '')[:200],
-            'ranking': str(coverage.get('ranking') or ''), 'status': str(coverage.get('status') or ''),
-            'reason': str(coverage.get('reason') or ''),
-            'semantic': (dict(thought) if isinstance(thought, Mapping) else {}),
-            'counts': {'scanned_topics': int(coverage.get('scanned_topics') or 0),
-                'authorized_topics': int(coverage.get('authorized_topics') or 0),
-                'injected': len(injected)},
-            'candidates': rows}
-
-    async def query_topic_candidates(
-        self, state: WorldState, *, session_id: str = "", limit: int | None = None,
-        usage: str = "introduce", request_evidence: Any = None,
-        request_text: str = "", request_event_id: str = "",
-        max_rows: int = 1000, max_seconds: float = 0.25, max_sources: int = 8000,
-        reference_gate: bool = False, min_importance: float | None = None,
-    ) -> dict[str, Any]:
-        """这一轮能拿出来的谈资候选（纯查询，不写库、不发消息）。
-
-        ``reference_gate``（T8-3）：给 ``usage='reference'`` 加**硬前置**——没有语义
-        分数、或者最高相似度低于 :data:`core.topic_policy.REFERENCE_MIN_SIMILARITY`、
-        或者重要度低于 :data:`core.topic_policy.REFERENCE_MIN_IMPORTANCE` 时这一轮
-        一条 reference 都不给。**禁止降级**成按时间/权重硬塞：宁可这一轮不提旧事，
-        也不让她把八竿子打不着的事硬贴到对方这句话上。默认关，老调用点行为不变。
-
-        ``min_importance``：主动分支的门槛覆盖（``None`` = 走配置）。``topic_hint``
-        的"顺口提一句"用它把门槛放软（那不是"外发"，只是给个由头）。
-        """
-        from .topic_policy import PolicyTarget, authorize, reference_ok, talk_source_ok
-        from .topic_question_evidence import question_evidence
-        from .experience import CandidateScore, ShareDecision
-        import math
-        if (isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows <= 0
-                or isinstance(max_sources, bool) or not isinstance(max_sources, int) or max_sources <= 0
-                or isinstance(max_seconds, bool) or not math.isfinite(float(max_seconds)) or max_seconds <= 0):
-            raise ValueError('candidate budgets must be positive and finite')
-        query_now, started = self._now(), time.monotonic()
-        coverage = {'status': 'disabled', 'reason': 'disabled', 'scanned_topics': 0,
-            'scanned_pages': 0, 'scanned_sources': 0, 'authorized_topics': 0, 'query_now': query_now,
-            'next_cursor': '', 'ranking': 'neutral', 'consistency': 'dynamic_keyset'}
-        # 轨迹要用的容器得赶在 result 之前就位：谈资关掉、白名单这些早返回也要能算出
-        # recall_trace，闭包里引用还没赋值的名字会直接 NameError。
-        allowed, sources, exposures, examined = {}, {}, {}, {}
-        semantic_scores: dict[str, float] = {}
-        def result(candidates=()):
-            rows = tuple(candidates)
-            detached = copy.deepcopy(coverage)
-            detached['authorization'] = {'status': coverage['status'], 'reason': coverage['reason'],
-                'scanned_topics': coverage['scanned_topics'], 'scanned_sources': coverage['scanned_sources'],
-                'authorized_topics': coverage['authorized_topics']}
-            return {'candidates': rows, 'coverage': detached,
-                'recall_trace': self._topic_recall_trace(request_text, detached, examined, allowed,
-                    semantic_scores, rows)}
-        if not self.topics_enabled():
-            return result()
-        target = str(session_id or state.session_id)
-        scope, cursor = self.topic_scope(target), ''
-        size = max(0, int(limit if limit is not None else self._proactive_limit()))
-        coverage.update(status='complete', reason='exhausted')
-        terms = self.topic_query_terms(request_text)
-        if re.search(r'你.{0,8}(?:梦|做梦)|(?:讲讲|说说|告诉我).{0,8}梦', request_text):
-            # Generic dream evidence requires complete neutral source coverage;
-            # a lexical shortlist cannot establish the globally latest dream.
-            terms = ()
-        metadata = None
-        metadata_index = 0
-        try:
-            if terms and (request_text or usage in {'answer', 'reference'}):
-                metadata = await self.db.call('query_topics_metadata', scope_id=scope, query_terms=terms,
-                    now=query_now, limit=200, max_metadata_rows=20000, timeout_seconds=min(max_seconds, 0.25))
-                coverage.update(ranking='lexical_substring', metadata=dict(metadata['coverage']),
-                    query_terms=list(terms), consistency='metadata_snapshot_authority_rechecked')
-                if metadata['coverage']['status'] != 'complete':
-                    coverage.update(status='partial', reason=metadata['coverage']['reason'])
-            while True:
-                remaining = max(0, int(max_rows)) - coverage['scanned_topics']
-                if not remaining or (coverage['scanned_pages'] and time.monotonic() - started >= max_seconds):
-                    coverage.update(status='partial', reason='row_budget' if not remaining else 'time_budget', next_cursor=cursor)
-                    break
-                if metadata is not None:
-                    ranked = metadata['items'][metadata_index:metadata_index + min(50, remaining)]
-                    if not ranked:
-                        break
-                    snapshot = await self.db.call('get_topic_snapshot', [row['topic_id'] for row in ranked],
-                        scope_id=scope, now=query_now)
-                    topics = []
-                    for row in ranked:
-                        current = snapshot['topics'].get(row['topic_id'])
-                        if current and current.get('version') == row['version'] and current.get('information_revision') == row['information_revision']:
-                            topics.append(Topic.from_row(current))
-                        else:
-                            coverage.update(status='partial', reason='metadata_version_drift')
-                    metadata_index += len(ranked)
-                    page = {'has_more': metadata_index < len(metadata['items']), 'next_cursor': ''}
-                else:
-                    page = await self.db.call('list_topics_page', scope_id=scope, status='available',
-                        now=query_now, limit=min(100, remaining), cursor=cursor)
-                    topics = [Topic.from_row(row) for row in page['items']]
-                source_ids = list(dict.fromkeys(source for topic in topics for source in topic.source_event_ids))
-                if len(set(sources).union(source_ids)) > max_sources:
-                    coverage.update(status='partial', reason='source_budget', next_cursor=cursor)
-                    break
-                page_sources = await self.db.call('get_source_events_by_ids', source_ids, scope_id=scope)
-                page_shares = await self.db.call('shares_for_sources',
-                    list(dict.fromkeys([*source_ids, *[topic.topic_id for topic in topics]])),
-                    scope_id=scope, session_id=target)
-                sources.update(page_sources)
-                coverage['scanned_sources'] = len(sources)
-                for row in page_shares:
-                    exposures[str(row['share_id'])] = row
-                for topic in topics:
-                    examined[topic.topic_id] = topic
-                coverage['scanned_topics'] += len(topics)
-                coverage['scanned_pages'] += 1
-                coverage['authorized_topics'] = len(allowed)
-                cursor = str(page['next_cursor'] or '')
-                if not page['has_more']:
-                    break
-                if metadata is None and (not cursor or not topics):
-                    raise ValueError('candidate pagination failed to advance')
-            # 阶段B1（WP3）：向量语义召回。只做"候选扩充 + 重排"两件事，
-            # 授权照旧逐条复核；整段被 query_total_budget_seconds 夹住，
-            # 任何失败都安静回到上面那套 A 的结果。
-            baseline_ids = set(examined)
-            semantic = await self._semantic_recall_stage(
-                state=state, scope=scope, target=target, query_now=query_now,
-                request_text=request_text, coverage=coverage, started=started,
-                known_ids=baseline_ids, source_budget=max(0, int(max_sources) - len(sources)))
-            recalled_sources: dict[str, Any] = {}
-            recalled_shares: dict[str, Any] = {}
-            recalled_topics: dict[str, Any] = {}
-            recalled_view = sources
-            semantic_scores: dict[str, float] = {}
-            context_limit = min(2, size)
-            if semantic is not None:
-                semantic_scores = semantic['scores']
-                recalled_sources = semantic['sources']
-                recalled_shares = semantic['shares']
-                recalled_topics = semantic['topics']
-                context_limit = max(0, min(int(semantic['context_topic_limit']), size))
-                if recalled_sources and semantic['topics']:
-                    # 召回谈资的证据只喂给它自己：A 的授权看到的世界一个字都没变。
-                    recalled_view = {**sources, **recalled_sources}
-                    recalled_dream = _latest_dream_time(recalled_view, target)
-                    added = 0
-                    for topic_id, topic in semantic['topics'].items():
-                        evidence = question_evidence(
-                            topic, recalled_view, session_id=target, event_id=request_event_id,
-                            text=request_text, now=query_now,
-                            latest_dream_time=recalled_dream) if request_text else request_evidence
-                        if authorize(topic, recalled_view,
-                                     PolicyTarget(scope_id=scope, session_id=target),
-                                     usage, evidence, now=query_now):
-                            allowed[topic_id] = topic
-                            added += 1
-                    coverage['semantic']['added'] = added
-                if semantic_scores:
-                    # 真的用向量分数排过序了才改 ranking；否则 ranking 保持 A 的取值。
-                    coverage['ranking'] = 'semantic_vector'
-                    coverage['authorized_topics'] = len(allowed)
-            latest_dream_time = max((float(row.get('occurred_at') or 0) for row in sources.values()
-                if row.get('origin_session_id') == target and row.get('event_kind') == 'dream'
-                and row.get('reality_kind') == 'fiction'), default=0.0) if coverage['status'] == 'complete' and metadata is None else 0.0
-            for topic in examined.values():
-                evidence = question_evidence(topic, sources, session_id=target, event_id=request_event_id,
-                    text=request_text, now=query_now, latest_dream_time=latest_dream_time) if request_text else request_evidence
-                if authorize(topic, sources, PolicyTarget(scope_id=scope, session_id=target), usage, evidence, now=query_now):
-                    allowed[topic.topic_id] = topic
-            coverage['authorized_topics'] = len(allowed)
-            if usage in {'answer', 'reference'}:
-                if reference_gate and usage == 'reference':
-                    # T8-3 硬前置：没有语义分 = 不知道这件事跟对方这句话有没有关系，
-                    # 这一轮就不许提旧事，更不许按时间/权重硬塞一条进来。
-                    if not semantic_scores:
-                        coverage['reference'] = {'status': 'blocked', 'reason': 'no_semantic'}
-                        return result()
-                    gated = [
-                        topic for topic in allowed.values()
-                        # T8-2 来源白名单：梦和手动条目不是"她经历过的谈资"。
-                        # 只有真的被明确问到（``reference_gate`` 不来的 answer 路径）才另说。
-                        if talk_source_ok(topic.source_kind)
-                        and reference_ok(topic.importance, semantic_scores.get(topic.topic_id, 0.0))
-                    ]
-                    if not gated:
-                        coverage['reference'] = {'status': 'blocked', 'reason': 'below_threshold'}
-                        return result()
-                    gated.sort(key=lambda topic: (
-                        -semantic_scores.get(topic.topic_id, 0.0),
-                        -_semantic_number(topic.importance), -_semantic_number(topic.updated_at),
-                        topic.topic_id))
-                    # 每轮最多 1 条 reference：旧事是接话的钩子，不是清单。
-                    return result(Candidate(topic, ShareDecision(True, usage, topic.information_revision,
-                        topic.topic_id, '权威许可应答'),
-                        CandidateScore(total=semantic_scores.get(topic.topic_id, 0.0)))
-                        for topic in gated[:1])
-                if not semantic_scores:
-                    # 语义没参与排序：与 A 逐字节相同（同样的切片、同样的顺序）。
-                    return result(Candidate(topic, ShareDecision(True, usage, topic.information_revision,
-                        topic.topic_id, '权威许可应答'), CandidateScore()) for topic in list(allowed.values())[:min(2, size)])
-                # 重排口径（§10.6）：语义分降序 → 词法命中的在前 → 重要度/更新时间 → topic_id。
-                # 末位带 topic_id 是为了同分稳定（两轮之间不会换位置）。
-                reordered = sorted(allowed.values(), key=lambda topic: (
-                    -semantic_scores.get(topic.topic_id, 0.0),
-                    0 if topic.topic_id in baseline_ids else 1,
-                    -_semantic_number(topic.importance), -_semantic_number(topic.updated_at),
-                    topic.topic_id))
-                return result(Candidate(topic, ShareDecision(True, usage, topic.information_revision,
-                    topic.topic_id, '权威许可应答'), CandidateScore()) for topic in reordered[:context_limit])
-            # T8-2 每日外发上限：今天主动说过的条数到顶了，这一轮一件都不给她。
-            # 只数主动用途（introduce/progress/outcome）；问到才说的不算"外发"。
-            daily_limit = self._topic_daily_share_limit()
-            if daily_limit > 0 and await self.shared_today(now=query_now) >= daily_limit:
-                self._log("debug", f"谈资今日外发已到上限（{daily_limit} 条），这一轮不提")
-                return result()
-            pool = TopicPool(lambda: query_now)
-            # T8-2 来源白名单：主动提只说 event / chat / activity（梦、手动条目不算谈资）。
-            pool.load_snapshot([topic.to_row() for topic in allowed.values()
-                if talk_source_ok(topic.source_kind)])
-            # 召回谈资的 share 行并进"说过没有"的账本；没有召回时就是原来那个 dict
-            # （`is exposures`），行为与 A 完全相同。
-            pool_exposures = {**exposures, **recalled_shares} if recalled_shares else exposures
-            def topic_shares(topic_id):
-                topic = allowed[topic_id]
-                identities, rows = set(), []
-                ids = {*topic.source_event_ids, topic.topic_id}
-                for row in pool_exposures.values():
-                    from .experience import PROACTIVE_ACTS
-                    if row.get('source_id') not in ids or row.get('communicative_act') not in PROACTIVE_ACTS:
-                        continue
-                    key = (row.get('operation_id') or row['share_id'], row.get('session_id'),
-                        row.get('information_revision'), row.get('communicative_act'))
-                    if key not in identities:
-                        identities.add(key)
-                        rows.append(row)
-                return rows
-            # 主动路径的语义加分走"默认关闭"的加法钩子：没有语义分时
-            # `score_bonus_for=None` / 权重 0，:meth:`TopicPool.select_proactive`
-            # 走今天那条分支，排序与 A 逐字节相同。
-            semantic_bonus = (
-                (lambda topic: semantic_scores.get(topic.topic_id, 0.0)) if semantic_scores else None)
-            return result(pool.select_proactive(session_id=target, scope_id=scope, now=query_now,
-                limit=size, shares_for=topic_shares,
-                authorization_for=lambda topic: authorize(topic,
-                    recalled_view if topic.topic_id in recalled_topics else sources,
-                    PolicyTarget(scope_id=scope, session_id=target), usage, request_evidence, now=query_now),
-                person_id=self._session_speaker_id(state, target),
-                min_importance=(self._proactive_min_importance() if min_importance is None
-                                else max(0.0, float(min_importance))),
-                score_bonus_for=semantic_bonus,
-                score_bonus_weight=SEMANTIC_SCORE_BONUS_WEIGHT if semantic_scores else 0.0))
-        except Exception as exc:
-            coverage.update(status='unavailable', reason='db_error', next_cursor='')
-            self._log_throttled('warning', 'topics:authoritative', f'谈资权威查询失败，停止本轮候选：{exc}')
-            return result()
-
-    async def _note_topic_recall(self, session_id: str, usage: str, phase_id: str,
-                                 query: Any) -> None:
-        """把这一次召回的轨迹落到 kv，编辑器「最近召回」读它（每会话最多留 5 条）。
-
-        纯观测：读不出、写不进、形状不对都只记一条限频日志，**绝不影响**这一轮的回复；
-        ``session_id`` 空的时候连一次 IO 都不发。
-        """
-
-        target = str(session_id or '')
-        if not target:
-            return
-        try:
-            trace = query.get('recall_trace') if isinstance(query, Mapping) else None
-            if not isinstance(trace, Mapping):
-                return
-            key = f'topic-recall:{target}'
-            stored = await self.db.call('kv_get', key)
-            records = stored.get('records') if isinstance(stored, Mapping) else None
-            if not isinstance(records, list):
-                records = []
-            # 只留字典：老记录里的坏值不该被原样带回去（界面照着 records 画）
-            records = [item for item in records if isinstance(item, Mapping)]
-            now = self._now()
-            record = {'at': now, 'usage': str(usage or ''), 'phase_id': str(phase_id or ''), **trace}
-            await self.db.call('kv_set', key, {'session_id': target, 'updated_at': now,
-                'records': [record, *records][:5]})
-        except Exception as exc:
-            self._log_throttled('warning', 'topics:recall-trace', f'谈资召回轨迹写不进去：{exc}')
-
-    # ------------------------------------------------------------------
-    # 阶段B1（WP3）：索引队列的写入侧（召回侧见 :meth:`_semantic_recall_stage`）
-    # ------------------------------------------------------------------
-
-    async def _enqueue_topic_index(self, topic: Topic, *, scope: str, facts: Any = ()) -> int:
-        """把一条谈资幂等登记进索引队列，返回新入队条数。
-
-        写入是 :class:`TopicIndexQueue` 的事，引擎只负责"登记的时候说一声"：
-        没注入队列就是 0；出任何问题都只记限频日志，**绝不影响谈资登记本身**。
-        """
-
-        queue = self.topic_index_queue
-        if queue is None:
-            return 0
-        try:
-            rows = [{
-                'topic_id': str(topic.topic_id),
-                'information_revision': int(topic.information_revision or 1),
-                'summary': str(topic.summary or ''),
-                'facts': [str(item) for item in (facts or ())],
-                'scope_id': str(scope or topic.scope_id or ''),
-            }]
-            return int(await queue.enqueue(rows) or 0)
-        except Exception as exc:
-            self._log_throttled('warning', 'topics:index', f'谈资索引入队失败：{exc}')
-            return 0
-
-    @staticmethod
-    def _topic_index_facts(topic: Topic) -> list[str]:
-        """从谈资细节里取关键事实（``details['facts']``；没有 / 形状不对就是空表）。
-
-        索引文本（``core.embedding_index.index_text``）只吃"摘要 + 事实"，事实就存在
-        ``details`` 里（素材登记那条路写在 ``merged['facts']``）。**只读不改写**：这里
-        不做排序、不补摘要，配方是索引模块的事。
-        """
-
-        details = getattr(topic, 'details', None)
-        if not isinstance(details, Mapping):
-            return []
-        raw = details.get('facts')
-        if isinstance(raw, str):
-            raw = [raw]
-        if not isinstance(raw, (list, tuple)):
-            return []
-        return [str(item) for item in raw if str(item or '').strip()]
-
-    @classmethod
-    def _topic_index_parts(cls, topic: Topic) -> tuple[str, tuple[str, ...]]:
-        """这条谈资当前的索引文本原料 ``(summary, facts)``。
-
-        "索引文本改没改"就是拿它比出来的：``information_revision`` 不动（``update_topic``
-        的既定语义）时，它是判断要不要重算向量的**唯一**依据。
-        """
-
-        return str(getattr(topic, 'summary', '') or ''), tuple(cls._topic_index_facts(topic))
-
-    @classmethod
-    def _topic_index_rows(cls, topic: Topic) -> list[dict[str, Any]]:
-        """一条谈资 → 索引作业原料（形状与 ``TopicIndexQueue.enqueue`` / ``refresh`` 对齐）。"""
-
-        summary, facts = cls._topic_index_parts(topic)
-        return [{
-            'topic_id': str(topic.topic_id),
-            'information_revision': int(topic.information_revision or 1),
-            'summary': summary,
-            'facts': list(facts),
-            'scope_id': str(topic.scope_id or ''),
-        }]
-
-    async def _refresh_topic_index(self, topic: Topic) -> int:
-        """让一条"索引文本已经改了"的谈资重算向量（``update_topic`` 的收尾）。
-
-        与 :meth:`_enqueue_topic_index` 的区别只有队列那一侧走 ``refresh``：先把旧文本的
-        队列行与过期版本的向量行清掉，再按新文本重新登记。**为什么非要有这一条**见
-        ``core.embedding_index.TopicIndexQueue.refresh`` 的 docstring：改 summary 不动
-        ``information_revision``，光靠 ``enqueue`` 的幂等分支永远拉不起旧行。
-
-        没注入队列 / 未配置就是 0（判断在队列那边，这里一次宿主调用都不发）；出任何问题只
-        记限频日志，**绝不影响谈资编辑本身**。
-        """
-
-        queue = self.topic_index_queue
-        if queue is None:
-            return 0
-        try:
-            return int(await queue.refresh(self._topic_index_rows(topic)) or 0)
-        except Exception as exc:
-            self._log_throttled('warning', 'topics:index', f'谈资索引重算失败：{exc}')
-            return 0
-
-    async def _drive_topic_index(self) -> dict[str, Any] | None:
-        """驱动一批索引作业（由 :meth:`tick` 调用）；未配置 = 什么都不做。"""
-
-        queue, runtime = self.topic_index_queue, self.embedding_runtime
-        if queue is None or runtime is None:
-            return None
-        try:
-            if not getattr(queue, 'configured', False):
-                return None
-        except Exception:
-            return None
-        retrieval = self._retrieval_config()
-        batch_size = self._retrieval_int(retrieval, 'index_batch_size', 16, low=1, high=200)
-        budget_seconds = self._retrieval_seconds(retrieval, 'index_batch_seconds', 30.0,
-                                                 low=0.5, high=600.0)
-        # 后台批量的单次超时**不能**沿用召回路径那个（0.8 秒）：云端一次调用 3.5~4.3 秒，
-        # 沿用会让每一批都 provider_timeout，队列里的谈资永远出不来向量（真机踩过）
-        timeout_seconds = self._retrieval_seconds(
-            retrieval, 'index_request_timeout_seconds',
-            _SEMANTIC_DEFAULT_INDEX_REQUEST_TIMEOUT_SECONDS, low=1.0, high=600.0)
-        try:
-            return await queue.run_batch(runtime, batch_size=batch_size,
-                                         timeout_seconds=timeout_seconds,
-                                         budget_seconds=budget_seconds)
-        except Exception as exc:
-            self._log_throttled('warning', 'topics:index', f'谈资索引批量失败：{exc}')
-            return None
-
-    # ------------------------------------------------------------------
-    # A6：配置整理队列（A4）的驱动与回写
-    # ------------------------------------------------------------------
-    #
-    # A4 的 ``ConfigIndexQueue`` **自己不起定时器**（它的设计如此），所以"谁开动它"
-    # 必须有人负责——就是这里的 :meth:`_drive_config_index`，由 :meth:`tick` 每拍调用。
-    #
-    # 与谈资索引那条的三个不同点（都是有意的）：
-    #
-    # 1. **小步**：一拍最多几条、几秒（``CONFIG_INDEX_*`` 常量），因为这一拍后面还有
-    #    投递与内存整理，不能把 60 秒的默认预算整个花在这里；
-    # 2. **未配置 = 一次库调用都不发**：没有可用的整理模型（``consolidate_llm``）时
-    #    直接跳过——不能先去库里认领一批作业、再发现根本没有模型可调；
-    # 3. **回写只走 A3 的写入口**（``merge_derived`` / ``apply_derived``）：人工锁住的
-    #    字段不许被覆盖，冲突要留在账上（调试输出读得到）。
 
     CONFIG_INDEX_KIND = "action_discovery"
-    """队列行的 type 列（与插件侧 A5 保存入口用的是同一个 kind）。"""
 
     CONFIG_INDEX_TICK_BUDGET_SECONDS = 8.0
-    """单拍最多花在"认领 + 生成 + 回写"上的墙钟秒数（外层兜底）。"""
 
     CONFIG_INDEX_BATCH_SIZE = 2
-    """一拍最多认领几行（小步走：整理是后台活，抢的是 tick 的时延）。"""
 
     CONFIG_INDEX_TIMEOUT_SECONDS = 20.0
-    """单次整理请求的超时（秒）：云端一次调用几秒，给足余量。"""
 
     AUTO_TIDY_SLEEP_SECONDS = 300.0
-    """她睡着时多久扫一次"哪些动作还缺简述"（用户 m29086：睡眠期间自动整理）。"""
 
     AUTO_TIDY_AWAKE_SECONDS = 3600.0
-    """醒着时多久扫一次。睡眠那档更勤：醒来之前把清单整理好，白天不用再花这笔钱。"""
 
     AUTO_TIDY_MAX_PER_PASS = 8
-    """一次最多排几个。整理走后台队列（一拍两条），排太多只会让队列变长、看不出进度。"""
-
-    def _config_index_queue_or_none(self) -> ConfigIndexQueue | None:
-        """拿到整理队列（注入的优先，否则懒建一个）；**没有可用模型就回 ``None``**。
-
-        返回 ``None`` 的三条判据（都在**任何库调用之前**）：
-
-        1. 没有可用的整理模型（``consolidate_llm is None``）——这是"队列未配置"；
-        2. 队列里没有 ``action_discovery`` 的处理器，或者它的两件回调没接上
-           （``ready()`` 为假）；
-        3. 懒建本身失败（库对象形状不对之类）。
-
-        注入优先的理由：插件（``main.py``，A5）那边已经有一个同 kind 的队列，同一个
-        库上跑两个处理器会让"谁在跑这一批"说不清。本模块只在**没有注入**时自己建一个
-        （离线测试与"插件忘了接线"两种情形都能跑）。
-        """
-
-        try:
-            if self.consolidate_llm is None:
-                return None
-        except Exception:
-            return None
-        queue = self.config_index_queue
-        if queue is None:
-            queue = self._config_index_queue_built
-            if queue is None:
-                try:
-                    queue = ConfigIndexQueue(
-                        self.db,
-                        handlers=[self._config_index_handler()],
-                        owner="engine",
-                        batch_size=self.CONFIG_INDEX_BATCH_SIZE,
-                        timeout_seconds=self.CONFIG_INDEX_TIMEOUT_SECONDS,
-                        budget_seconds=self.CONFIG_INDEX_TICK_BUDGET_SECONDS,
-                    )
-                except Exception as exc:
-                    self._log_throttled(
-                        "debug", "config-index:build", f"整理队列建不出来：{exc}"
-                    )
-                    return None
-                self._config_index_queue_built = queue
-        try:
-            handler = getattr(queue, "handlers", {}).get(self.CONFIG_INDEX_KIND)
-            if handler is None:
-                queue.register(self._config_index_handler())
-                handler = getattr(queue, "handlers", {}).get(self.CONFIG_INDEX_KIND)
-            if handler is None or not handler.ready():
-                return None
-        except Exception:
-            return None
-        return queue
-
-    def _config_index_handler(self) -> ConfigIndexHandler:
-        """``action_discovery`` 处理器：指纹、输入、生成、人工锁全在这处**声明**。
-
-        ``model_slot`` 固定 ``"consolidate"``：A 流的口径是**不新增供应商配置项**
-        （设计 §11.4），整理用的是既有的打杂 / 睡眠整理模型。
-        """
-
-        return ConfigIndexHandler(
-            kind=self.CONFIG_INDEX_KIND,
-            input_fields=tuple(DISCOVERY_INPUT_FIELDS),
-            allowed_fields=tuple(DISCOVERY_ALLOWED_FIELDS),
-            generator_version=str(DISCOVERY_GENERATOR_VERSION),
-            model_slot="consolidate",
-            build_input=self._config_index_input,
-            generate=self._generate_action_discovery,
-            parse_result=self._parse_action_discovery,
-            current_fingerprint=self._config_index_fingerprint,
-            locked_fields=self._config_index_locked_fields,
-        )
-
-    def config_index_target(self, target_id: Any) -> Any:
-        """把队列行的 ``target_id`` 还原成**当前世界**里的动作定义（认不出回 ``None``）。
-
-        队列行的目标是**裸动作 id**（A5 保存入口就是这么写的），也允许是 A2 的完整
-        身份文本（``core::say`` / ``ext:某扩展::hug``）——本模块自己入队时用后者，
-        插件那边用前者，两种都要认。
-        """
-
-        key = str(target_id or "").strip()
-        if not key:
-            return None
-        if "::" in key:
-            _, _, key = key.rpartition("::")
-        if not key:
-            return None
-        try:
-            definition = self.world.action_map().get(key)
-        except Exception:
-            return None
-        if definition is None or not bool(getattr(definition, "enabled", True)):
-            return None
-        return definition
-
-    def _config_index_payload(self, target_id: str) -> dict[str, Any] | None:
-        """这条动作的**原始配置 dict**（入队与处理两侧必须同源，否则每一条都会过期）。
-
-        为什么非要原始 dict、不能拿 ``ActionDef.model_dump()``：输入指纹只收**在载荷里
-        出现过的**白名单字段（``action_discovery.pick_input_fields`` 的口径）。原始配置
-        里没写 ``tool_names`` 的动作，dump 出来会多一个 ``tool_names: []`` —— 同一份配置
-        两边的指纹就**必然不同**，于是每一行作业在"重算指纹"那一步被判 ``stale``，
-        后台整理永远出不来结果（离线联调时真踩到了）。入队侧（A5 的保存入口）用的是
-        原始 dict，所以这里也必须用原始 dict。
-
-        顺序：world.json 里的那条 → 扩展宿主注册的那条（扩展动作不进 world.json）
-        → 兜底用校验后的 dump（形状可能对不上，宁可让它过期也不误写）。
-
-        目标已经不在 / 停用了回 ``None``（队列据此把作业作废，**不调模型**）。
-        """
-
-        definition = self.config_index_target(target_id)
-        if definition is None:
-            return None
-        key = str(target_id or "").strip()
-        if "::" in key:
-            _, _, key = key.rpartition("::")
-        try:
-            for item in list((self.store.raw_world() or {}).get("actions") or ()):
-                if isinstance(item, dict) and str(item.get("id") or "") == key:
-                    return dict(item)
-        except Exception:
-            pass
-        try:
-            host = getattr(self, "extensions", None)
-            for item in list((host.actions() if host is not None else []) or ()):
-                if isinstance(item, dict) and str(item.get("id") or "") == key:
-                    return dict(item)
-        except Exception:
-            pass
-        try:
-            dumped = definition.model_dump(mode="json")
-        except Exception:
-            return None
-        return dumped if isinstance(dumped, dict) else None
-
-    def _config_index_input(self, target_id: str) -> dict[str, Any] | None:
-        """:meth:`_config_index_payload` 的队列入口（语义一致，名字对齐 ``build_input``）。"""
-
-        return self._config_index_payload(target_id)
-
-    def _config_index_fingerprint(self, target_id: str) -> str:
-        """这条动作现在的权威输入指纹（排队期间又改过 → 队列把迟到结果丢掉）。
-
-        **必须用与 :meth:`_config_index_payload` 同一份载荷算**：拿校验后的
-        ``ActionDef`` 去算会多出几个默认字段，于是与队列行里那个指纹永远对不上，
-        每一行都会被判过期（同一个坑的第二处，见前一个方法的 docstring）。
-        """
-
-        payload = self._config_index_payload(target_id)
-        if not payload:
-            return ""
-        try:
-            return str(discovery_input_hash(payload) or "")
-        except Exception:
-            return ""
-
-    def _config_index_locked_fields(self, target_id: str) -> tuple[str, ...]:
-        """人工锁住的字段（交给队列**早点扣掉**，不必等落配置才发现写不进去）。"""
-
-        definition = self.config_index_target(target_id)
-        if definition is None:
-            return ()
-        picked: list[str] = []
-        for field in DISCOVERY_LOCKABLE_FIELDS:
-            try:
-                if discovery_field_locked(definition, field):
-                    picked.append(str(field))
-            except Exception:
-                continue
-        return tuple(picked)
-
-    async def _generate_action_discovery(
-        self, payload: dict[str, Any], *, kind: str, target_id: str, model_slot: str
-    ) -> dict[str, Any] | None:
-        """调整理模型写简述（**不新增供应商**：复用 ``consolidate_llm`` 那个槽位）。
-
-        坏输出（空回复、不是 JSON、字段全越权）一律回 ``None`` → 队列按"一次失败"记账
-        并退避重试；**绝不抛**（队列自己也有兜底，这里再兜一层是为了让失败原因更具体）。
-        """
-
-        channel = self.consolidate_llm
-        if channel is None:
-            return None
-        try:
-            system, prompt = self._action_discovery_prompt(payload)
-        except Exception:
-            return None
-        try:
-            reply = await channel.generate(
-                session_id="",
-                system_prompt=system,
-                prompt=prompt,
-                temperature=0.4,
-            )
-        except Exception as exc:
-            self._log("debug", f"动作说明整理调用失败：{exc}")
-            return None
-        text = str(getattr(reply, "text", "") or "")
-        if not getattr(reply, "ok", False) or not text.strip():
-            return None
-        return self._parse_action_discovery(text)
-
-    @staticmethod
-    def _action_discovery_prompt(payload: dict[str, Any]) -> tuple[str, str]:
-        """给整理模型的两段话（纯字符串；只含白名单字段，**绝不含密钥**）。
-
-        代码先把**硬约束**（地点 / 工具 / 指令 / 时长 / 状态槽…）算出来交给它，模型
-        只负责写成人话——不许它自己发明限制，也不许它改写权威条件（设计 §4/§6）。
-        """
-
-        body = payload if isinstance(payload, dict) else {}
-        constraints: list[str] = []
-        try:
-            constraints = list(discovery_system_constraints(body) or ())
-        except Exception:
-            constraints = []
-        system = (
-            "你在给一个虚拟世界角色的动作清单写简述。只输出一个 JSON 对象，不要解释。\n"
-            "字段：summary（一句话，不超过 40 字，说明这个动作是做什么的）、"
-            "when_to_use（什么时候用得上，一句话）、"
-            "key_constraints（字符串数组，最多 3 条，只能把给定的硬约束写成人话）、"
-            "tags（字符串数组，最多 4 个短词）、"
-            "detail_policy（只能是 auto / always / on_demand 三选一）。\n"
-            "禁止编造硬约束里没有的限制；不许把限制写反；拿不准就少写。"
-        )
-        lines = [
-            f"动作 id：{body.get('id') or ''}",
-            f"名字：{body.get('name') or ''}",
-        ]
-        desc = " ".join(str(body.get("description") or "").split())
-        if desc:
-            lines.append(f"完整说明：{desc[:600]}")
-        if constraints:
-            lines.append("硬约束（只能照这些写，不能加别的）：" + "；".join(constraints[:8]))
-        others = {
-            key: body.get(key)
-            for key in ("category", "llm_level", "scope", "target_type", "duration")
-            if body.get(key) not in (None, "", [], {})
-        }
-        if others:
-            lines.append("其它字段：" + json.dumps(others, ensure_ascii=False))
-        return system, "\n".join(lines)
-
-    @staticmethod
-    def _parse_action_discovery(text: Any) -> dict[str, Any] | None:
-        """模型原话（或已经解析好的 dict）→ 派生字段 dict（只留允许回写的键）。
-
-        为什么两种输入都要认：``ConfigIndexQueue`` 在 ``generate`` 返回之后**无条件**
-        再调一次 ``parse_result``（那是给"模型原话"留的钩子）。于是 ``generate`` 已经
-        返回 dict 时，这里再把它 ``str()`` 一遍就会去解析一段 Python repr（单引号），
-        解析失败 → 结果被当成空的 → 队列记一次 ``empty_result``（联调时真踩到）。
-        所以 dict 直接过滤键，字符串才走 JSON 解析。
-
-        越权字段（``description`` / ``template`` / 任何管理元数据）在这里就被丢掉，
-        再由队列的 :func:`filter_allowed_fields` 把第二道关；**空结果回 ``None``**
-        （那是"这次没写出来"，该算一次失败，而不是静默落一条空结果）。
-        """
-
-        if isinstance(text, Mapping):
-            picked = {
-                str(key): value
-                for key, value in text.items()
-                if str(key) in DISCOVERY_ALLOWED_FIELDS
-            }
-            return picked or None
-        raw = str(text or "").strip()
-        if not raw:
-            return None
-        try:
-            parsed = extract_json_object(raw)
-        except Exception:
-            parsed = None
-        if not isinstance(parsed, dict):
-            return None
-        picked = {
-            str(key): value
-            for key, value in parsed.items()
-            if str(key) in DISCOVERY_ALLOWED_FIELDS
-        }
-        return picked or None
-
-    async def _apply_config_index_result(self, row: Any) -> bool:
-        """把一条 ``ready`` 的整理结果落进世界配置（``apply_ready`` 的回调）。
-
-        三条硬要求：
-
-        1. **只走 A3 的写入口**（``apply_derived``）：它按白名单回写、**人工锁住的字段
-           一个字都不动**，冲突在 :class:`DiscoveryWriteResult` 里如实回报；
-        2. **写盘走既有的原子写**（``ConfigStore.save_world``），不自己拼 JSON；派生
-           信息不是用户数据，所以**不留历史快照**（``snapshot=False``）——否则后台每
-           整理几条就吃掉一个历史位；
-        3. **回写目标必须还在**：行还在、动作被删了就当"没什么可落的"（回 ``True``
-           让它翻成 done，免得同一行每拍重试到永远）。
-
-        任何异常都只记日志并回 ``False``（这一行留到下一拍再试），**绝不抛**给 tick。
-        """
-
-        if not isinstance(row, Mapping):
-            return False
-        if str(row.get("kind") or "") != self.CONFIG_INDEX_KIND:
-            return False
-        target_id = str(row.get("target_id") or "")
-        try:
-            payload = json.loads(str(row.get("result_json") or "{}"))
-        except Exception:
-            payload = {}
-        if not isinstance(payload, dict) or not payload:
-            return True
-        try:
-            raw = self.store.raw_world()
-        except Exception as exc:
-            self._log("debug", f"动作说明回写：世界配置读不出来（{exc}）")
-            return False
-        items = raw.get("actions")
-        if not isinstance(items, list):
-            return True
-        wanted = target_id
-        if "::" in wanted:
-            _, _, wanted = wanted.rpartition("::")
-        target = None
-        for item in items:
-            if isinstance(item, dict) and str(item.get("id") or "") == wanted:
-                target = item
-                break
-        if target is None:
-            # 动作已经被删掉了：没什么可落的，别让这一行永远卡在 ready（每拍重试）
-            self._log(
-                "debug", f"动作说明回写：动作「{wanted}」已经不在了，这一条跳过"
-            )
-            return True
-        # **副作用之前先核对这条结果还配不配用**（`apply_ready` 是先调再用库确认的，
-        # 所以"排队 → 认领 → 落配置"中间用户改了动作时，必须在这里挡住）：
-        # 用与队列行**同源**的原始 dict 指纹比，对不上就是这个结果已经过期——
-        # 丢掉它、让新的那条作业去写；绝不能让旧简述顶上新定义（还会被盖上"当前"的戳）。
-        job_hash = str(row.get("input_hash") or "")
-        try:
-            current_hash = self._config_index_fingerprint(wanted)
-        except Exception:
-            current_hash = ""
-        if job_hash and current_hash and job_hash != current_hash:
-            self._log(
-                "debug",
-                f"动作说明回写：动作「{wanted}」在排队期间改过（{job_hash[:8]} → "
-                f"{current_hash[:8]}），这条结果丢弃",
-            )
-            return True
-        try:
-            written = apply_action_discovery(
-                target,
-                payload,
-                # ⚠️ 这里刻意**不直接用**队列行里的指纹：队列那一侧的指纹是拿**原始配置
-                # dict** 算的（入队侧与处理侧必须同源，见 `_config_index_payload`），
-                # 而 ``discovery.input_hash`` 是 A3 的"出处"字段——`build_view` /
-                # `needs_refresh` 读它时手里是**校验后的 ActionDef**，算出来是另一个值。
-                # 两个形状对不上，写进去的简述会被视图判成"已过期"，索引里永远只显示
-                # "简述需要展开"（离线联调实测踩到）。所以落盘这一侧按 A3 的口径算。
-                input_hash=self._discovery_view_hash(wanted)
-                or str(row.get("input_hash") or ""),
-                source_revision=str(row.get("source_revision") or ""),
-                generator_version=str(DISCOVERY_GENERATOR_VERSION),
-                now=self._now(),
-            )
-        except Exception as exc:
-            self._log("debug", f"动作说明合并失败（{wanted}）：{exc}")
-            return False
-        for line in written.conflicts:
-            self._log("debug", f"动作说明整理冲突（{wanted}）：{line}")
-        if not written.applied or not written.written:
-            # 字段全被人工锁住 / 值洗不出来：没有变化就不写盘（别制造无意义的写）
-            if payload and not written.written:
-                self._log(
-                    "debug",
-                    f"动作说明没有可写的字段（{wanted}）："
-                    f"人工锁 {list(written.skipped_locked)}，被拒 {list(written.rejected)}",
-                )
-            return False
-        try:
-            self.store.save_world(raw, snapshot=False, reason="后台整理动作说明")
-        except Exception as exc:
-            self._log("debug", f"动作说明落盘失败（{wanted}）：{exc}")
-            return False
-        self._log(
-            "debug",
-            f"动作说明已更新（{wanted}）：{len(written.written)} 个字段 "
-            f"({'、'.join(written.written)})",
-        )
-        return True
-
-    def _discovery_view_hash(self, action_id: Any) -> str:
-        """A3 读那一侧会算出来的输入指纹（拿**校验后的定义**算；认不出回空串）。
-
-        为什么要单独一个方法：同一个动作有两种载荷形状——**原始配置 dict**（world.json
-        里那一份，队列指纹用它）与**校验后的 ``ActionDef``**（A3 的视图用 ``model_dump``
-        那一份）。``pick_input_fields`` 只收"载荷里出现过的字段"，于是两个形状算出来的
-        指纹**必然不同**。落盘给人看的 ``discovery.input_hash`` 必须按后者算，否则
-        视图每次都判它过期。
-        """
-
-        key = str(action_id or "").strip()
-        if "::" in key:
-            _, _, key = key.rpartition("::")
-        if not key:
-            return ""
-        try:
-            definition = self.world.action_map().get(key)
-        except Exception:
-            return ""
-        if definition is None:
-            return ""
-        try:
-            return str(discovery_input_hash(definition) or "")
-        except Exception:
-            return ""
-
-    async def _drive_config_index(self) -> dict[str, Any] | None:
-        """驱动一批配置整理作业（由 :meth:`tick` 调用）；未配置 = 一次库调用都不发。
-
-        流程：**重启恢复一次**（``recover``）→ 认领并生成一批 → 把 ``ready`` 的结果
-        落进配置 → 有变化就重新加载配置（这样同一拍之后的提示词立刻用上新说明）。
-
-        每一步都只降级：失败写 :attr:`_config_index_debug` 与限频日志，**不影响这一拍**。
-        """
-
-        queue = self._config_index_queue_or_none()
-        if queue is None:
-            return None
-        outcome: dict[str, Any] = {"kind": self.CONFIG_INDEX_KIND}
-        if not self._config_index_recovered:
-            self._config_index_recovered = True
-            try:
-                outcome["recovered"] = int(
-                    await asyncio.wait_for(
-                        queue.recover(force=True, kind=self.CONFIG_INDEX_KIND),
-                        timeout=self.CONFIG_INDEX_TICK_BUDGET_SECONDS,
-                    )
-                    or 0
-                )
-            except Exception as exc:
-                outcome["recovered"] = 0
-                self._log_throttled("debug", "config-index:recover", f"整理队列恢复失败：{exc}")
-        try:
-            batch = await asyncio.wait_for(
-                queue.run_batch(kind=self.CONFIG_INDEX_KIND),
-                timeout=self.CONFIG_INDEX_TICK_BUDGET_SECONDS,
-            )
-        except Exception as exc:
-            self._log_throttled("warning", "config-index:batch", f"整理批量失败：{exc}")
-            self._config_index_debug = {"error": f"整理批量失败：{exc}"}
-            return outcome
-        outcome["batch"] = batch
-        applied: dict[str, Any] = {"applied": 0, "skipped": 0, "failed": 0, "errors": []}
-        try:
-            applied = await asyncio.wait_for(
-                queue.apply_ready(self._apply_config_index_result, kind=self.CONFIG_INDEX_KIND),
-                timeout=self.CONFIG_INDEX_TICK_BUDGET_SECONDS,
-            )
-        except Exception as exc:
-            self._log_throttled("warning", "config-index:apply", f"整理结果落配置失败：{exc}")
-        outcome["applied"] = applied
-        if int(applied.get("applied") or 0) > 0:
-            # 派生信息刚落进世界配置：重新加载一次，让这一拍之后的提示词用上新说明
-            try:
-                self.reload_config()
-            except Exception as exc:
-                self._log_throttled("warning", "config-index:reload", f"整理后热加载失败：{exc}")
-        self._config_index_debug = {
-            "kind": self.CONFIG_INDEX_KIND,
-            "configured": True,
-            "recovered": int(outcome.get("recovered") or 0),
-            "batch": {
-                key: batch.get(key)
-                for key in (
-                    "scanned",
-                    "leased",
-                    "ready",
-                    "stale",
-                    "cancelled",
-                    "failed",
-                    "permanent_failures",
-                    "skipped",
-                    "lease_lost",
-                    "stopped",
-                    "last_error",
-                )
-            }
-            if isinstance(batch, Mapping)
-            else {},
-            "applied": dict(applied) if isinstance(applied, Mapping) else {},
-            "pending": 0,
-            "dropped_fields": list(getattr(queue, "dropped_fields", ()) or ()),
-            "last_error": str(getattr(queue, "last_error", "") or ""),
-            "error": "",
-        }
-        return outcome
-
-    def config_index_debug(self) -> dict[str, Any]:
-        """最近一次整理批次的账（**只读副本**；调试输出 / 页面直接用，绝不抛）。"""
-
-        try:
-            return json.loads(json.dumps(self._config_index_debug or {}, ensure_ascii=False))
-        except Exception:
-            return {}
-
-    # ------------------------------------------------------------------
-    # 动作简述的**自动**整理（用户 m29086：睡眠期间自动整理，整理过就跳过）
-    # ------------------------------------------------------------------
-
-    def actions_needing_tidy(self) -> list[dict[str, Any]]:
-        """哪些**启用的**动作还缺简述（或简述过期了）。纯读，坏输入回空表。
-
-        判据只有一处：``action_discovery.needs_refresh``——和页面上"待整理"那个数字、
-        保存时的入队判据完全相同。**自己另写一套判断**是这类功能最容易出的错：
-        页面说"全整理好了"，后台又觉得有没整理的，来回排。
-        """
-
-        picked: list[dict[str, Any]] = []
-        try:
-            views = dict(self.world.action_map() or {})
-        except Exception:
-            return picked
-        for action_id, view in views.items():
-            if not bool(getattr(view, "enabled", True)):
-                continue
-            try:
-                needs = discovery_needs_refresh(
-                    view, generator_version=DISCOVERY_GENERATOR_VERSION
-                )
-            except Exception:
-                needs = True
-            if not needs:
-                continue
-            try:
-                discovery = str(getattr(discovery_derived(view), "status", "") or "")
-            except Exception:
-                discovery = ""
-            picked.append(
-                {
-                    "id": str(action_id),
-                    "name": str(getattr(view, "name", "") or ""),
-                    "status": discovery or "missing",
-                }
-            )
-        return picked
-
-    async def _any_session_sleeping(self) -> bool:
-        """她这会儿是不是睡着（任一被推进的会话睡着就算）。"""
-
-        for session_id in self.tick_session_ids():
-            try:
-                async with self.session_state(session_id) as state:
-                    if bool(getattr(state, "is_sleeping", False)):
-                        return True
-            except Exception:
-                continue
-        return False
-
-    async def auto_tidy_actions(self, *, now: float = 0.0, force: bool = False) -> dict[str, Any]:
-        """睡着时自动把缺简述的动作排进整理队列；全都整理过就一次模型都不用调。
-
-        为什么放在引擎里、由 ``tick`` 驱动：整理队列只有被驱动才会跑
-        （见 :meth:`_drive_config_index`），而"该整理了"这件事不能指望用户去点按钮。
-        睡眠那档每 5 分钟看一次、醒着每小时看一次——扫描本身是纯内存判断，一分钱不花；
-        真排进队列的只有还缺简述的那几条。
-
-        ``force=True``：立刻扫一次（页面"立即整理一次"、调试命令用）。
-        """
-
-        stamp = float(now or self._now())
-        outcome: dict[str, Any] = {
-            "ok": True,
-            "at": stamp,
-            "sleeping": False,
-            "checked": 0,
-            "missing": 0,
-            "queued": 0,
-            "skipped": "",
-            "note": "",
-        }
-        if not bool(getattr(self, "auto_tidy_enabled", True)):
-            outcome["skipped"] = "off"
-            outcome["note"] = "自动整理被关掉了（只在页面上手动整理）"
-            self._auto_tidy_debug = dict(outcome)
-            return outcome
-        queue = self._config_index_queue_or_none()
-        if queue is None:
-            outcome["skipped"] = "no_model"
-            outcome["note"] = "没有可用的整理模型（没配打杂/睡眠整理模型），自动整理不开工"
-            self._auto_tidy_debug = dict(outcome)
-            return outcome
-        gap = self.AUTO_TIDY_SLEEP_SECONDS
-        if not force and self._auto_tidy_last and stamp - self._auto_tidy_last < gap:
-            outcome["skipped"] = "not_due"
-            return outcome
-        sleeping = await self._any_session_sleeping()
-        outcome["sleeping"] = sleeping
-        gap = self.AUTO_TIDY_SLEEP_SECONDS if sleeping else self.AUTO_TIDY_AWAKE_SECONDS
-        if not force and self._auto_tidy_last and stamp - self._auto_tidy_last < gap:
-            outcome["skipped"] = "not_due"
-            return outcome
-        # 扩展提供的动作写不回源文件（只读）：不排，别白花一次模型钱
-        readonly_ids: set[str] = set()
-        try:
-            host = getattr(self, "extensions", None)
-            for item in list((host.actions() if host is not None else []) or ()):
-                if isinstance(item, dict) and item.get("id"):
-                    readonly_ids.add(str(item["id"]))
-        except Exception:
-            readonly_ids = set()
-        try:
-            raw_ids = {
-                str(item.get("id"))
-                for item in list((self.store.raw_world() or {}).get("actions") or ())
-                if isinstance(item, dict) and item.get("id")
-            }
-        except Exception:
-            raw_ids = set()
-        needing = self.actions_needing_tidy()
-        blocked = [item for item in needing if item["id"] in (readonly_ids - raw_ids)]
-        wanted = [item for item in needing if item["id"] not in (readonly_ids - raw_ids)]
-        self._auto_tidy_last = stamp
-        outcome["checked"] = len(needing)
-        outcome["missing"] = len(wanted)
-        outcome["readonly"] = len(blocked)
-        if not wanted:
-            if blocked:
-                # 扩展提供的动作写不回源文件（整理结果落在派生信息里、重启就没了），
-                # 排进队列只会白花一次模型钱，所以自动整理不碰它们——但要说清，
-                # 别让人以为"还有 25 个没整理好、它怎么不管"。
-                outcome["note"] = (
-                    f"剩下的 {len(blocked)} 个都是扩展提供的动作（源文件写不回去），"
-                    "自动整理不会碰它们"
-                )
-            else:
-                outcome["note"] = "所有动作都有简述了，这一轮什么都不用做"
-            self._auto_tidy_debug = dict(outcome)
-            return outcome
-        for item in wanted[: self.AUTO_TIDY_MAX_PER_PASS]:
-            payload = self._config_index_payload(item["id"])
-            if not payload:
-                continue
-            try:
-                queued = await queue.enqueue(
-                    self.CONFIG_INDEX_KIND,
-                    item["id"],
-                    payload=payload,
-                    source_revision=str(payload.get("source_revision") or ""),
-                )
-            except Exception as exc:
-                self._log_throttled("debug", "auto-tidy:enqueue", f"自动整理入队失败：{exc}")
-                continue
-            if queued:
-                outcome["queued"] = int(outcome["queued"]) + 1
-        if outcome["queued"]:
-            outcome["note"] = (
-                f"排了 {outcome['queued']} 个动作进整理队列"
-                f"（还剩 {max(0, int(outcome['missing']) - int(outcome['queued']))} 个下次再排）"
-            )
-            self._log("debug", f"自动整理动作简述：{outcome['note']}")
-        else:
-            outcome["note"] = f"有 {outcome['missing']} 个动作缺简述，但都已经在队列里了"
-        self._auto_tidy_debug = dict(outcome)
-        return outcome
-
-    def auto_tidy_section(self) -> dict[str, Any]:
-        """自动整理的当前状态（页面读它：什么时候扫的、扫出几条、下次什么时候）。"""
-
-        debug = dict(self._auto_tidy_debug or {})
-        at = float(debug.get("at") or 0.0)
-        sleeping = bool(debug.get("sleeping"))
-        gap = self.AUTO_TIDY_SLEEP_SECONDS if sleeping else self.AUTO_TIDY_AWAKE_SECONDS
-        return {
-            "enabled": bool(getattr(self, "auto_tidy_enabled", True))
-            and self._config_index_queue_or_none() is not None,
-            "sleep_seconds": self.AUTO_TIDY_SLEEP_SECONDS,
-            "awake_seconds": self.AUTO_TIDY_AWAKE_SECONDS,
-            "last_at": at,
-            "last_age": max(0.0, self._now() - at) if at else -1.0,
-            "next_in": max(0.0, at + gap - self._now()) if at else 0.0,
-            "sleeping": sleeping,
-            "checked": int(debug.get("checked") or 0),
-            "missing": int(debug.get("missing") or 0),
-            "readonly": int(debug.get("readonly") or 0),
-            "queued": int(debug.get("queued") or 0),
-            "skipped": str(debug.get("skipped") or ""),
-            "note": str(debug.get("note") or ""),
-        }
-
-    # ------------------------------------------------------------------
-    # 阶段B1（WP3）：向量语义候选召回
-    # ------------------------------------------------------------------
-
-    def _retrieval_config(self) -> Any:
-        """``world.topics.retrieval``（配置对象或原始 dict）；没有就是 ``None``。"""
-
-        return getattr(getattr(self.world, 'topics', None), 'retrieval', None)
-
-    @staticmethod
-    def _retrieval_knob(source: Any, name: str, default: Any) -> Any:
-        """从配置对象/dict 里取一个旋钮；取不到就是 ``default``。"""
-
-        if source is None:
-            return default
-        value = getattr(source, name, None)
-        if value is None and isinstance(source, Mapping):
-            value = source.get(name)
-        return default if value is None else value
-
-    @classmethod
-    def _retrieval_int(cls, source: Any, name: str, default: int, *, low: int = 0,
-                       high: int = 1000) -> int:
-        """取一个整数旋钮并夹到 ``[low, high]``；坏值回默认（配置写错不该炸）。"""
-
-        value = cls._retrieval_knob(source, name, default)
-        if isinstance(value, bool):
-            return default
-        try:
-            number = int(value)
-        except (TypeError, ValueError):
-            return default
-        return max(low, min(high, number))
-
-    @classmethod
-    def _retrieval_seconds(cls, source: Any, name: str, default: float, *,
-                           low: float = _SEMANTIC_QUERY_MIN_BUDGET_SECONDS,
-                           high: float = 60.0) -> float:
-        """取一个秒数旋钮：非正数/NaN/Inf 回默认，其余夹到 ``[low, high]``。"""
-
-        import math
-        value = cls._retrieval_knob(source, name, default)
-        if isinstance(value, bool):
-            return default
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            return default
-        if not math.isfinite(number) or number <= 0:
-            return default
-        return max(low, min(high, number))
-
-    # ================= 周期预热：提前把查询向量算好 =================
-    #
-    # 为什么要它：查询文本只由「最近一句有实义的用户话」决定（见
-    # :func:`core.topic_query.topic_query_text`），所以主动跟话 / 主动计划 /
-    # 「新消息没有实义」的被动回复，要的往往就是几分钟前已经算过的那一句。把那句
-    # 提前换成向量存进内存，回话命中就跳过整条召回路径上**唯一等外部服务**的一步
-    # （真机实测云端一次 3.4~4.3 秒）。
-    #
-    # 三条纪律（改这段之前先读一遍）：
-    #
-    # * **只预热查询向量**——不查谈资、不排序、不授权；回话时的短名单、逐条授权、
-    #   版本复核一步不省（命中只替代 :meth:`_semantic_recall_stage` 的第③步）；
-    # * **只存内存**——查询文本是用户当场说的话，落盘等于把聊天原文留在磁盘上；
-    # * **关掉 / 没配置 / 没有可用文本 / 冷却中，一律什么都不做**，与 A 逐字节相同。
-
-    def _prefetch_settings(self) -> tuple[bool, float, float]:
-        """``(开关, 两次预热最小间隔秒, 查询向量有效期秒)``；坏值一律回默认。"""
-
-        retrieval = self._retrieval_config()
-        enabled = bool(self._retrieval_knob(retrieval, 'prefetch_enabled', True))
-        interval = self._retrieval_seconds(
-            retrieval, 'prefetch_interval_seconds', DEFAULT_PREFETCH_INTERVAL_SECONDS,
-            low=5.0, high=3600.0)
-        ttl = self._retrieval_seconds(
-            retrieval, 'prefetch_ttl_seconds', DEFAULT_PREFETCH_TTL_SECONDS,
-            low=5.0, high=86400.0)
-        return enabled, interval, ttl
-
-    @staticmethod
-    def _semantic_query_turns(items: Any, target: str) -> list[dict[str, str]]:
-        """最近 8 条里属于这个会话、有文本的轮次（由旧到新）。
-
-        与 :meth:`_semantic_recall_stage` **共用同一份规则**：预热算出来的文本必须和
-        回话时算出来的逐字相同，否则缓存键对不上、永远不命中。她的轮次保留 role
-        （`topic_query_text` 只认用户轮次）。
-        """
-
-        turns: list[dict[str, str]] = []
-        for item in list(items or ())[-8:]:
-            if not isinstance(item, Mapping):
-                continue
-            origin = str(item.get('origin') or '')
-            if origin and target and origin != target:
-                continue
-            body = str(item.get('text') or '')
-            if not body.strip():
-                continue
-            turns.append({'role': 'assistant' if item.get('is_self') else 'user', 'text': body})
-        return turns
-
-    @staticmethod
-    def _semantic_query_text(request_text: str, turns: Any) -> str:
-        """这一轮用于向量化的查询文本；坏值一律当没有（安静回退 A）。"""
-
-        from .topic_query import topic_query_text
-        try:
-            return str(topic_query_text(current_user_text=request_text,
-                                        recent_turns=turns) or '').strip()
-        except Exception:
-            return ''
-
-    @staticmethod
-    def _semantic_cache_key(text: str, *, provider_id: str, fingerprint: str) -> str:
-        """查询文本 → 缓存键（含配方版本与 provider / 空间指纹）；坏值回空串。"""
-
-        from .topic_query import query_cache_key
-        try:
-            return str(query_cache_key(text, provider_id=provider_id,
-                                       space_fingerprint=fingerprint) or '')
-        except Exception:
-            return ''
-
-    # ------------------------------------------------------------------
-    # 记忆的语义通道（用户 m04169：地点精确 + 全库语义两路一起用）
-    # ------------------------------------------------------------------
-    #
-    # 原来的召回是「字面 + 地点 + 时间衰减」的加权排序：它擅长"同一地点、同一个人的
-    # 事"，但完全不认"换个说法"——他昨天说"那块肩甲"，今天说"那个金色的壳"。
-    # 这里加一条纯语义通道，只在**已配置嵌入模型**时生效：
-    #
-    # 1. 候选池放大到 ``limit × factor``（最多 40 条），否则语义只会在"已经选出来的
-    #    8 条"里重排，永远捞不到第 9 条；
-    # 2. 一次请求把「这一句」与「候选」一起向量化（1 次宿主调用，不是 N 次）；
-    # 3. 融合而不是替换：``0.6 × 语义 + 0.4 × 原分归一``。原分那一路带着地点与时间
-    #    信息，语义那一路带着"换说法也认得出"，两者互补；
-    # 4. 未配置 / 超时 / 返回坏数据 → 原样返回前 ``limit`` 条，行为与加这条通道之前
-    #    逐字节相同（这条铁律在 core/embedding_index.py 里也写着）。
 
     MEMORY_SEMANTIC_POOL_FACTOR = 4
-    """候选池放大倍数：8 条目标 × 4 = 32 条候选，足够语义捞回"第 9 条"。"""
 
     MEMORY_SEMANTIC_POOL_LIMIT = 40
-    """候选池上限：再大就只是把一次请求的 token 拉长，召回质量不再涨。"""
 
     MEMORY_SEMANTIC_RRF_K = 60
-    """RRF 的平滑常数（Cormack 等人的 k=60）：两路名次各自算 1/(k+rank) 再相加。
-
-    为什么不用加权分数：余弦在 [0,1]，原来的 ``score`` 是"权重 × 地点 × 衰减"叠出来的、
-    量纲和最大值都随会话变（同一批候选最高 9.0、下一批最高 0.8 都可能），硬拿 0.6/0.4
-    去加，等于让某一路的"当前最大值"吃掉另一路。名次法只看"排第几"，天然免疫量纲问题。
-    """
 
     MEMORY_VECTOR_RECIPE = "mem-v1"
-    """记忆向量的配方版本：改了向量化的输入文本构成（例如把 context 也算进去）就改它。
 
-    进主键的好处：新旧配方并存，不会出现"这一行是旧配方算的、却被当成新配方用"。
-    """
-
-    def _memory_semantic_ready(self) -> bool:
-        """嵌入通道可用吗：没注入 runtime 或队列未配置 → 不可用（一次宿主调用都不发）。"""
-
-        runtime, queue = self.embedding_runtime, self.topic_index_queue
-        if runtime is None or queue is None:
-            return False
-        try:
-            return bool(getattr(queue, "configured", False))
-        except Exception:
-            return False
-
-    def _memory_semantic_pool(self, limit: int) -> int:
-        """要取多少条候选：语义通道关着时就是 ``limit``（不多取一条）。"""
-
-        try:
-            wanted = max(1, int(limit))
-        except (TypeError, ValueError):
-            wanted = 5
-        if not self._memory_semantic_ready():
-            return wanted
-        return min(self.MEMORY_SEMANTIC_POOL_LIMIT, wanted * self.MEMORY_SEMANTIC_POOL_FACTOR)
-
-    def _memory_vector_scope(self) -> tuple[str, str, str]:
-        """当前向量空间的三元组 ``(provider_id, space_fingerprint, recipe)``。
-
-        任何一个空着就说明"这个空间没法被指认"：缓存一律不用（免得拿别的模型的向量
-        去算相似度），但仍然可以现算现比——现算的向量和查询向量是同一次请求出来的，
-        天然同空间。
-        """
-
-        runtime, queue = self.embedding_runtime, self.topic_index_queue
-        provider = str(
-            getattr(queue, "provider_id", "") or getattr(runtime, "provider_id", "") or ""
-        )
-        space = getattr(queue, "space", None)
-        fingerprint = str(getattr(space, "fingerprint", "") or "")
-        return provider, fingerprint, str(getattr(self, "MEMORY_VECTOR_RECIPE", "mem-v1"))
-
-    def _memory_vector_text(self, item: Any) -> str:
-        """一条记忆送去向量化的文本：要点 + 80 字以内的原话（换个说法也认得出的关键）。"""
-
-        content = str(getattr(item, "content", "") or "").strip()
-        context = str(getattr(item, "context", "") or "").strip()[:80]
-        return f"{content}｜{context}" if context else content
-
-    @staticmethod
-    def _memory_text_hash(text: str) -> str:
-        """向量化文本的短指纹：文本一改，缓存自然失效，不用手动失效。"""
-
-        return _memory_text_hash(text)
-
-    async def _memory_db_call(self, name: str, *args: Any, **kwargs: Any) -> Any:
-        """调数据库方法：``AsyncDatabase`` 走 ``await .call(name, …)``，同步库直接调。
-
-        宿主给的 ``self.db`` 是 ``AsyncDatabase``——它**没有**把 ``query_memories`` /
-        ``list_memory_vectors_for`` 一个个代理成属性，直接 ``db.xxx()`` 会 AttributeError
-        （表现为「预热：读记忆失败：'AsyncDatabase' object has no attribute 'query_memories'」）。
-        这里一次收口：有 ``call`` 就走 ``call``；没有（同步 ``Database``、测试里的假库）
-        就按普通方法调，返回 awaitable 时也 await 掉。
-        """
-
-        db = getattr(self, "db", None)
-        if db is None:
-            return None
-        caller = getattr(db, "call", None)
-        if callable(caller):
-            return await caller(name, *args, **kwargs)
-        func = getattr(db, name, None)
-        if not callable(func):
-            return None
-        result = func(*args, **kwargs)
-        if inspect.isawaitable(result):
-            return await result
-        return result
-
-    async def _memory_vectors_cached(
-        self, memory_ids: list[int], provider: str, fingerprint: str
-    ) -> dict[int, tuple[str, list[float]]]:
-        """从 memory_vectors 读缓存：只取"当前空间 + 当前配方"的行 → ``{id: (指纹, 向量)}``。
-
-        任何异常（没接 db、表还没建、坏的 BLOB）都当作"没有缓存"，绝不让召回失败。
-        """
-
-        db = getattr(self, "db", None)
-        if db is None or not provider or not fingerprint or not memory_ids:
-            return {}
-        try:
-            from .db import unpack_vector
-
-            rows = await self._memory_db_call(
-                "list_memory_vectors_for",
-                memory_ids,
-                provider_id=provider,
-                space_fingerprint=fingerprint,
-                recipe_version=str(getattr(self, "MEMORY_VECTOR_RECIPE", "mem-v1")),
-            )
-            out: dict[int, tuple[str, list[float]]] = {}
-            for row in rows or []:
-                if str(row.get("status") or "") not in ("", "ready"):
-                    continue
-                try:
-                    out[int(row["memory_id"])] = (
-                        str(row.get("text_hash") or ""),
-                        unpack_vector(row["vector"]),
-                    )
-                except Exception:
-                    continue
-            return out
-        except Exception as exc:
-            self._log_throttled("debug", "memory:vectors", f"读记忆向量缓存失败（忽略）：{exc}")
-            return {}
-
-    async def _memory_vectors_store(
-        self,
-        items: list[tuple[Any, list[float]]],
-        provider: str,
-        fingerprint: str,
-    ) -> bool:
-        """把刚算出来的向量写回 memory_vectors：True = 这批全部落下。
-
-        召回侧不看返回值（缓存写不进去只影响下次，不该影响这一轮）；
-        预热侧要看——否则"表不存在/写失败"会静默变成"预热成功"。
-        """
-
-        db = getattr(self, "db", None)
-        if db is None or not provider or not fingerprint or not items:
-            return False
-        try:
-            for item, vector in items:
-                await self._memory_db_call(
-                    "upsert_memory_vector",
-                    memory_id=int(getattr(item, "id", 0) or 0),
-                    memory_revision=int(getattr(item, "revision", 0) or 0),
-                    provider_id=provider,
-                    recipe_version=self._memory_vector_scope()[2] if hasattr(self, "_memory_vector_scope") else "mem-v1",
-                    space_fingerprint=fingerprint,
-                    dim=len(vector),
-                    text_hash=_memory_text_hash(self._memory_vector_text(item)),
-                    vector=vector,
-                )
-        except Exception as exc:
-            self._log_throttled("debug", "memory:vectors", f"写记忆向量缓存失败（忽略）：{exc}")
-            return False
-        return True
-
-    async def _semantic_memory_rerank(
-        self,
-        memories: list[Any],
-        *,
-        query: str,
-        limit: int,
-    ) -> list[Any]:
-        """两路召回融合（RRF）：地点/字面/时间那一路 + 全库语义那一路。
-
-        ``memories`` 进来时已经是 recall 排好序的候选（硬过滤在前：会话组、人格、地点、
-        超期由 ``recall`` 自己决定，这里只做"这 N 条谁先谁后"）。本方法不改候选集合，
-        只重排；任何异常都退回原顺序的前 ``limit`` 条。
-        """
-
-        rows = [item for item in memories or [] if str(getattr(item, "content", "") or "").strip()]
-        fallback = rows[:limit]
-        text = str(query or "").strip()
-        if not text or len(rows) < 2 or limit <= 0:
-            return fallback
-        if not self._memory_semantic_ready():
-            # 铁律：未配置时一次宿主调用都不发（哪怕调用方漏了 _memory_semantic_pool 的检查）
-            return fallback
-        try:
-            from .embedding_index import rank_by_cosine
-
-            runtime, queue = self.embedding_runtime, self.topic_index_queue
-            provider = str(
-                getattr(queue, "provider_id", "") or getattr(runtime, "provider_id", "") or ""
-            )
-            space_obj = getattr(queue, "space", None)
-            fingerprint = str(getattr(space_obj, "fingerprint", "") or "")
-            space = getattr(queue, "space", None)
-            if space is None:
-                return fallback
-
-            # 通道 A：原来的排序就是名次（候选已按 score 降序进 recall）。
-            lexical_rank: dict[int, int] = {}
-            for index, item in enumerate(rows):
-                lexical_rank[int(getattr(item, "id", 0) or 0)] = index
-
-            # 通道 B：向量。先查缓存，只把"没有缓存 / 文本变了"的那些送去嵌入。
-            cached_rows = await self._memory_vectors_cached(
-                [int(getattr(item, "id", 0) or 0) for item in rows],
-                provider,
-                fingerprint,
-            )
-            # 文本改过（指纹对不上）就当没有缓存：拿旧文本的向量比新文本是错的
-            cached = {
-                int(getattr(item, "id", 0) or 0): (cached_rows[int(getattr(item, "id", 0) or 0)][1])
-                for item in rows
-                if int(getattr(item, "id", 0) or 0) in cached_rows
-                and cached_rows[int(getattr(item, "id", 0) or 0)][0]
-                == _memory_text_hash(self._memory_vector_text(item))
-            }
-            texts = [text]
-            pending: list[Any] = []
-            for item in rows:
-                if int(getattr(item, "id", 0) or 0) in cached:
-                    continue
-                pending.append(item)
-                texts.append(self._memory_vector_text(item))
-            timeout = self._retrieval_seconds(
-                self._retrieval_config(),
-                "request_timeout_seconds",
-                _SEMANTIC_DEFAULT_REQUEST_TIMEOUT_SECONDS,
-            )
-            batch = await asyncio.wait_for(
-                runtime.embed(texts, provider_id=provider, space=space), timeout
-            )
-            if not getattr(batch, "ok", False):
-                return fallback
-            vectors = list(getattr(batch, "vectors", ()) or ())
-            if len(vectors) != len(texts):
-                return fallback
-            query_vector = list(vectors[0])
-            fresh: list[tuple[Any, list[float]]] = []
-            semantic_vectors: list[tuple[int, list[float]]] = []
-            for item in rows:
-                key = int(getattr(item, "id", 0) or 0)
-                hit = cached.get(key)
-                if hit:
-                    semantic_vectors.append((key, list(hit)))
-            for item, vector in zip(pending, vectors[1:]):
-                semantic_vectors.append((int(getattr(item, "id", 0) or 0), list(vector)))
-                fresh.append((item, list(vector)))
-            if len(semantic_vectors) < 2:
-                return fallback
-            ranked = rank_by_cosine(
-                query_vector,
-                [{"topic_id": str(key), "vector": vector} for key, vector in semantic_vectors],
-                limit=len(semantic_vectors),
-            )
-            if not ranked:
-                return fallback
-            semantic_rank = {int(key): index for index, (key, _score) in enumerate(ranked)}
-            semantic_score = {int(key): float(score) for key, score in ranked}
-            await self._memory_vectors_store(fresh, provider, fingerprint)
-
-            k = int(getattr(self, "MEMORY_SEMANTIC_RRF_K", 60))
-
-            def fused(item: Any) -> tuple[float, float]:
-                key = int(getattr(item, "id", 0) or 0)
-                total = 1.0 / (k + lexical_rank.get(key, len(rows)))
-                if key in semantic_rank:
-                    total += 1.0 / (k + semantic_rank[key])
-                return (total, semantic_score.get(key, 0.0))
-
-            ordered = sorted(
-                rows,
-                key=lambda item: (
-                    -fused(item)[0],
-                    -fused(item)[1],
-                    int(getattr(item, "id", 0) or 0),
-                ),
-            )
-            return ordered[:limit]
-        except Exception as exc:
-            self._log_throttled(
-                "debug", "memory:semantic", f"记忆语义通道跳过（沿用原顺序）：{exc}"
-            )
-            return fallback
-
-    # 预热（「装完就预热」）：把已有记忆的向量一次算好落库，别等第一次召回才算。
-    # 召回路是懒的——某条记忆第一次被翻出来时才现算、顺手落库；刚装好、或刚换了
-    # embedding 模型时缓存是空的，于是第一次翻旧事要等一次宿主调用。预热把这一步
-    # 挪到后台：按钮点完、进度随时能查，之后召回全部命中缓存。
     MEMORY_WARM_LIMIT = 4000
+
     MEMORY_WARM_BATCH = 24
 
-    def memory_warm_state(self) -> dict[str, Any]:
-        """预热进度（没有这个任务时只有 ``running: False``）。"""
-
-        state = getattr(self, "_memory_warm_state", None)
-        if not isinstance(state, dict):
-            return {"running": False}
-        return dict(state)
-
-    def start_memory_warm(self, *, limit: int = 0) -> dict[str, Any]:
-        """起后台预热；已经在跑就只回报状态（幂等，重复点不会叠任务）。"""
-
-        task = getattr(self, "_memory_warm_task", None)
-        if task is not None and not task.done():
-            return {
-                "started": False,
-                "running": True,
-                "reason": "上一次预热还没跑完",
-                "state": self.memory_warm_state(),
-            }
-        if not self._memory_semantic_ready():
-            return {
-                "started": False,
-                "running": False,
-                "reason": "未配置 embedding 供应商，记忆不走向量通道，不需要预热",
-                "state": self.memory_warm_state(),
-            }
-        state: dict[str, Any] = {
-            "running": True,
-            "done": 0,
-            "total": 0,
-            "warmed": 0,
-            "skipped": 0,
-            "failed": 0,
-            "reason": "",
-            "started_at": time.time(),
-            "finished_at": 0.0,
-        }
-        self._memory_warm_state = state
-        task = asyncio.create_task(self._warm_memory_vectors(limit=limit, state=state))
-        self._memory_warm_task = task
-        return {"started": True, "running": True, "state": dict(state)}
-
-    async def _warm_memory_vectors(self, *, limit: int, state: dict[str, Any]) -> None:
-        """预热主体：分页读记忆 → 跳过已有缓存的 → 批量嵌入 → 落库。
-
-        单批失败不推倒重来：记一次 ``failed`` 再试下一批；连续三批都失败就收工（多半是
-        供应商挂了，继续试只是白花钱）。任何情况下都把 ``running`` 置回 False，免得
-        界面一直转圈。
-        """
-
-        def finish(reason: str) -> None:
-            state["running"] = False
-            state["reason"] = reason
-            state["finished_at"] = time.time()
-
-        provider, fingerprint, recipe = self._memory_vector_scope()
-        runtime = getattr(self, "embedding_runtime", None)
-        space = getattr(getattr(self, "topic_index_queue", None), "space", None)
-        if runtime is None or space is None or not provider or not fingerprint:
-            finish("向量空间还没准备好（缺供应商或空间指纹），这次不预热")
-            return
-        db = getattr(self, "db", None)
-        rows: list[Any] = []
-        if db is not None:
-            try:
-                # 迁移只在开库时跑过；插件热更新不会重开库 → 新表可能还不存在。
-                # ``ensure_memory_vectors`` 就是"补一次建表"（幂等）。
-                await self._memory_db_call("ensure_memory_vectors")
-            except Exception as exc:
-                finish(f"记忆向量表还没建好：{exc}（重启插件后会自动建）")
-                return
-            try:
-                from types import SimpleNamespace
-
-                row_limit = int(limit or 0) or int(self.MEMORY_WARM_LIMIT)
-                fetched = await self._memory_db_call(
-                    "query_memories", limit=max(1, row_limit)
-                )
-                for raw in fetched or []:
-                    if not isinstance(raw, dict):
-                        continue
-                    rows.append(
-                        SimpleNamespace(
-                            id=int(raw.get("id") or 0),
-                            content=str(raw.get("content") or ""),
-                            context=str(raw.get("context") or ""),
-                        )
-                    )
-            except Exception as exc:
-                finish(f"读记忆失败：{exc}")
-                return
-        items = [item for item in rows if self._memory_vector_text(item).strip()]
-        state["total"] = len(items)
-        if not items:
-            finish("没有需要预热的记忆")
-            return
-
-        ids = [int(getattr(item, "id", 0) or 0) for item in items]
-        cached_rows = await self._memory_vectors_cached(ids, provider, fingerprint)
-        pending = [
-            item
-            for item in items
-            if not (
-                int(getattr(item, "id", 0) or 0) in cached_rows
-                and cached_rows[int(getattr(item, "id", 0) or 0)][0]
-                == _memory_text_hash(self._memory_vector_text(item))
-            )
-        ]
-        state["skipped"] = len(items) - len(pending)
-        state["done"] = state["skipped"]
-        timeout = self._retrieval_seconds(
-            self._retrieval_config(),
-            "request_timeout_seconds",
-            _SEMANTIC_DEFAULT_REQUEST_TIMEOUT_SECONDS,
-        )
-        size = max(1, int(self.MEMORY_WARM_BATCH))
-        failures = 0
-        for start in range(0, len(pending), size):
-            chunk = pending[start : start + size]
-            texts = [self._memory_vector_text(item) for item in chunk]
-            try:
-                batch = await asyncio.wait_for(
-                    runtime.embed(texts, provider_id=provider, space=space), timeout
-                )
-                vectors = list(getattr(batch, "vectors", ()) or ())
-                if not getattr(batch, "ok", False) or len(vectors) != len(chunk):
-                    raise ValueError(str(getattr(batch, "error", "") or "向量条数对不上"))
-                stored = await self._memory_vectors_store(
-                    list(zip(chunk, [list(v) for v in vectors])), provider, fingerprint
-                )
-                if not stored:
-                    raise ValueError("向量没写进缓存（memory_vectors 可能没建好）")
-                state["warmed"] += len(chunk)
-                failures = 0
-            except Exception as exc:
-                failures += 1
-                state["failed"] += len(chunk)
-                state["reason"] = f"这一批失败了：{exc}"
-                if failures >= 3:
-                    finish(f"连续三批失败，先停下：{exc}")
-                    return
-            state["done"] = state["skipped"] + state["warmed"] + state["failed"]
-            await asyncio.sleep(0)
-        finish(
-            ""
-            if not state["failed"]
-            else f"有 {state['failed']} 条没算出来：{state['reason'] or '改天再点一次即可'}"
-        )
-
-    def _schedule_topic_prefetch(self) -> None:
-        """这一拍要不要起一次后台预热：纯调度，不起就什么都不做。"""
-
-        try:
-            enabled, interval, ttl = self._prefetch_settings()
-            if not enabled:
-                return
-            runtime, queue = self.embedding_runtime, self.topic_index_queue
-            if runtime is None or queue is None:
-                return
-            if not bool(getattr(queue, 'configured', False)):
-                return
-            self._topic_prefetch_cache.ttl_seconds = ttl
-            self._topic_prefetch.interval_seconds = interval
-            now = time.monotonic()
-            for session_id in self._topic_prefetch.pick(self.enabled_session_ids(), now=now):
-                if session_id in self._topic_prefetch_tasks:
-                    # 上一次还在飞（云端慢的时候可能跨过一拍）：这一拍不重复起。
-                    continue
-                # 先记账再起任务：失败也算试过，免得每拍都去撞同一个坏供应商。
-                self._topic_prefetch.mark(session_id, now=now)
-                task = asyncio.create_task(self._prefetch_topic_query(session_id))
-                self._topic_prefetch_tasks[session_id] = task
-                task.add_done_callback(
-                    lambda _done, sid=session_id: self._topic_prefetch_tasks.pop(sid, None))
-        except Exception as exc:
-            self._log('debug', f'安排后台预热谈资查询向量失败：{exc}')
-
-    async def _prefetch_topic_query(self, session_id: str) -> None:
-        """后台把「这个会话最近的实义用户话」算成查询向量，存进内存缓存。
-
-        用 tick 里顺手存下的聊天快照（:attr:`_semantic_chat_snapshot`），所以不读库、
-        不拿世界状态锁、不写状态。失败一律安静（下一次预热或回话现算都会补上）。
-        """
-
-        try:
-            runtime, queue = self.embedding_runtime, self.topic_index_queue
-            if runtime is None or queue is None:
-                return
-            if not bool(getattr(queue, 'configured', False)):
-                return
-            items = self._semantic_chat_snapshot.get(self.state_key(session_id)) or []
-            turns = self._semantic_query_turns(items, session_id)
-            text = self._semantic_query_text('', turns)
-            if not text:
-                return
-            provider_id = str(getattr(queue, 'provider_id', '')
-                              or getattr(runtime, 'provider_id', '') or '')
-            space = getattr(queue, 'space', None)
-            fingerprint = str(getattr(queue, 'space_fingerprint', '') or '')
-            key = self._semantic_cache_key(text, provider_id=provider_id,
-                                           fingerprint=fingerprint)
-            if not key:
-                return
-            now = time.monotonic()
-            dim = int(getattr(space, 'dim', 0) or 0)
-            if self._topic_prefetch_cache.has(key, now=now, dim=dim):
-                # 已经有了（比如上一拍刚算过、或回话时现算过）：不再问宿主。
-                return
-            timeout = self._retrieval_seconds(
-                self._retrieval_config(), 'request_timeout_seconds',
-                _SEMANTIC_DEFAULT_REQUEST_TIMEOUT_SECONDS)
-            batch = await asyncio.wait_for(
-                runtime.embed([text], provider_id=provider_id, space=space), timeout)
-            if not getattr(batch, 'ok', False):
-                return
-            vectors = tuple(getattr(batch, 'vectors', ()) or ())
-            if not vectors:
-                return
-            self._topic_prefetch_cache.put(key, vectors[0], now=time.monotonic())
-        except Exception as exc:
-            self._log('debug', f'后台预热查询向量失败：{exc}')
-
-    async def _semantic_recall_stage(
-        self, *, state: WorldState, scope: str, target: str, query_now: float,
-        request_text: str, coverage: dict[str, Any], started: float,
-        known_ids: set[str], source_budget: int,
-    ) -> dict[str, Any] | None:
-        """阶段B1（WP3）：跑一遍向量语义召回——**只扩充候选、只重排，不授权**。
-
-        两条铁律（改这段之前先读一遍）：
-
-        * **embedding 只排序、不授权**——向量分数永远替代不了
-          :func:`core.topic_policy.authorize`：召回回来的谈资仍然逐条过授权，
-          未授权的一条都不会进结果（``private`` / 跨会话组的素材因此照样拿不到）；
-        * **未配置 = 与 A 逐字节相同**——没注入 ``embedding_runtime`` /
-          ``topic_index_queue``，或队列 ``configured`` 为假时立刻返回 ``None``：
-          不查向量表、不问宿主、**一个覆盖键都不多加**（覆盖 dict 与 A 逐键相等）。
-
-        回退链（每一步都安静回到 A 的结果，最外层还有一次兜底）：
-
-        1. 没注入 / 没配置 → 直接 ``None``（覆盖键与 A 逐字节相同）；
-        2. 查询文本为空（只有寒暄/短句、没有可复用实体）→ **不发请求、不查库、不加
-           覆盖键**（这次召回根本不适用，不是"语义路径失败"），与 A 逐字节相同；
-        3. 预算 ``query_total_budget_seconds`` 耗尽 / 单次请求
-           ``request_timeout_seconds`` 超时 → ``provider_timeout``；
-        4. provider 抛错 → ``provider_error``；空批次 / 没有可用向量 → ``no_vectors``；
-           查询向量维度不符 → ``dim_mismatch``；适配器报自己不可用 → ``provider_disabled``；
-        5. 没预料到的异常 → 兜底 ``provider_error``（中文原因进覆盖与限频日志，
-           traceback 绝不进用户可见文本）。
-
-        返回 ``None``（语义没参与）或一个结果 dict（``scores`` / ``topics`` /
-        ``sources`` / ``shares`` / ``context_topic_limit``）。全程只读：不写库、
-        不改谈资状态、不发消息——索引写入是 :class:`TopicIndexQueue` 的事。
-        """
-
-        runtime, queue = self.embedding_runtime, self.topic_index_queue
-        if runtime is None or queue is None:
-            return None
-        try:
-            configured = bool(getattr(queue, 'configured', False))
-        except Exception:
-            configured = False
-        if not configured:
-            return None
-        clock_start = time.monotonic()
-        notes: dict[str, Any] = {
-            'status': 'skipped', 'reason': '', 'provider_id': '', 'space_fingerprint': '',
-            'shortlist': 0, 'scored': 0, 'recalled': 0, 'added': 0, 'elapsed_seconds': 0.0,
-            'stopped': '', 'candidate_limit': 0,
-            'context_topic_limit': _SEMANTIC_DEFAULT_CONTEXT_LIMIT,
-        }
-
-        def conclude(value: Any, *, status: str, reason: str, **extra: Any) -> Any:
-            """收尾：更新只读记录，并把 provider 类原因写进 ``coverage['reason']``。"""
-
-            notes.update(status=status, reason=reason, **extra)
-            notes['elapsed_seconds'] = round(max(0.0, time.monotonic() - clock_start), 4)
-            coverage['semantic'] = notes
-            if reason in _SEMANTIC_LOUD_REASONS:
-                coverage['reason'] = reason
-            return value
-
-        try:
-            provider_id = str(getattr(queue, 'provider_id', '')
-                              or getattr(runtime, 'provider_id', '') or '')
-            space = getattr(queue, 'space', None)
-            fingerprint = str(getattr(queue, 'space_fingerprint', '') or '')
-            notes.update(provider_id=provider_id, space_fingerprint=fingerprint)
-            if getattr(runtime, 'available', True) is False:
-                # 队列说"配好了"，适配器却说"我用不了"：如实记原因，安静回 A。
-                return conclude(None, status='skipped', reason='provider_disabled')
-
-            retrieval = self._retrieval_config()
-            candidate_limit = self._retrieval_int(
-                retrieval, 'candidate_limit', _SEMANTIC_DEFAULT_CANDIDATE_LIMIT, low=1, high=200)
-            context_limit = self._retrieval_int(
-                retrieval, 'context_topic_limit', _SEMANTIC_DEFAULT_CONTEXT_LIMIT, low=0, high=50)
-            total_budget = self._retrieval_seconds(
-                retrieval, 'query_total_budget_seconds', _SEMANTIC_DEFAULT_TOTAL_BUDGET_SECONDS)
-            request_timeout = self._retrieval_seconds(
-                retrieval, 'request_timeout_seconds', _SEMANTIC_DEFAULT_REQUEST_TIMEOUT_SECONDS)
-            notes.update(candidate_limit=candidate_limit, context_topic_limit=context_limit,
-                         total_budget_seconds=round(total_budget, 4),
-                         request_timeout_seconds=round(request_timeout, 4))
-
-            def budget_left() -> float:
-                """这条语义路径还能用多少秒（从本轮查询开始算，不是从召回开始算）。"""
-
-                return (started + total_budget) - time.monotonic()
-
-            def call_timeout() -> float:
-                return max(_SEMANTIC_QUERY_MIN_BUDGET_SECONDS,
-                           min(request_timeout, budget_left()))
-
-            # 查询文本：当前用户话优先；没有就从本会话最近几轮用户话里找（她的轮次不用）。
-            # 规则与后台预热共用（:meth:`_semantic_query_turns` / :meth:`_semantic_query_text`），
-            # 否则预热算出来的缓存键与这里算出来的对不上，永远不命中。
-            turns = self._semantic_query_turns(getattr(state, 'recent_chat', None), target)
-            text = self._semantic_query_text(request_text, turns)
-            if not text:
-                # 只有寒暄/短句：**不发请求、不查库、不加任何覆盖键**，与 A 逐字节相同。
-                # （"没有可复用的查询文本"= 这次召回根本不适用，不是"语义路径失败"，
-                # 所以不写 ``semantic`` 子字典，也不记 reason。）
-                return None
-            if budget_left() <= 0:
-                return conclude(None, status='skipped', reason='provider_timeout', stopped='budget')
-
-            # ① 过滤（会话组 + 状态 + 有效期）在 SQL 里做；这里只拿 id 与当前版本号。
-            scan_limit = max(100, min(SEMANTIC_RECALL_SCAN_LIMIT,
-                                      candidate_limit * SEMANTIC_RECALL_SCAN_FACTOR))
-            try:
-                rows = await asyncio.wait_for(
-                    self.db.call('list_topic_ids_for_scope', scope_id=scope, now=query_now,
-                                 status=TOPIC_AVAILABLE, limit=scan_limit), call_timeout())
-            except asyncio.TimeoutError:
-                return conclude(None, status='skipped', reason='provider_timeout', stopped='shortlist')
-            except Exception as exc:
-                return conclude(None, status='skipped', reason='provider_error', detail=str(exc)[:200])
-            revisions: dict[str, int] = {}
-            for row in rows or ():
-                topic_id = str(row.get('topic_id') or '')
-                if topic_id:
-                    revisions[topic_id] = int(row.get('information_revision') or 1)
-            notes['shortlist'] = len(revisions)
-            if not revisions or not provider_id or not fingerprint:
-                return conclude(None, status='skipped', reason='no_vectors')
-
-            # ② 取向量（同一个 provider + space 指纹 + 配方版本才算数；空间换了就自动不参与）。
-            from .embedding_index import INDEX_RECIPE_VERSION, rank_by_cosine
-            try:
-                vector_rows = await asyncio.wait_for(
-                    self.db.call('list_topic_vectors_for_topics', list(revisions),
-                                 provider_id=provider_id, space_fingerprint=fingerprint,
-                                 recipe_version=INDEX_RECIPE_VERSION), call_timeout())
-            except asyncio.TimeoutError:
-                return conclude(None, status='skipped', reason='provider_timeout', stopped='vectors')
-            except Exception as exc:
-                return conclude(None, status='skipped', reason='provider_error', detail=str(exc)[:200])
-            usable = [row for row in vector_rows or ()
-                      if int(row.get('information_revision') or 0)
-                      == revisions.get(str(row.get('topic_id') or ''))]
-            if not usable:
-                return conclude(None, status='skipped', reason='no_vectors')
-            if budget_left() <= 0:
-                return conclude(None, status='skipped', reason='provider_timeout', stopped='budget')
-
-            # ③ 查询向量：先看后台预热有没有存过同一段文本（同一个 provider + 空间算出来
-            # 的就是同一个向量），命中就省掉整条路径上唯一等外部服务的那一步；没有才去
-            # 问宿主，一次调用被 request_timeout_seconds 与总预算双重夹住。
-            dim_now = int(getattr(space, 'dim', 0) or 0)
-            cache_key = self._semantic_cache_key(text, provider_id=provider_id,
-                                                 fingerprint=fingerprint)
-            prefetched = (self._topic_prefetch_cache.get(cache_key, now=time.monotonic(),
-                                                         dim=dim_now)
-                          if cache_key else None)
-            if prefetched is not None:
-                notes['query_source'] = 'prefetch'
-                vectors, batch_ok, error_text = (prefetched,), True, ''
-            else:
-                notes['query_source'] = 'provider'
-                try:
-                    batch = await asyncio.wait_for(
-                        runtime.embed([text], provider_id=provider_id, space=space), call_timeout())
-                except asyncio.TimeoutError:
-                    return conclude(None, status='skipped', reason='provider_timeout', stopped='request')
-                except Exception as exc:
-                    return conclude(None, status='skipped', reason='provider_error', detail=str(exc)[:200])
-                vectors = tuple(getattr(batch, 'vectors', ()) or ())
-                error_text = str(getattr(batch, 'error', '') or '')
-                batch_ok = bool(getattr(batch, 'ok', False))
-            if not batch_ok and error_text:
-                lowered = error_text.lower()
-                reason = ('provider_timeout' if ('timeout' in lowered or '超时' in error_text)
-                          else 'provider_error')
-                return conclude(None, status='skipped', reason=reason, detail=error_text[:200])
-            if not vectors:
-                return conclude(None, status='skipped', reason='no_vectors', detail=error_text[:200])
-            query_vector = vectors[0]
-            dim = int(getattr(space, 'dim', 0) or 0)
-            if dim and len(query_vector) != dim:
-                return conclude(None, status='skipped', reason='dim_mismatch',
-                                detail=f'查询向量 {len(query_vector)} 维 != 空间 {dim} 维')
-            # ④ 余弦排序：坏向量（NaN/全零/维度不符）由 rank_by_cosine 自己跳过。
-            ranked = rank_by_cosine(query_vector, usable, limit=candidate_limit)
-            scores = {str(topic_id): float(score) for topic_id, score in ranked}
-            notes['scored'] = len(scores)
-            if not scores:
-                return conclude(None, status='skipped', reason='no_vectors')
-            if prefetched is None and cache_key:
-                # 现算的这一条留着：主动跟话 / 计划路径要的往往就是它。
-                # 只留"真排得出东西"的向量：零向量/坏向量必须放**在**上面那道门之后，
-                # 否则会把 `no_vectors` 这种废向量存进缓存，下一轮命中后直接顶掉供应商错误
-                # 的分类（test_211 就是这么炸的）。
-                self._topic_prefetch_cache.put(cache_key, query_vector, now=time.monotonic())
-
-            # ⑤ 复核：召回回来的每一条都从权威快照重读（版本变了就不要），
-            #    并且只把**不在 A 候选集里**的新面孔加进来。
-            fresh = [topic_id for topic_id in scores if topic_id not in known_ids]
-            if not fresh:
-                return conclude({'scores': scores, 'topics': {}, 'sources': {}, 'shares': {},
-                                 'context_topic_limit': context_limit},
-                                status='used', reason='reordered')
-            if budget_left() <= 0:
-                return conclude(None, status='skipped', reason='provider_timeout', stopped='budget')
-            try:
-                snapshot = await asyncio.wait_for(
-                    self.db.call('get_topic_snapshot', fresh, scope_id=scope, now=query_now),
-                    call_timeout())
-            except asyncio.TimeoutError:
-                return conclude(None, status='skipped', reason='provider_timeout', stopped='snapshot')
-            except Exception as exc:
-                return conclude(None, status='skipped', reason='provider_error', detail=str(exc)[:200])
-            snapshot_topics = snapshot.get('topics') or {}
-            snapshot_sources = snapshot.get('sources') or {}
-            snapshot_shares = {str(row.get('share_id')): row
-                               for row in (snapshot.get('shares') or ())}
-            kept: dict[str, Topic] = {}
-            added_sources: dict[str, Any] = {}
-            budget_sources = max(0, int(source_budget))
-            for topic_id in fresh:
-                row = snapshot_topics.get(topic_id)
-                if row is None:
-                    continue    # 不在这个会话组 / 已失效 / 非 available：SQL 已经替我们挡了
-                if int(row.get('information_revision') or 1) != revisions.get(topic_id):
-                    continue    # 向量是旧的（索引还没追上）：不拿旧向量当证据
-                topic = Topic.from_row(row)
-                needed = [sid for sid in topic.source_event_ids if sid not in added_sources]
-                if len(added_sources) + len(needed) > budget_sources:
-                    continue    # 来源预算先留给 A 的候选，这条召回不要了
-                for sid in needed:
-                    if sid in snapshot_sources:
-                        added_sources[sid] = snapshot_sources[sid]
-                kept[topic_id] = topic
-            wanted = set(kept) | set(added_sources)
-            added_shares = {share_id: row for share_id, row in snapshot_shares.items()
-                            if str(row.get('source_id') or '') in wanted}
-            notes['recalled'] = len(kept)
-            return conclude({'scores': scores, 'topics': kept, 'sources': added_sources,
-                             'shares': added_shares, 'context_topic_limit': context_limit},
-                            status='used', reason='recalled' if kept else 'reordered')
-        except Exception as exc:
-            self._log_throttled('warning', 'topics:semantic',
-                                f'谈资语义召回失败，本轮退回词法结果：{exc}')
-            return conclude(None, status='skipped', reason='provider_error', detail=str(exc)[:200])
-
-    async def _visibility_for_candidates(
-        self, scope: str, *, missing: set[str]
-    ) -> dict[str, dict[str, Any]]:
-        """候选谈资用到的来源许可，一次批量问库（清单 §2.3 / §2.5 的查询下推）。
-
-        查不到的 id 会加进 ``missing``（调用方 fail-closed）。整批查询失败时**返回空
-        且把候选全部标成 missing**——"读不出来"必须等价于"不推荐"，不是"当公开"。
-        """
-
-        try:
-            rows = await self.db.call(
-                "list_visible_topics", scope_id=scope, now=self._now(), limit=500
-            )
-        except Exception as exc:  # pragma: no cover
-            self._log_throttled(
-                "warning", "topics:list", f"谈资候选读不出来，这轮不主动提：{exc}"
-            )
-            return {}
-        wanted: list[str] = []
-        for row in rows or []:
-            topic = Topic.from_row(row) if not isinstance(row, Topic) else row
-            for event_id in topic.source_event_ids or ():
-                key = str(event_id or "").strip()
-                if key and key not in missing:
-                    wanted.append(key)
-        if not wanted:
-            return {}
-        try:
-            return dict(await self.db.call("source_events_visibility", wanted) or {})
-        except Exception as exc:  # pragma: no cover
-            self._log_throttled(
-                "warning",
-                "topics:visibility",
-                f"来源许可读不出来，这些谈资这轮不主动提（不按公开兜底）：{exc}",
-            )
-            missing.update(wanted)
-            return {}
-
-    def _session_speaker_id(self, state: WorldState, session_id: str) -> str:
-        """这个会话**最近说话的那个人**是谁（``person`` 档的当事判定要用）。
-
-        取证顺序（每一步都是权威来源，**认不出就返回空串**）：
-
-        1. 当前这条消息的 ``user_id``——路径上带得到 ``ctx`` 就先用它（她正在回的
-           这一轮里，"当事人"就是刚说话的人）。**注意**：``WorldState`` 和 engine
-           目前都不长期持有当轮的 ``ctx``，所以这一步在生产里通常是空的，真正生效
-           的是第 2 步；留在这里是为了将来真把 ctx 传下来时不必改这里；
-        2. ``state.recent_chat`` 里属于这个会话（``origin`` 相同）的最后一条**真人**
-           发言的 ``user_id``——留档本来就是"谁在哪个会话说"的权威记录，这也是
-           当前唯一稳定的来源；
-        3. 私聊会话 ``…:PrivateMessage:<uid>`` 的 uid——私聊的当事人就是那个人，
-           哪怕这一轮他还没开口。
-
-        都拿不到就返回空串：空串在 :func:`visible_in_session` 里意思是"认不出当事
-        人"，人物档会被拒掉（fail-closed）。**宁可不提，也不能默认"谁都能说"**——
-        这里放宽一次，就是把某人私下讲的事讲给别的人听。
-        """
-
-        ctx = getattr(state, "context", None) or getattr(self, "_current_ctx", None)
-        user_id = str(getattr(ctx, "user_id", "") or "")
-        if user_id:
-            return user_id
-        target = str(session_id or "")
-        for item in reversed(list(getattr(state, "recent_chat", None) or [])):
-            if not isinstance(item, Mapping):
-                continue
-            if item.get("is_self"):
-                continue
-            if str(item.get("origin") or "") != target:
-                continue
-            speaker = str(item.get("user_id") or "")
-            if speaker:
-                return speaker
-        parts = target.split(":")
-        if len(parts) >= 3 and parts[-2].lower() == "privatemessage":
-            return parts[-1]
-        return ""
-
-    async def topic_hint(
-        self, state: WorldState, session_id: str = "", *, source_id: str = "", revision: int = 0
-    ) -> str:
-        """C2：这一轮可以顺口提一句的谈资（没有就空串）。
-
-        只给"**可以**提"，不要求她提；她没说就不算说过——曝光只认 share 行
-        （计划 §7 C2「可用≠必发」）。
-
-        给了 ``source_id``（续说那一轮：抢到租约的那条来源）就**只用这一条**——
-        提示词里说的和她这一轮会被记账的来源必须是同一件，否则"说过没有"的账
-        会记到另一个来源上，同一件事下次还会被提一遍。
-
-        主动提几条由两个开关定：``proactive_limit = 0`` 一件都不主动提（续说那条路
-        照旧）；``recall_limit`` 是一轮最多想起几件（0 = 这一轮完全不翻自己的经历，
-        连"可以顺口提一句"都不给）。两个数是**分工**不是取小：「最多想起几件」决定
-        翻出多少**素材**（默认 3 件），「最多主动提几件」决定真往外说**几件**（默认 1 件）——
-        翻三件只挑最合适的一件提，候选够多又不会像念清单。
-        "最多发几条、发过的别再发"仍归
-        :meth:`share_candidates` → ``select_proactive`` 管，这里不重复实现。
-        """
-
-        session = session_id or state.session_id
-        if source_id:
-            pool = await self.topic_pool()
-            if pool is None:
-                return ""
-            topic = pool.get(source_id, scope_id=self.topic_scope(session))
-            summary = " ".join(str(getattr(topic, "summary", "") or "").split())
-            if not summary:
-                return ""
-            label = self.topic_source_label(topic)
-            return (
-                f"这件事你可以顺口接着提一句{label}（不提也行）：{summary}"
-                "。用你自己的话说，别念成汇报，也别把它说成刚刚才发生。"
-            )
-        # 「问到才说」：配置写 0 就是一件都不主动提（0 不再被夹成 1）
-        proactive = self._proactive_limit()
-        if proactive <= 0:
-            return ""
-        recall = self._recall_limit()
-        if recall <= 0:
-            return ""
-        # 今天主动说满额了就不再给新由头；续说（上面 source_id 那条）不受影响，
-        # 那是同一件事接着讲，不是又开一件。
-        daily_limit = self._topic_daily_share_limit()
-        if daily_limit > 0 and await self.shared_today(now=self._now()) >= daily_limit:
-            return ""
-        # 这里要的是"顺口提一句"的由头，不是"外发"：门槛取"配置的主动提门槛"与
-        # 谈资质量底线（0.35）里低的那个——用户写 0（什么都敢提）就照用户的意思，
-        # 否则也只放宽到"值得当谈资"的底线，不会把没分量的事塞进来。
-        candidates = await self.share_candidates(
-            state, session_id=session, limit=recall,
-            min_importance=min(self._proactive_min_importance(), self._talk_min_importance()))
-        if not candidates:
-            return ""
-        lines: list[str] = []
-        for candidate in candidates[:proactive]:
-            summary = " ".join(str(candidate.topic.summary or "").split())
-            if not summary:
-                continue
-            label = self.topic_source_label(candidate.topic)
-            lines.append(
-                f"你手边有件可以顺口提一句的事{label}（不提也行；别提没发生的）：{summary}"
-                "。要提就用你自己的话，别当成刚看到的新鲜事，也别念成汇报。"
-            )
-        return "\n".join(lines)
-
-    # ---- C3：动作续说协调 ----
-
-    def action_episode_id(
-        self,
-        state: WorldState,
-        outcome: TickOutcome,
-        action: Mapping[str, Any] | None,
-        definition: Any = None,
-    ) -> str:
-        """一次「动作做完了」这件事的身份。
-
-        只用**已经在状态里的确定性事实**（会话 + 动作 id + 这次动作的开始时刻 + 计划
-        标记），所以同一次完成的几段续说共用一个 id，重启读回状态也还是它。随机 id
-        会让去重形同虚设（计划 §7 C3）。
-        """
-
-        data = action if isinstance(action, Mapping) else {}
-        kind = str(
-            getattr(definition, "id", "") or data.get("type") or ""
-        ).strip()
-        stamp = data.get("started_at")
-        if stamp is None:
-            stamp = getattr(state, "world_time", 0)
-        try:
-            stamp_text = str(int(float(stamp or 0)))
-        except (TypeError, ValueError):
-            stamp_text = "0"
-        parts = [str(outcome.home()), kind or "action", stamp_text]
-        if data.get("plan_created_at") is not None:
-            try:
-                parts.append(
-                    f"plan{int(float(data.get('plan_created_at') or 0))}"
-                    f".{int(float(data.get('plan_index') or 0))}"
-                )
-            except (TypeError, ValueError):
-                pass
-        return "episode:" + ":".join(parts)
-
-    async def claim_action_followup(
-        self,
-        state: WorldState,
-        outcome: TickOutcome,
-        *,
-        action: Mapping[str, Any] | None,
-        definition: Any = None,
-    ) -> tuple[ShareClaim | None, str, int, str]:
-        """C3：动作续说之前先占住「这一版我来说」这把锁。
-
-        返回 ``(claim, source_id, revision, skip_note)``：
-
-        - 谈资关着 → ``(None, "", 0, "")``：不设闸门，照旧续说（功能没开就不改行为）；
-        - 被挡回 → ``(None, source_id, revision, 理由)``：这一轮不续说，理由进 notes；
-        - 拿到 → ``(claim, source_id, revision, "")``：说完了要 ``finish_followup_claim``。
-        """
-
-        if not self.topics_enabled():
-            return None, "", 0, ""
-        pool = await self.topic_pool()
-        coordinator = await self.followup_coordinator()
-        if pool is None or coordinator is None:
-            return None, "", 0, ""
-        session = outcome.home()
-        scope = self.topic_scope(session)
-        source_id = self.action_episode_id(state, outcome, action, definition)
-        label = str(
-            getattr(definition, "name", "")
-            or getattr(definition, "id", "")
-            or (action or {}).get("type")
-            or "动作"
-        )
-        verdict = should_push_followup(
-            ActionSignal(
-                completed=True,
-                followup_enabled=True,
-                event_kind=str(getattr(definition, "category", "") or "action"),
-            )
-        )
-        if not verdict:
-            return None, source_id, 0, f"这一轮不续说：{verdict.reason}"
-        stamp = self._now()
-        # T8-2 来源闸：action 里"她亲手做了具体事"才算谈资素材；
-        # 「刚做完用手机查一下」这类工具动作不算经历，不登记成谈资。
-        # 注意：这里只拒绝"进谈资池"，**不改续说本身**——续说是 T8 之前就有的行为，
-        # 返回"没设闸门"那一档（与谈资关着时同款），她该说还是照旧说。
-        from .topic_policy import talk_activity_ok
-
-        if not talk_activity_ok(f"刚做完「{label}」"):
-            return None, "", 0, ""
-        existing = pool.get(source_id, scope_id=scope)
-        if existing is None:
-            # 走统一的登记入口而不是直接 pool.create：许可声明与有效期只有这一处会算，
-            # 少一个"自己拼 dict"的地方就少一个漏声明的机会（清单 §2.2 第 3 条）。
-            existing = await self.register_source_topic(
-                state,
-                summary=f"刚做完「{label}」",
-                source_kind=SOURCE_KIND_ACTIVITY,
-                episode_id=source_id,
-                details={
-                    "action": str(getattr(definition, "id", "") or ""),
-                    "session": session,
-                },
-                topic_id=source_id,
-                # 动作是她自己做的公开经过：普通档 = 本会话组里都能提（组之间的墙由
-                # scope 挡）；来源会话记成动作发生的那个会话，方便日后追溯。
-                sensitivity=VISIBILITY_NORMAL,
-                origin_session_id=session,
-            )
-            if existing is None:
-                return None, source_id, 0, ""
-        revision = int(existing.information_revision or 1)
-        shares = await self.shares_of_source(source_id)
-        decision = decide_share(
-            existing,
-            session_id=session,
-            shares=shares,
-            requested_act=ACT_OUTCOME,
-            now=stamp,
-        )
-        if not decision:
-            return None, source_id, revision, f"这件事不重复续说：{decision.reason}"
-        result = coordinator.request(
-            source_id=source_id,
-            revision=revision,
-            session_id=session,
-            intent_class=ACT_OUTCOME,
-            owner_operation_id=f"followup:{source_id}:{revision}:{session}",
-            now=stamp,
-        )
-        if not result:
-            return None, source_id, revision, f"这件事已经有人在说了：{result.reason}"
-        claim = result.claim or result.existing
-        if claim is not None:
-            await self._save_claim(claim)
-        return claim, source_id, revision, ""
-
-    async def finish_followup_claim(
-        self, claim: ShareClaim | None, *, done: bool = True
-    ) -> None:
-        """续说收尾：真说了就标 done（这一版不再重复），没说就释放（以后还能说）。"""
-
-        if claim is None:
-            return
-        coordinator = await self.followup_coordinator()
-        if coordinator is None:
-            return
-        try:
-            updated = (
-                coordinator.complete(claim.claim_id)
-                if done
-                else coordinator.release(claim.claim_id, now=self._now())
-            )
-        except Exception as exc:  # pragma: no cover
-            self._log("debug", f"续说租约收尾失败：{exc}")
-            return
-        if updated is not None:
-            await self._save_claim(updated)
-
-    # ---- C6：页面用的读写接口（键与前端契约一致，改这里要同步改前端） ----
-
-    def topic_row(self, topic: Topic) -> dict[str, Any]:
-        """一条谈资给页面的形状（列表/详情/新建/修改返回的都是它）。"""
-
-        from .topic_policy import normalize_policy
-        policy = normalize_policy(topic.details.get("visibility", {}), scope_id=topic.scope_id)
-        policy_state = "invalid" if policy.get("deny_all") else "legacy_unknown" if policy.get("authority") == "legacy_unknown" else "trusted"
-        return {
-            "policy_state": policy_state,
-            "policy_status": policy_state,
-            "authority": str(policy.get("authority") or "legacy_unknown"),
-            "invalid_reason": "许可声明损坏或范围冲突" if policy_state == "invalid" else "历史来源许可未确认" if policy_state == "legacy_unknown" else "",
-            "archived_at": topic.updated_at if topic.status == "archived" else None,
-            "topic_id": str(topic.topic_id),
-            "scope_id": str(topic.scope_id),
-            "episode_id": str(topic.episode_id),
-            "source_event_ids": list(topic.source_event_ids or ()),
-            "information_revision": int(topic.information_revision or 1),
-            "summary": str(topic.summary),
-            "details": dict(topic.details or {}),
-            "source_kind": str(topic.source_kind),
-            "status": str(topic.status),
-            "pinned": bool(topic.pinned),
-            "expires_at": topic.expires_at,
-            "importance": float(topic.importance or 0.0),
-            "user_edited": bool(topic.user_edited),
-            "version": int(topic.version or 1),
-            "created_at": float(topic.created_at or 0.0),
-            "updated_at": float(topic.updated_at or 0.0),
-        }
-
-    def share_row(self, row: Mapping[str, Any] | None) -> dict[str, Any]:
-        """一条分享登记给页面的形状（两个 id 列表统一成 list，认不出给空表）。"""
-
-        item = dict(row or {})
-
-        def listed(key: str) -> list[str]:
-            value = item.get(key)
-            if value is None:
-                value = item.get(f"{key}_json")
-            if value is None:
-                return []
-            if isinstance(value, (bytes, bytearray)):
-                value = bytes(value).decode("utf-8", "replace")
-            if isinstance(value, str):
-                text = value.strip()
-                if not text:
-                    return []
-                try:
-                    import json as _json
-
-                    value = _json.loads(text)
-                except (TypeError, ValueError):
-                    value = [text]
-            if isinstance(value, (str, bytes, bytearray)):
-                value = [value]
-            try:
-                return [str(part) for part in value if str(part).strip()]
-            except TypeError:
-                return [str(value)]
-
-        return {
-            "share_id": str(item.get("share_id") or ""),
-            "scope_id": str(item.get("scope_id") or ""),
-            "source_id": str(item.get("source_id") or ""),
-            "information_revision": int(item.get("information_revision") or 0),
-            "session_id": str(item.get("session_id") or ""),
-            "communicative_act": str(item.get("communicative_act") or ""),
-            "operation_id": str(item.get("operation_id") or ""),
-            "content_hash": str(item.get("content_hash") or ""),
-            "text": str(item.get("text") or ""),
-            "media_ids": listed("media_ids"),
-            "platform_message_ids": listed("platform_message_ids"),
-            "status": str(item.get("status") or ""),
-            "created_at": float(item.get("created_at") or 0.0),
-            "sent_at": item.get("sent_at"),
-        }
-
-    async def topics_page(
-        self,
-        *,
-        session_id: str,
-        status: str = "",
-        source: str = "",
-        cursor: str = "",
-        limit: int = 20,
-    ) -> dict[str, Any]:
-        """谈资列表：游标分页、硬上限 100、默认隐藏软删除的（计划 §7 C6）。
-
-        ``source`` 既可以是来源类型（chat/activity/…），也可以是一条来源 id
-        （按 episode/source 过滤）——前端两种用法都给了。
-
-        分页**直接查库**（清单 §2.5 / 计划 §4）：以前的写法是把内存池里的谈资全排一遍
-        再切片，池子又只装了"前 1000 条"，于是第 51 页之后永远是空的。现在游标下推到
-        SQL（``updated_at, topic_id`` 双键倒序 + ``LIMIT``），翻到第几页都查得对；
-        内存池只当"最近用过的那几条"的缓存，不再被当成全量索引。
-        """
-
-        if not self.topics_enabled():
-            return {"enabled": False, "items": [], "total": 0, "next_cursor": ""}
-        raw_source = str(source or "").strip()
-        kind = raw_source if raw_source in SOURCE_KINDS else ""
-        try:
-            size = max(1, min(int(limit or 20), self.TOPIC_PAGE_LIMIT))
-        except (TypeError, ValueError):
-            size = 20
-        scope = self.topic_scope(session_id)
-        # 多查一条：它只用来判断"还有没有下一页"，不发给前端
-        try:
-            query_now = await self.db.call(
-                "resolve_topic_page_now", scope_id=scope, status=str(status or ""),
-                source_kind=kind, cursor=str(cursor or ""), now=self._now(),
-            )
-            page = await self.db.call(
-                "list_topics_page", scope_id=scope, status=str(status or ""),
-                source_kind=kind, now=query_now, cursor=str(cursor or ""), limit=size,
-            )
-            rows = page["items"]
-        except Exception as exc:  # pragma: no cover
-            self._log_throttled("warning", "topics:page", f"谈资列表读不出来：{exc}")
-            return {"enabled": True, "degraded": True, "error": str(exc), "items": [], "total": 0, "next_cursor": ""}
-        rows = [dict(row or {}) for row in rows or []]
-        has_more = page["has_more"]
-        topics = [Topic.from_row(row) for row in rows]
-        if raw_source and not kind:
-            # 按来源 id 过滤是**这次查询内**的事，与分页语义无关（前端给的是"看这一条的谈资"）
-            topics = [
-                item
-                for item in topics
-                if item.episode_id == raw_source or item.topic_id == raw_source
-            ]
-        try:
-            total = int(
-                await self.db.call(
-                    "count_topics",
-                    scope_id=scope,
-                    status=str(status or ""), source_kind=kind, now=query_now,
-                )
-                or 0
-            )
-        except Exception as exc:  # pragma: no cover
-            self._log_throttled("debug", "topics:count", f"谈资总数读不出来：{exc}")
-            total = len(topics)
-        return {
-            "enabled": True,
-            "items": [self.topic_row(item) for item in topics],
-            "total": total,
-            "next_cursor": page["next_cursor"],
-        }
-
-    async def topic_detail(self, *, session_id: str, topic_id: str) -> dict[str, Any]:
-        """一条谈资 + 它的分享登记 +「已经跟谁说过哪一版」（越范围按不存在处理）。"""
-
-        pool = await self._require_topic_pool()
-        topic = pool.require(str(topic_id or ""), scope_id=self.topic_scope(session_id))
-        shares = await self.shares_of_source(topic.topic_id)
-        ledger = ExposureLedger(shares)
-        introduced = {
-            name: list(ledger.introduced_revisions(name))
-            for name in ledger.exposed_sessions()
-        }
-        return {
-            "topic": self.topic_row(topic),
-            "shares": [self.share_row(item) for item in shares],
-            "introduced": introduced,
-        }
-
-    async def topic_shares(
-        self, *, session_id: str, topic_id: str
-    ) -> list[dict[str, Any]]:
-        """这条谈资发出去过哪些 share（页面「已发给谁」用）。"""
-
-        pool = await self._require_topic_pool()
-        topic = pool.require(str(topic_id or ""), scope_id=self.topic_scope(session_id))
-        shares = await self.shares_of_source(topic.topic_id)
-        return [self.share_row(item) for item in shares]
-
-    async def create_manual_topic(
-        self,
-        *,
-        session_id: str,
-        summary: str,
-        details: Mapping[str, Any] | None = None,
-        importance: float = 0.0,
-        pinned: bool = False,
-    ) -> Topic:
-        """手工加一条谈资（计划 §7 C6：允许手动创建，标成 user_edited）。"""
-
-        pool = await self._require_topic_pool()
-        topic = pool.manual(
-            scope_id=self.topic_scope(session_id),
-            summary=str(summary or ""),
-            details=dict(details or {}),
-            importance=float(importance or 0.0),
-            pinned=bool(pinned),
-        )
-        if not await self._save_topic(topic):
-            raise TopicVersionConflict(
-                topic.topic_id, expected=0, current=int(topic.version or 1)
-            )
-        # 阶段B1（WP3）补：手工谈资也要进索引队列，不然它**永远没有向量**、语义召回看不见它
-        # （改动前只有素材登记那条路会入队，见 :meth:`_enqueue_topic_index`）。scope 用这条
-        # 谈资自己的会话组，facts 取 details 里的事实；未注入队列 / 未配置时那边静默跳过，
-        # **零宿主调用**。
-        await self._enqueue_topic_index(
-            topic, scope=topic.scope_id, facts=self._topic_index_facts(topic)
-        )
-        return topic
-
-    async def update_topic(
-        self,
-        *,
-        session_id: str,
-        topic_id: str,
-        version: int,
-        summary: Any = None,
-        details: Mapping[str, Any] | None = None,
-        status: Any = None,
-        pinned: Any = None,
-        importance: Any = None,
-    ) -> Topic:
-        """改一条谈资的**表达**（摘要/细节/状态/固定/重要度）。
-
-        只涨 ``version``，绝不动 ``information_revision``：改事实要走纠错入口
-        （计划 §7 C6）。版本对不上抛 :class:`TopicVersionConflict`（页面 409）。
-
-        阶段B1（WP3）补：真有改动落到"索引文本"（``summary`` 或 ``details``）上时，收尾
-        调 :meth:`_refresh_topic_index` 让这条谈资**重算向量**。比的就是改前改后的
-        ``(summary, facts)`` 两份原料——``information_revision`` 不动的前提下，这是判断
-        "旧向量过时没有"的唯一依据；只改状态 / 固定 / 重要度不触发（索引文本没变）。
-        """
-
-        pool = await self._require_topic_pool()
-        scope = self.topic_scope(session_id)
-        # 改之前先记下索引原料：pool.edit 是 replace 语义（返回新对象），改完就取不到旧值了。
-        # 取不到（id 不在这个会话组）时交给 edit 自己抛 TopicNotFound，这里不抢。
-        before = pool.get(str(topic_id or ''), scope_id=scope)
-        topic = pool.edit(
-            str(topic_id or ""),
-            scope_id=scope,
-            expected_version=version,
-            summary=summary,
-            details=details,
-            status=status,
-            pinned=pinned,
-            importance=importance,
-        )
-        if not await self._save_topic(topic):
-            raise TopicVersionConflict(
-                topic.topic_id, expected=int(version or 0), current=int(topic.version or 1)
-            )
-        if before is not None and self._topic_index_parts(before) != self._topic_index_parts(topic):
-            await self._refresh_topic_index(topic)
-        return topic
-
-    async def delete_topic(
-        self, *, session_id: str, topic_id: str, version: int
-    ) -> Topic:
-        """删除（默认软删除）：只阻止以后再用，不删源聊天/事件/已发出的消息。"""
-
-        pool = await self._require_topic_pool()
-        topic = pool.delete(
-            str(topic_id or ""),
-            scope_id=self.topic_scope(session_id),
-            expected_version=version,
-            soft=True,
-        )
-        if topic is None:
-            raise TopicNotFound(str(topic_id or ""))
-        if not await self._save_topic(topic):
-            raise TopicVersionConflict(
-                topic.topic_id, expected=int(version or 0), current=int(topic.version or 1)
-            )
-        return topic
-
-    async def experience_detail(
-        self, *, session_id: str, source_id: str
-    ) -> dict[str, Any]:
-        """一条来源事件 + 它的分享登记（越范围按不存在处理）。"""
-
-        key = str(source_id or "").strip()
-        if not key:
-            raise TopicNotFound("缺少来源 id")
-        row = await self.db.call("get_source_event", key)
-        if not row:
-            raise TopicNotFound(f"没有这条来源：{key}")
-        item = dict(row)
-        scope = self.topic_scope(session_id)
-        row_scope = str(item.get("scope_id") or "")
-        if row_scope and scope and row_scope != scope:
-            raise TopicNotFound(f"这条来源不在 {scope} 范围里")
-        shares = await self.shares_of_source(key)
-        return {
-            "experience": item,
-            "shares": [self.share_row(entry) for entry in shares],
-        }
-
-    # ================= 表达变奏（阶段G：只改说法） =================
-
     VARIATION_FAMILIAR_LEVEL = 4
-    """亲密度分级里"够熟、可以打趣"的那一档下标（见 ``core/defaults.py`` 的
-    ``profile.levels``：0 敌意 / 1 冷淡 / 2 客气 / 3 熟人 / 4 朋友 / 5 亲近 / 6 特别的人）。"""
 
     _VARIATION_LOW_MOOD_WORDS = frozenset(
         {"沉郁", "淡淡的", "烦躁", "气炸", "憋着火", "低落", "难过", "沮丧", "烦", "不高兴", "生气"}
     )
-    """她自己心情低到"不适合逗人"时会出现在 ``state.mood`` 里的词（``core/mood.py``
-    的格子词）。数字那一路（``valence < 0.45``）读不出词、只读得出高低，两种都得认。"""
-
-    def _variation_relationship(
-        self,
-        state: WorldState,
-        ctx: MessageContext,
-        *,
-        familiar_level: int | None = None,
-    ) -> str:
-        """这一轮对她的关系阶段：``stranger`` / ``acquaintance`` / ``familiar``。
-
-        **只用代码里已有的结构事实**（关系表 + 亲密度档位 + 见过几次），不看话题、
-        不做关键词匹配。认不出来一律按"普通熟人"处理：变奏可以发生，但力度只到轻，
-        也不会用打趣那一类策略（见 ``response_variation._strategy_pool``）。
-        """
-
-        if not ctx.user_id:
-            return "acquaintance"
-        profile = self.profiles.profile(state.session_id, ctx.user_id)
-        if not profile:
-            # 还没给他建过档：这一轮之前从没见过，按陌生人处理（不给玩笑空间）
-            return "stranger"
-        names: list[str] = []
-        negative = False
-        familiar = False
-        for row in self.profiles.bonds(state.session_id, ctx.user_id):
-            if str(row.get("status") or "") != "current":
-                continue
-            name = str(row.get("type") or "")
-            if not name:
-                continue
-            names.append(name)
-            bond = self.world.profile.bond_by_name(name)
-            if bond is None:
-                continue
-            if bool(getattr(bond, "negative", False)):
-                negative = True
-            if int(getattr(bond, "floor", 0) or 0) >= 3:
-                familiar = True
-        if negative:
-            # 讨厌的人 / 敌人：关系本身是负面的，不给她打趣的余地
-            return "stranger"
-        level = self.world.profile.level_index(float(profile.get("affinity") or 0.0))
-        # 临时会话那条线可以自己配"从哪一档算熟人"（用户 m00001 需求 6）；
-        # 不传就用表达变奏的默认线，两条路的默认行为完全一致。
-        threshold = (
-            self.VARIATION_FAMILIAR_LEVEL
-            if familiar_level is None
-            else int(familiar_level)
-        )
-        if familiar or level >= threshold:
-            return "familiar"
-        if level <= 1:
-            return "stranger"
-        if int(profile.get("message_count") or 0) <= 1 and not names:
-            return "stranger"
-        return "acquaintance"
-
-    def _recent_known_text(self, state: WorldState, limit: int = 20) -> list[str]:
-        """最近聊过的那几句原文：变奏的"已知背景"，不能编出这里没有的数字 / 时间。"""
-
-        return [
-            text
-            for text in (
-                str(item.get("text") or "")
-                for item in list(state.recent_chat)[-max(1, limit):]
-            )
-            if text
-        ]
-
-    def _variation_brief(
-        self,
-        state: WorldState,
-        ctx: MessageContext,
-        *,
-        batch: list[dict[str, Any]],
-        relationship: str = "",
-        magnitude: str = "light",
-    ) -> ResponseBrief:
-        """这一轮的 ``ResponseBrief``：只用结构化事实填，不猜话题。
-
-        ``user_need`` 只有两种取值：主模型上一轮判的口吻是负面的 → ``conflict``，
-        否则 ``chat``（= "代码没有判定出脆弱 / 求助类需求"）。这不是"猜出来的需求"，
-        而是把**已知信息不足**写成默认值——真正的门禁仍然在 ``tease_permission`` 那一侧。
-        """
-
-        signal = self.tone_signal(state, ctx.text)
-        texts = [self._record_text(record) for record in batch]
-        need = "conflict" if signal == "negative" else "chat"
-        goal = (
-            "answer"
-            if self.reply_addressing(state, ctx) in {"direct", "soft"}
-            else "continue"
-        )
-        risk = {"negative": "high", "hug": "low", "positive": "low"}.get(
-            signal, "medium"
-        )
-        stance = "cautious" if signal == "negative" else ""
-        if not stance and relationship == "stranger":
-            stance = "stranger"
-        return ResponseBrief(
-            audience=(
-                "私聊"
-                if ctx.is_private
-                else ("群聊" if self.chat_is_group(ctx.session_id) else "会话")
-            ),
-            user_need=need,
-            fact_sources=tuple(text for text in texts if text),
-            communicative_goal=goal,
-            relationship_stance=stance,
-            allowed_magnitude=magnitude,
-            context_risk=risk,
-            actions=(),
-            known_text="\n".join([*texts, *self._recent_known_text(state)]),
-            extra={"tone": signal, "relationship": relationship},
-        )
-
-    # ---- 冷却：真值在 state 里（用户 m00001 的 B2） ----
-
-    def _variation_key(self, state: WorldState) -> str:
-        """冷却记录用的键：**只有一个来源**——``state.session_id``。
-
-        上一版写入用 ``ctx.session_id``、读取用 ``state.session_id``：分组会话里两者
-        不同（``state`` 是组代表），于是 ``min_gap`` 永远算不出来，等于没有冷却。
-        """
-
-        return str(getattr(state, "session_id", "") or "")
-
-    def _variation_last_turn(self, state: WorldState) -> int | None:
-        """上次真的用了变奏的那一轮（``state.chat_seq``）；没记过就是 ``None``。"""
-
-        turns = getattr(state, "variation_turns", None)
-        if not isinstance(turns, dict):
-            return None
-        try:
-            value = int(turns.get(self._variation_key(state)) or 0)
-        except (TypeError, ValueError):
-            return None
-        return value if value > 0 else None
-
-    def _mark_variation(self, state: WorldState, turn: int) -> None:
-        """记下"这一轮用了变奏"。跟着 state 走 → 重启、重载之后冷却还在。"""
-
-        turns = getattr(state, "variation_turns", None)
-        if not isinstance(turns, dict):
-            turns = {}
-        key = self._variation_key(state)
-        if key:
-            turns[key] = int(turn)
-            state.variation_turns = turns
-
-    # ---- 三道闸：场景 / 心情 / 失败回合（用户 m00001 的 B4） ----
-
-    def _variation_scene_busy(self, state: WorldState) -> bool:
-        """场景闸：她这会儿是不是**正在干正事**（跑着持续动作 / 有计划 / 正在执行）。
-
-        上一版把 ``scene_open`` 接成了"用户口吻是 hug/positive"，那是心情不是场景，
-        所以审计里写的三道闸等于 0/3。这里换成真正可查的状态：
-        ``current_action`` / ``current_plan`` / 正在跑的动作都算"手上有事"。
-        """
-
-        if getattr(state, "current_action", None) or getattr(state, "current_plan", None):
-            return True
-        try:
-            return bool(self.action_busy(state.session_id))
-        except Exception:  # noqa: BLE001 - 场景闸读不出来时按"不忙"处理，别把整轮回复拖垮
-            return False
-
-    def _variation_mood(self, state: WorldState) -> str:
-        """心情闸：**她自己**心里是不是正好很低（低到不适合逗人）。
-
-        为什么读她自己的 ``valence`` / ``mood`` 而不是用户语气：用户语气已经由
-        ``_variation_brief`` 折成 ``context_risk="high"``（冲突轮直接全禁），
-        再拿它当"心情"就是同一件事算两遍，而且会让这道闸永远轮不到——
-        审计里"心情没接线"就是这么来的。这里只负责收掉 ``playful_tease``
-        （见 ``tease_permission`` 的 mood 闸），不否决整轮。
-
-        阈值 0.45 与 ``core.mood.BAND_CUTS`` 对齐：valence 落在「很差 / 偏差」两档
-        才算心情低；默认 0.5 是「一般」，不算。
-        """
-
-        raw = getattr(state, "valence", 0.5)
-        try:
-            valence = 0.5 if raw is None else float(raw)
-        except (TypeError, ValueError):
-            valence = 0.5
-        mood = str(getattr(state, "mood", "") or "").strip()
-        if valence < 0.45 or mood in self._VARIATION_LOW_MOOD_WORDS:
-            return "negative"
-        return ""
-
-    def _variation_turn_failed(self, state: WorldState) -> bool:
-        """失败回合闸：从她上一次开口之后，有没有没做成的工具 / 动作。
-
-        只在 ``recent_events`` 这条**她自己的流水账**里往回找，遇到 ``bot_spoke``
-        （她上一次开口）就停：再往前的是上一轮，不该影响这一轮要不要损人。
-
-        2026-10-26 加时间窗：``bot_spoke`` 只在**主动开口**时写入，被动回复不写。
-        所以她只要失败一次、之后没主动开口，扫描就会一路往回到流水账开头，
-        把很久以前的一次失败一直当成「这一轮失败了」——变奏闸被永久粘住，
-        每轮都注入「不用反讽也不用玩笑」（线上实测 12/12 命中）。
-        现在只在 ``VARIATION_FAILED_WINDOW_SECONDS`` 内认账。
-        """
-
-        tick_seconds = float(getattr(self, "tick_seconds", 5.0) or 5.0)
-        window_ticks = max(
-            1,
-            int(round(VARIATION_FAILED_WINDOW_SECONDS / max(1.0, tick_seconds))),
-        )
-        now = int(getattr(state, "world_time", 0) or 0)
-        for item in reversed(list(getattr(state, "recent_events", None) or [])):
-            if not isinstance(item, dict):
-                continue
-            kind = str(item.get("kind") or "")
-            if kind == "bot_spoke":
-                break
-            if now - int(item.get("world_time") or 0) > window_ticks:
-                break
-            detail = item.get("detail")
-            if not isinstance(detail, dict):
-                continue
-            if detail.get("infrastructure"):
-                # 环境没就绪、工具根本没被调用（刚启动还没收到消息 / 工具没注册）：
-                # 这不是"这一轮失败了"。以前它会把变奏闸锁死、只准她说干巴巴的话，
-                # 线上那 71 次全是这一支——跳过，别记成她的挫败。
-                continue
-            if kind == "tool_result" and detail.get("ok") is False:
-                return True
-            status = str(detail.get("status") or "").strip().lower()
-            if detail.get("ok") is False or status in {"failed", "error", "cancelled"}:
-                return True
-        return False
-
-    def _variation_turn_actions(self, state: WorldState) -> tuple[list[str], list[str]]:
-        """这一轮**真的做成了 / 没做成**的动作（假完成态校验的账本）。
-
-        只认她自己的流水账 ``recent_events``，从后往前、遇到 ``bot_spoke``（上一次开口）
-        就停：算的是"这一轮"，不是"历史上做过就算"。做成的进第一个列表，没做成的进
-        第二个——假完成态校验会把"没做成"的那些从证据里剔掉（说了没做的事不算做过）。
-        """
-
-        done: list[str] = []
-        failed: list[str] = []
-        for item in reversed(list(getattr(state, "recent_events", None) or [])):
-            if not isinstance(item, dict):
-                continue
-            kind = str(item.get("kind") or "")
-            if kind == "bot_spoke":
-                break
-            detail = item.get("detail")
-            if not isinstance(detail, dict):
-                continue
-            ok = detail.get("ok")
-            if kind == "tool_result":
-                name = str(detail.get("action") or detail.get("tool") or "")
-                (done if ok else failed).append(name)
-            elif kind in {"action", "move", "chain", "resume"}:
-                name = str(
-                    detail.get("type") or detail.get("to") or detail.get("schedule") or ""
-                )
-                (failed if ok is False else done).append(name)
-        return done, failed
-
-    def _variation_evidence(
-        self, state: WorldState, ctx: MessageContext, *, batch: list[dict[str, Any]], prompt: str = ""
-    ) -> list[str]:
-        """这一轮"看得见"的东西：她可以引用这里的数字 / 时间 / 已完成的事。
-
-        包含：用户原话（``ctx.text`` + 这一批消息原文）、这一轮的答复提示词、
-        她自己的事件流水账（工具结果、动作记录）。**保真校验只认这个**——
-        上一版只看 ``brief.known_text``，于是"查到的年份"被当成编造拦下，
-        而"记好了""已经发过了"这种假完成态反倒放过去。
-        """
-
-        texts: list[str] = [str(getattr(ctx, "text", "") or ""), str(prompt or "")]
-        texts.extend(self._record_text(record) for record in batch)
-        for item in list(getattr(state, "recent_events", None) or [])[-20:]:
-            if isinstance(item, dict):
-                texts.append(json.dumps(item.get("detail") or {}, ensure_ascii=False))
-        return [text for text in texts if text]
-
-    def _plan_variation(
-        self, state: WorldState, ctx: MessageContext, *, batch: list[dict[str, Any]]
-    ) -> tuple[TeaseGate | None, ResponseBrief | None]:
-        """这一轮**能不能**损一句：``(许可, brief)``；配置关着就是 ``(None, None)``。
-
-        跟上一版的分工正好反过来：这里不再掷骰子挑策略，也不再自己拼指令——只回答
-        "这一轮允不允许损、允许哪几种风格"。要不要损、损哪一句，由模型在自己的
-        JSON 里用 ``tease`` 写（用户 m00001 的 C）。冷却和频率仍然在这里当护栏。
-        """
-
-        section = getattr(self.world, "variation", None)
-        if section is None or not bool(getattr(section, "enabled", False)):
-            return None, None
-        relationship = self._variation_relationship(state, ctx)
-        magnitude = str(getattr(section, "magnitude", "") or "light")
-        brief = self._variation_brief(
-            state,
-            ctx,
-            batch=batch,
-            relationship=relationship,
-            magnitude=magnitude,
-        )
-        signal = self.tone_signal(state, ctx.text)
-        feedback: tuple[dict[str, str], ...] = ()
-        if signal == "negative":
-            # actor 必须写清是对方：她自己的反话不许回来当"用户负面反馈"
-            feedback = ({"actor": "user", "verdict": "negative"},)
-        gate = tease_permission(
-            brief,
-            recent_feedback=feedback,
-            relationship=relationship,
-            last_variation_turn=self._variation_last_turn(state),
-            turn_index=int(getattr(state, "chat_seq", 0) or 0),
-            rate=float(getattr(section, "rate", 0.15) or 0.0),
-            min_gap=int(getattr(section, "min_gap_turns", 3) or 0),
-            # ``scene_open`` 是**旧有的收放**语义（对方这一轮是亲昵 / 正面的，才放开
-            # playful_tease、mock_formal 这两种更"敢"的风格）。B4 说的"场景闸"是另一件事
-            # ——她手头正忙着要紧事就不打趣——由 ``busy`` 单独表达，两者别混成一个参数。
-            scene_open=signal in {"hug", "positive"},
-            busy=self._variation_scene_busy(state),
-            mood=self._variation_mood(state),
-            failed=self._variation_turn_failed(state),
-        )
-        return gate, brief
-
-    # ---- T12 Step 3（E2）话题层：这一轮允不允许把话拐到她自己的事上 ----
-
-    def _topic_steer_section(self) -> Any:
-        """``world.topic_steer``（旧的 ``world.json`` 没有这一段时是 ``None``）。"""
-
-        return getattr(self.world, "topic_steer", None)
-
-    def _topic_steer_enabled(self) -> bool:
-        section = self._topic_steer_section()
-        return bool(section is not None and getattr(section, "enabled", False))
-
-    def _topic_follow_ticks(self) -> int:
-        section = self._topic_steer_section()
-        return max(1, int(getattr(section, "follow_ticks", topic_steer.STEER_FOLLOW_TICKS) or 1))
-
-    def _topic_drop_ticks(self) -> int:
-        section = self._topic_steer_section()
-        return max(1, int(getattr(section, "drop_ticks", topic_steer.STEER_DROP_TICKS) or 1))
-
-    def _topic_kind_hint(self, ctx: MessageContext) -> str:
-        """提示词阶段的回合类型**预估**：只往"不许拐"的方向收紧。
-
-        真正的权威判定是模型在回复 JSON 里写的 ``request.kind``（见
-        :meth:`_apply_topic_steer`）：那边 ``help`` / ``urgent`` 一律忽略 ``own``。
-        这里猜错只会让她**少一个可选字段**，既不会让她少做事，也不会吞掉发言。
-
-        为什么不在这里读模型：拼提示词的时候这一轮的 JSON 还没生成，引擎手上
-        没有任何"这一轮是求助还是闲聊"的语义信号（``ctx.router`` 只标"这句是不是
-        冲她说的"）。所以只认最硬的几个字面信号，其余一律按 ``chat``。
-        """
-
-        text = " ".join(str(getattr(ctx, "text", "") or "").split())
-        if not text:
-            return "chat"
-        for mark in ("救命", "急事", "很急", "马上要", "立刻要", "来不及", "赶紧"):
-            if mark in text:
-                return "urgent"
-        for mark in ("帮我", "帮忙", "替我做", "麻烦你", "给我做", "帮我查", "帮我写"):
-            if mark in text:
-                return "help"
-        return "chat"
-
-    def _topic_turn_serious(self, state: WorldState, ctx: MessageContext) -> bool:
-        """这一轮该不该收着（正经 / 他正难受 / 刚叫停）：收着就不许拐走。"""
-
-        try:
-            if self._user_is_hurting(state):
-                return True
-            return bool(
-                self._banter_gate(
-                    state,
-                    "private" if bool(getattr(ctx, "is_private", False)) else "group",
-                )
-            )
-        except Exception:  # noqa: BLE001 —— 判不出来就当不正经，别把回复卡掉
-            return False
-
-    def _plan_topic_steer(
-        self, state: WorldState, ctx: MessageContext, *, kind: str = ""
-    ) -> topic_steer.SteerPermission:
-        """规则层的唯一输出：``allowed`` + 被哪一道闸挡住 + 候选（不调模型）。"""
-
-        section = self._topic_steer_section()
-        if section is None:
-            return topic_steer.SteerPermission(False, "disabled", (), "话题层没配置")
-        try:
-            return topic_steer.steer_permission(
-                state,
-                kind=str(kind or self._topic_kind_hint(ctx)),
-                serious=self._topic_turn_serious(state, ctx),
-                turn_failed=self._variation_turn_failed(state),
-                now=self._now(),
-                enabled=bool(getattr(section, "enabled", False)),
-                cooldown_turns=int(
-                    getattr(section, "cooldown_turns", topic_steer.STEER_COOLDOWN_TURNS) or 0
-                ),
-                daily_cap=int(
-                    getattr(section, "daily_cap", topic_steer.STEER_DAILY_CAP) or 0
-                ),
-            )
-        except Exception as exc:  # noqa: BLE001 —— 闸门宁可少开，也不能把回复卡掉
-            self._log("debug", f"话题层的许可没算出来，这一轮不拐：{exc}")
-            return topic_steer.SteerPermission(False, "error", (), "许可算不出来")
-
-    async def _record_topic_steer(
-        self,
-        state: WorldState,
-        phase: str,
-        row: Any,
-        *,
-        tick: int,
-        outcome: Any = None,
-        reason: str = "",
-    ) -> None:
-        """``topic_steer`` 的四种落点共用一次日志：created / reminded / followed / dropped。"""
-
-        data = dict(row or {})
-        await self._log_event(
-            state,
-            "topic_steer",
-            {
-                "phase": str(phase or ""),
-                "own": str(data.get("own") or ""),
-                "text": str(data.get("text") or "")[:120],
-                "tick": int(tick or 0),
-                "session": str(data.get("session") or state.session_id or ""),
-                "move": str(data.get("move") or "own"),
-                "reason": str(reason or ""),
-            },
-            outcome=outcome,
-        )
-
-    async def _apply_topic_steer(
-        self,
-        state: WorldState,
-        ctx: MessageContext,
-        parsed: Any,
-        *,
-        outcome: Any = None,
-    ) -> None:
-        """事后把话题层的决定落地（**不改这一轮的动作**：只记账 + 写待兑现）。
-
-        顺序：先看她有没有**接着说**挂着的那件事（转 ``followed``），再看这一轮
-        要不要拐一条新的（``own`` 必须在候选里、且这一轮仍被允许）。
-        任何一条不成立都只是"按接话处理"，绝不删她说的字。
-        """
-
-        if not self._topic_steer_enabled():
-            return
-        move, own = topic_steer.normalize_move(getattr(parsed, "topic", None))
-        say_text = " ".join(
-            str(text)
-            for item in list(getattr(parsed, "actions", None) or [])
-            if str(getattr(item, "type", "") or "") == "say"
-            for text in list(getattr(item, "messages", None) or [])
-        )
-        gate = self._plan_topic_steer(
-            state, ctx, kind=str(getattr(parsed, "request_kind", "") or "")
-        )
-        allowed = set(gate.cand_texts())
-        tick = int(getattr(state, "world_time", 0) or 0)
-        row = topic_steer.pending(state)
-        # 1) 她这一轮真的接着说下去了（自己又用了 own，或者正文提到了那件事）
-        if topic_steer.is_pending(row):
-            target = str(row.get("own") or "")
-            hit = (
-                move == "own"
-                and bool(own)
-                and (own == target or topic_steer.mentions(target, own))
-            ) or topic_steer.mentions(say_text, target)
-            if hit:
-                row = topic_steer.mark_followed(row, tick=tick, reason="mentioned")
-                topic_steer.write_pending(state, row)
-                await self._record_topic_steer(
-                    state, "followed", row, tick=tick, outcome=outcome, reason="她自己接着说下去了"
-                )
-                self._log("debug", "话题层：挂着的「%s」她自己接上了" % target)
-                row = {}
-        if move != "own":
-            return
-        # 2) 这一轮要拐一条新的：许可 + 候选必须都站得住
-        if not gate.allowed:
-            self._log(
-                "debug",
-                "话题层：这一轮不许拐（%s），topic.own 按 follow 处理"
-                % (gate.blocked_by or "未知"),
-            )
-            return
-        if own not in allowed:
-            self._log("debug", "话题层：topic.own 不在候选里（%r），按 follow 处理" % own)
-            return
-        if topic_steer.is_pending(row) and str(row.get("own") or "") == own:
-            # 同一件事已经挂在账上了：不重复开，也不重复占冷却
-            return
-        if row and str(row.get("own") or "") != own:
-            # 她又拐到另一件事上了：上一件就当放弃（否则永远挂着，也永远不算"明确放弃"）
-            old = topic_steer.mark_dropped(row, tick=tick)
-            topic_steer.write_pending(state, old)
-            await self._record_topic_steer(
-                state, "dropped", old, tick=tick, outcome=outcome, reason="她又拐到别的事上了"
-            )
-        fresh = topic_steer.open_pending(
-            state,
-            own=own,
-            text=say_text,
-            tick=tick,
-            session=str(ctx.session_id or ""),
-            follow_ticks=self._topic_follow_ticks(),
-        )
-        topic_steer.write_pending(state, fresh)
-        topic_steer.note_move(
-            state,
-            now=self._now(),
-            turn=int(getattr(state, "chat_seq", 0) or 0),
-            own=own,
-            session=self._variation_key(state),
-        )
-        await self._record_topic_steer(state, "created", fresh, tick=tick, outcome=outcome)
-
-    async def _sweep_topic_steer(self, state: WorldState) -> None:
-        """tick 里跑：把"拐走之后有没有下文"结算掉（提醒一次 → 再没提就明确放弃）。"""
-
-        if not self._topic_steer_enabled():
-            return
-        row = topic_steer.pending(state)
-        if not row:
-            return
-        tick = int(getattr(state, "world_time", 0) or 0)
-        verdict = topic_steer.tick_verdict(
-            row, tick=tick, drop_ticks=self._topic_drop_ticks()
-        )
-        if verdict == "remind":
-            fresh = topic_steer.mark_reminded(row, tick=tick)
-            topic_steer.write_pending(state, fresh)
-            await self._record_topic_steer(
-                state, "reminded", fresh, tick=tick, reason="到点还没接着说，下一轮提醒一次"
-            )
-            self._log(
-                "debug", "话题层：拐到「%s」之后还没接着说，下一轮提醒一次" % fresh.get("own")
-            )
-            return
-        if verdict == "drop":
-            fresh = topic_steer.mark_dropped(row, tick=tick)
-            topic_steer.write_pending(state, fresh)
-            await self._record_topic_steer(
-                state, "dropped", fresh, tick=tick, reason="提醒过又过了一个窗口，没再提起"
-            )
-            self._log("debug", "话题层：拐到「%s」之后一直没下文，标成放弃" % fresh.get("own"))
-
-    def style_for(
-        self, state: WorldState, session_id: str, *, direct: bool = False
-    ) -> tuple[StyleCell | None, int, str]:
-        """这一轮的表达方式：（格子、生效句数上限、进提示词的文字）。
-
-        句数上限取**更严格者**：配置上限、格子上限、群聊硬顶（2 条），
-        再加上"最近话太密"时的收紧——两条指令同时出现时不能互相抵消。
-
-        ``direct``：这一轮是**有人正在跟她说话**（@ / 私聊 / 顺着话题对她说）。
-        话太密时只提醒"短一点"，不再把她按到"能不说话就不说"——那样看着很呆。
-        """
-
-        configured = int(self.world.limits.max_messages_per_say or 3)
-        if not bool(getattr(self.world, "style_injection", True)):
-            state.last_style_cell = ""
-            state.last_say_limit = max(1, configured)
-            return None, state.last_say_limit, ""
-        cell = cell_for(state.affect, state.valence)
-        group = self.chat_is_group(session_id)
-        limit = min(configured, cell.say_limit, 2 if group else 3)
-        if self.speech_density_hint(state, direct=direct) and not direct:
-            limit = min(limit, 1)
-        limit = max(1, limit)
-        state.last_style_cell = cell.key
-        state.last_say_limit = limit
-        # 长期低落时补一句"想自己待会儿"：安全阀是行为倾向，不是给她安排动作
-        note = ""
-        if float(state.valence) < 0.35:
-            note = SELF_CARE_NOTE
-        return cell, limit, render_style_block(
-            cell, say_limit=limit, group=group, note=note
-        )
-
-    # ================= 接管回复（被 @ 时由本插件回复） =================
 
     def merge_scope(self, session_id: str) -> str:
         """合并/打断按"她"算，不按会话算。
@@ -17218,8 +1810,6 @@ class VirtualWorldEngine:
             item for item in queue if not item.get("absorbed")
         ]
         return picked
-
-    # ---- 收掉一条待回：睡觉门答过的、以及同一句话的重投 ----
 
     @staticmethod
     def _incoming_text_key(text: str) -> str:
@@ -17588,8 +2178,6 @@ class VirtualWorldEngine:
         queue.sort(key=lambda item: float(item.get("at") or 0.0))
         self._pending_replies[scope] = queue[-8:]
 
-    # ---- 本轮 batch：唯一的数据源（排序 / 去重 / 渲染 / 释放都看它） ----
-
     @staticmethod
     def _record_text(record: dict[str, Any] | None) -> str:
         """一条待回记录"给模型看的正文"（注解后的那份）。"""
@@ -17859,8 +2447,6 @@ class VirtualWorldEngine:
             count = 0
         self._interrupt_streak[scope] = (int(count) + 1, now)
 
-    # ---------------- 玩笑频率闸（「她太爱怼人」） ----------------
-
     USER_HURT_WORDS: tuple[str, ...] = (
         "难受",
         "难过",
@@ -17879,10 +2465,6 @@ class VirtualWorldEngine:
         "烦死",
         "低落",
     )
-    """（启发式）对方在说难受时的关键词。
-
-    判漏了最多是少收一句玩笑，判错了会把她安慰的话挡掉，所以只收最直白的说法。
-    """
 
     def _is_banter_line(self, text: str) -> bool:
         """（启发式）这一句像不像在怼人 / 带刺。
@@ -19814,8 +4396,6 @@ class VirtualWorldEngine:
                     origin_session=ctx.session_id,
                 )
 
-    # ================= v3.1.0: @ 解析 / 错字自纠 / 冷路径异步记账 / 接龙快通道 =================
-
     def _resolve_say_at_targets(self, state: WorldState, raw_targets: Sequence[str]) -> list[str]:
         """把 say 动作里的 ``at`` 目标解析成真实平台 user_id（支持直接写 ID 或最近群聊昵称）。"""
 
@@ -20333,13 +4913,6 @@ class VirtualWorldEngine:
         finally:
             self._echo_inflight.discard(key_lock)
 
-    # ================= 看图主动接话（S6） =================
-    #
-    # 用户口径（2026-10-19 m01267）："看图有趣就说话不应该依赖意图路由，用户有可能没装"。
-    # 所以这条路完全在 VW 自己的收消息链路里：插件侧先看一眼图（转述在插件侧，引擎
-    # 没有 vision 端口），把「这张图有点意思」登记进来；**说不说**由这一拍按既有闸门
-    # （安静期 / 每小时上限 / 睡着 / 手头有事）决定——和别的自主行为共用一个口子。
-
     async def offer_image_reaction(
         self,
         session_id: str,
@@ -20589,3224 +5162,15 @@ class VirtualWorldEngine:
         )
         return "\n".join(lines)
 
-    # ---------------- 用户画像：提示词那一段 ----------------
-
-    @staticmethod
-    def _date_text(stamp: Any) -> str:
-        """画像里的日期说成人话（``2026-09-17``）。"""
-
-        try:
-            value = float(stamp or 0.0)
-        except (TypeError, ValueError):
-            return ""
-        if value <= 0:
-            return ""
-        return time.strftime("%Y-%m-%d", time.localtime(value))
-
-    def _next_level_name(self, index: int) -> str:
-        """比当前档位再高一档叫什么（到顶了返回空串）。"""
-
-        levels = list(getattr(self.world.profile, "levels", None) or [])
-        nxt = int(index) + 1
-        if 0 <= nxt < len(levels):
-            return str(getattr(levels[nxt], "name", "") or "")
-        return ""
-
-    def person_payload(
-        self, session_id: str, user_id: str, *, include_superseded: bool = False
-    ) -> dict[str, Any] | None:
-        """把一个人的画像整理成提示词要用的 dict（关系写日期、动作写人话）。
-
-        ``include_superseded``：她提到「以前 / 之前」时把被覆盖的旧事实也带上
-        （``（旧说法）`` 前缀由 ``prompt._fact_lines`` 加）。默认只给现在还有效的。
-        """
-
-        view = self.profiles.view(
-            session_id, user_id, include_superseded=include_superseded
-        )
-        if view is None:
-            return None
-        bonds: list[dict[str, Any]] = []
-        for item in self.profiles.bonds(session_id, user_id, statuses=["current"]):
-            bonds.append(
-                {
-                    "type": str(item.get("type") or ""),
-                    "status": "current",
-                    "since": self._date_text(item.get("since")),
-                }
-            )
-        places: list[dict[str, str]] = []
-        cards_all = dict(getattr(view, "cards", {}) or {})
-        try:
-            cards_all.update(self.profiles.cards_across_groups(view.user_id))
-        except Exception:
-            pass
-        for sid, card in cards_all.items():
-            text = " ".join(str(card or "").split())
-            if not text:
-                continue
-            where = (
-                self.session_note(str(sid))
-                or self.session_group_name(str(sid))
-                or self.session_label(str(sid))
-            )
-            places.append({"where": where, "card": text, "session_id": str(sid)})
-        return {
-            "user_id": view.user_id,
-            "name": view.name,
-            "qq_name": str(getattr(view, "qq_name", "") or ""),
-            "places": places,
-            "affinities": list(view.affinities),
-            "bonds": bonds,
-            "claims": [
-                {
-                    "type": str(item.get("type") or ""),
-                    "since": self._date_text(item.get("since")),
-                    "asserted_by": str(item.get("asserted_by") or ""),
-                }
-                for item in view.claims
-            ],
-            "past": [
-                {
-                    "type": str(item.get("type") or ""),
-                    "since": self._date_text(item.get("since")),
-                    "until": self._date_text(item.get("until")),
-                }
-                for item in view.past
-            ],
-            "affinity": view.affinity,
-            # 信赖值（T15-S3）：提示词里只说"他说话你信几分"，编辑器通讯录只读展示。
-            # 它不是"采纳概率"——采纳与否由她自己按人设判断。
-            "trust": float(getattr(view, "trust", 0.0) or 0.0),
-            "trust_notes": self.profiles.trust_notes(session_id, view.user_id),
-            "level": {
-                "name": view.level.name,
-                "index": int(view.level_index or 0),
-                "prompt": view.level.prompt,
-                "deny": [
-                    self.profiles.action_label(item) for item in (view.level.deny or [])
-                ],
-                # 再熟一点会到哪一档：提示词里用它说清"现在到哪儿为止"
-                "next_name": self._next_level_name(int(view.level_index or 0)),
-            },
-            "negative": bool(getattr(view, "negative", False)),
-            "facts": [
-                {
-                    "kind": str(item.get("kind") or "other"),
-                    "text": str(item.get("text") or ""),
-                    # 状态要透传：``prompt._fact_lines`` 靠它给旧说法加「（旧说法）」
-                    # 前缀。以前这里只给 kind/text，前缀规则形同虚设。
-                    "status": str(item.get("status") or "active"),
-                }
-                for item in view.facts
-            ],
-            "call_me": view.call_me,
-            "call_him": view.call_him,
-            "qq_name": view.qq_name,
-            "cards": dict(view.cards or {}),
-            "digest": view.digest,
-            "note": view.note,
-            "message_count": view.message_count,
-            "days_known": view.days_known,
-            # 时间锚点：提示词里要能说"上次跟你说话是多久前"
-            #（想念那条线用的是同一对数，但那只在她主动找人时才算）
-            "last_talked_at": view.last_talked_at,
-            "last_seen_at": view.last_seen_at,
-        }
-
-    def other_people(
-        self, state: WorldState, session_id: str, *, exclude_user_id: str = ""
-    ) -> list[dict[str, Any]]:
-        """聊天记录里最近说过话的其他人（去重，最多按配置给几个）。"""
-
-        limit = max(1, int(self.world.profile.digest_limit))
-        rows: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for item in reversed(self.chat_window(state, session_id)):
-            user_id = str(item.get("user_id") or "")
-            if not user_id or item.get("is_self") or user_id in seen:
-                continue
-            if exclude_user_id and user_id == str(exclude_user_id):
-                continue
-            seen.add(user_id)
-            profile = self.profiles.profile(session_id, user_id)
-            if profile is None:
-                continue
-            payload = dict(profile.get("payload") or {})
-            names = [str(entry) for entry in (payload.get("names") or []) if str(entry)]
-            bonds = self.profiles.bonds(session_id, user_id, statuses=["current"])
-            rows.append(
-                {
-                    "user_id": user_id,
-                    "name": names[-1] if names else str(payload.get("qq_name") or user_id),
-                    "label": "、".join(str(bond.get("type") or "") for bond in bonds),
-                    "digest": str(profile.get("digest") or ""),
-                }
-            )
-            if len(rows) >= limit:
-                break
-        return rows
-
-    def profile_block(self, state: WorldState, ctx: MessageContext | None = None) -> str:
-        """「你在跟谁说话」那一段：当前说话人全文 + 其他人各一行。"""
-
-        if not self.profiles.enabled():
-            return ""
-        session_id = str(getattr(ctx, "session_id", "") or state.session_id)
-        user_id = str(getattr(ctx, "user_id", "") or "")
-        # 她说「以前 / 之前」时才把被覆盖的旧事实带出来（标「（旧说法）」），
-        # 平时只给现在还有效的那条——不然她分不清"现在在药店"和"以前在便利店"。
-        wants_history = memory_supersede.wants_history(
-            str(getattr(ctx, "text", "") or "")
-        )
-        person = (
-            self.person_payload(session_id, user_id, include_superseded=wants_history)
-            if user_id
-            else None
-        )
-        if person is not None:
-            person = self._apply_grudge_coldness(state, user_id, person)
-        others = self.other_people(state, session_id, exclude_user_id=user_id)
-        # 谁更值得信赖（T15-S3）：取 |trust| 最大的前 3 个，排除当前说话人
-        #（他自己的那一句已经写在他的画像段里了，不重复念）。
-        trust_rows = self.profiles.trust_ranking(session_id, limit=3, exclude=user_id)
-        return self.prompts.profile_block(
-            person,
-            others,
-            limit_others=int(self.world.profile.digest_limit),
-            trust_rows=trust_rows,
-        )
-
-    def _apply_grudge_coldness(
-        self, state: WorldState, user_id: str, person: dict[str, Any]
-    ) -> dict[str, Any]:
-        """她记着这个人的账 → 对他的**生效档位降一档**（关系、好感都不动）。
-
-        降档走的是同一套 levels 表，所以"这一档还不能做"会自动跟着变。
-        """
-
-        config = self.world.profile
-        if not bool(getattr(config, "grudge_enabled", True)):
-            return person
-        if self.grudge_for(state, user_id) is None:
-            return person
-        drop = max(0, int(getattr(config, "grudge_level_drop", 1) or 0))
-        levels = list(getattr(config, "levels", None) or [])
-        if drop <= 0 or not levels:
-            return person
-        index = max(0, int((person.get("level") or {}).get("index") or 0) - drop)
-        level = levels[index]
-        cold = dict(person)
-        cold["level"] = {
-            "name": level.name,
-            "index": index,
-            "prompt": level.prompt,
-            "deny": [self.profiles.action_label(item) for item in (level.deny or [])],
-            "next_name": self._next_level_name(index),
-            # 编辑器/调试里能看出这一档是被"气着"压下来的
-            "cold": True,
-        }
-        return cold
-
-    # ---------------- 睡眠整理 ----------------
-
     CONSOLIDATE_NAP_MINUTES = 5.0
-    """小睡的轻整理：睡得短，只做要点化 + 缩略版 + 一条梦（一段小睡一次）。"""
 
     CONSOLIDATE_MAX_PASSES = 2
-    """**一段睡眠最多整理两次**：入睡后一次、睡到后半段补一次（见配置项）。"""
 
     CONSOLIDATE_DOC_KEY = "consolidate.jobs"
-    """增量整理的存档键前缀（阶段F）：``consolidate.jobs.<会话>`` 存游标 / 分集 / 作业。"""
-
-    def consolidate_mode(self) -> str:
-        """整理走哪条路：``incremental_jobs``（阶段F，默认）还是 ``legacy``（老整窗）。"""
-
-        config = getattr(self.world, "consolidation", None)
-        return normalize_mode(getattr(config, "mode", MODE_INCREMENTAL))
-
-    # ---------------- 回想回访：到点"想起"一件事，然后主动找人 ----------------
 
     REVIEW_LINE_PREFIX = "# 你忽然想起"
 
-    def _recall_focus_user(self, state: WorldState, text: str) -> str:
-        """这段话里点名了谁（按画像里的名字 / 昵称 / QQ 号对）。"""
-
-        body = str(text or "")
-        if not body.strip():
-            return ""
-        for row in self.profiles.list_people(state.session_id, limit=200):
-            user_id = str(row.get("user_id") or "")
-            payload = dict(row.get("payload") or {})
-            names = [str(item) for item in (payload.get("names") or []) if str(item)]
-            if str(payload.get("qq_name") or ""):
-                names.append(str(payload.get("qq_name")))
-            for name in [*names, user_id]:
-                if name and len(name) >= 2 and name in body:
-                    return user_id
-        return ""
-
-    def take_due_reviews(
-        self, state: WorldState, persona_id: str = ""
-    ) -> list[dict[str, Any]]:
-        """到点该回访的记忆：按配额取几条，并把下一次回访往后排。
-
-        配额（可配）：每天最多 ``recall_daily_max`` 次、同一个人每天最多
-        ``recall_per_user_daily_max`` 次、同一件事 ``recall_topic_gap_days`` 天内不重复提。
-
-        ``persona_id`` 原样透给记忆层做隔离：回访队列绝不能跨人格。无人值守的
-        ``_tick_session`` 没有 ctx，只能传空串（"空身份命名空间"），见那里的注释。
-        """
-
-        config = self.world.profile
-        if not bool(getattr(config, "enabled", True)):
-            return []
-        now = time.time()
-        daily_max = max(0, int(getattr(config, "recall_daily_max", 5) or 0))
-        per_user_max = max(0, int(getattr(config, "recall_per_user_daily_max", 2) or 0))
-        gap_days = max(0, int(getattr(config, "recall_topic_gap_days", 7) or 0))
-        if daily_max <= 0:
-            return []
-        log = [item for item in list(getattr(state, "review_visits", None) or []) if isinstance(item, dict)]
-        today = time.strftime("%Y-%m-%d", time.localtime(now))
-        today_rows = [
-            item for item in log if str(item.get("day") or "") == today
-        ]
-        if len(today_rows) >= daily_max:
-            return []
-        per_user: dict[str, int] = {}
-        for item in today_rows:
-            key = str(item.get("user_id") or "")
-            per_user[key] = per_user.get(key, 0) + 1
-        picked: list[dict[str, Any]] = []
-        rows = self.memory.due_reviews(
-            session_ids=self.group_sessions(state.session_id),
-            persona_id=str(persona_id or ""),
-            now=now,
-            limit=8,
-        )
-        for row in rows:
-            user_id = next(
-                (
-                    str(entry)
-                    for entry in (row.get("participants") or row.get("related_users") or [])
-                    if str(entry)
-                ),
-                "",
-            )
-            if user_id and per_user.get(user_id, 0) >= per_user_max:
-                continue
-            if gap_days:
-                mentioned = [
-                    item
-                    for item in log
-                    if int(item.get("memory_id") or 0) == int(row.get("id") or 0)
-                ]
-                if mentioned and now - float(mentioned[-1].get("at") or 0.0) < gap_days * 86400:
-                    continue
-            picked.append(row)
-            per_user[user_id] = per_user.get(user_id, 0) + 1
-            if len(picked) >= 2:
-                break
-        if not picked:
-            return []
-        for row in picked:
-            step = int(row.get("recall_count") or 0)
-            days = (1.0, 3.0, 7.0, 30.0)[max(0, min(step, 3))]
-            self.memory.schedule_review(int(row["id"]), next_at=now + days * 86400)
-            user_id = next(
-                (
-                    str(entry)
-                    for entry in (row.get("participants") or row.get("related_users") or [])
-                    if str(entry)
-                ),
-                "",
-            )
-            log.append(
-                {
-                    "at": now,
-                    "day": today,
-                    "memory_id": int(row.get("id") or 0),
-                    "user_id": user_id,
-                }
-            )
-        state.review_visits = log[-100:]
-        return picked
-
-    def review_block(self, state: WorldState, persona_id: str = "") -> str:
-        """「你忽然想起」那一段：到点的回访写进提示词，给她主动找人的由头。
-
-        ``persona_id`` 只是透传（见 :meth:`take_due_reviews`）：回访的记忆必须和
-        当前人格同一个桶，否则等于把别人格的私事念给她听。
-        """
-
-        rows = self.take_due_reviews(state, persona_id)
-        if not rows:
-            return ""
-        lines: list[str] = []
-        for row in rows:
-            text = " ".join(str(row.get("content") or "").split())
-            if not text:
-                continue
-            user_id = next(
-                (
-                    str(entry)
-                    for entry in (row.get("participants") or row.get("related_users") or [])
-                    if str(entry)
-                ),
-                "",
-            )
-            name = ""
-            where = ""
-            if user_id:
-                profile = self.profiles.profile(state.session_id, user_id)
-                if profile is not None:
-                    payload = dict(profile.get("payload") or {})
-                    names = [str(item) for item in (payload.get("names") or []) if str(item)]
-                    name = names[-1] if names else str(payload.get("qq_name") or user_id)
-                where = self._person_places(state, user_id)
-            body = f"- {text}"
-            if name:
-                body += f"（关于 {name}）"
-            if where:
-                body += f"；想提就对他说（{where}）"
-            lines.append(body)
-        if not lines:
-            return ""
-        return (
-            self.REVIEW_LINE_PREFIX
-            + "\n（这些是你自己想起来的事：想提就顺口提一句，不想说也可以只放在心里）\n"
-            + "\n".join(lines)
-        )
-
-    async def maybe_consolidate(self, state: WorldState) -> dict[str, Any] | None:
-        """她睡着时整理这段经历；**一段睡眠最多两次**，不满足条件就什么都不做。
-
-        节奏（都可配）：睡下 20 分钟 → 第一次（把白天的经历消化掉）；睡满 5 小时 →
-        补一次（睡前最后聊的那几句这时才进去）。醒来这一段就结束了，下次睡下重新算。
-        小睡只做轻整理，一段一次。
-        """
-
-        config = self.world.profile
-        if not bool(getattr(config, "enabled", True)):
-            return None
-        if not bool(getattr(config, "consolidate_enabled", True)):
-            return None
-        key = str(state.session_id)
-        now = self._now()
-        incremental = self.consolidate_mode() == MODE_INCREMENTAL
-        awake = str(state.state) not in (STATE_SLEEPING, STATE_NAPPING)
-        if awake:
-            # 醒了：这一段睡眠结束，下次重新计时（增量路径下顺手把分集收口）
-            self._sleep_mark.pop(key, None)
-            self._sleep_passes.pop(key, None)
-            if incremental:
-                await self._settle_sleep_episode(key, now)
-            return None
-        mark = self._sleep_mark.get(key)
-        if mark is None:
-            started, passes = float(now), 0
-            if incremental:
-                # 重启过也算同一段：次数从存档里接着数，不重置（F2）
-                started, passes = await self._resume_sleep_episode(state, now)
-                self._episode_open.add(key)
-            self._sleep_mark[key] = float(started)
-            self._sleep_passes[key] = int(passes or 0)
-            if incremental and float(started) >= float(now):
-                # 真的刚睡下：先让她睡沉一点
-                return None
-            mark = float(started)
-        elapsed = max(0.0, float(now) - float(mark))
-        passes = int(self._sleep_passes.get(key) or 0)
-        if str(state.state) == STATE_NAPPING:
-            if not bool(getattr(config, "nap_consolidate", True)):
-                return None
-            if passes >= 1 or elapsed < self.CONSOLIDATE_NAP_MINUTES * 60:
-                return None
-            mode = "nap"
-        else:
-            first_after = max(1, int(getattr(config, "sleep_consolidate_minutes", 20) or 20))
-            late_after = int(getattr(config, "sleep_consolidate_late_minutes", 300) or 0)
-            if passes == 0:
-                if elapsed < first_after * 60:
-                    return None
-            elif passes < self.CONSOLIDATE_MAX_PASSES and late_after > 0:
-                # 第二次的条件：**睡到后半段**了（不是"距上次半小时又跑一次"）
-                if elapsed < late_after * 60:
-                    return None
-            else:
-                return None
-            mode = "full"
-        cursor = float(getattr(state, "consolidate_cursor", 0.0) or 0.0)
-        if cursor and now - cursor < 60:
-            # 同一瞬间被别的路径也触发过：只认一次
-            return None
-        result = await self.consolidate_now(state, mode=mode)
-        if result is not None:
-            self._sleep_passes[key] = passes + 1
-            if incremental and bool(result.get("ok")):
-                # 这一段的次数落盘：重启之后接着数（只有真整理成过才算一次）
-                await self._note_sleep_pass(key, passes + 1)
-        return result
-
-    async def consolidate_now(
-        self, state: WorldState, *, mode: str = "full", dry_run: bool = False
-    ) -> dict[str, Any] | None:
-        """立刻整理一次（睡眠到点 / 编辑器手动点）。
-
-        ``dry_run=True``：只跑一遍模型给你们看（提示词 + 模型原话 + 解析结果），不写库。
-        """
-
-        if self.consolidator is None:
-            return None
-        session_id = str(state.session_id)
-        if self.consolidate_mode() == MODE_INCREMENTAL:
-            # 阶段F：按登记序号做增量作业（一次作业 = 一个事务，见 _incremental_consolidate）
-            return await self._incremental_consolidate(state, mode=mode, dry_run=dry_run)
-        records = self.chat_window(state, session_id)
-        result = await self.consolidator.run(
-            session_id=session_id,
-            llm=(
-                (lambda system, prompt: self._ask_consolidate(session_id, system, prompt))
-                if self.consolidate_llm is not None
-                else None
-            ),
-            mode=mode,
-            chat_records=records,
-            # 素材带来源标签：群和私聊共用一个世界，不标出"这是哪儿说的"，
-            # 模型会把两处的对话压成同一件事（记忆还是各存各的，只是标签不同）
-            session_labels=self.session_labels(state),
-            current_session=session_id,
-            persona_text=await self._persona_text(session_id),
-            pending=self._consolidate_pending(state),
-            dry_run=dry_run,
-            # 她此刻在哪儿：整理写记忆时可选 node_id 的枚举把这儿排第一
-            current_node=state.node_id,
-        )
-        if dry_run:
-            return {
-                "mode": mode,
-                "ok": bool(result.ok),
-                "note": result.note,
-                "dry_run": True,
-                "preview": result.preview,
-                "raw": result.raw,
-                "parsed": result.parsed,
-            }
-        # 游标用引擎时钟（和 maybe_consolidate 的记账同一个域，测试里可以推进假时钟）
-        state.consolidate_cursor = self._now()
-        if result.dream:
-            state.last_dream = result.dream
-        await self._log_event(
-            state,
-            "consolidate",
-            {
-                "mode": mode,
-                "ok": bool(result.ok),
-                "note": result.note or result.summary(),
-                "memories": result.memories,
-                "folded": result.folded,
-                "facts": result.facts,
-                "relations": result.relations,
-                "digests": result.digests,
-                "dream": result.dream,
-                "skipped": result.skipped[:5],
-                # 模型原话也留一份：整理结果不对时不用再复现
-                "raw": result.raw[:600],
-            },
-        )
-        return {
-            "mode": mode,
-            "ok": bool(result.ok),
-            "note": result.note or result.summary(),
-            "summary": result.summary(),
-            "dream": result.dream,
-            "skipped": result.skipped[:5],
-            "raw": result.raw[:600],
-            "counts": {
-                "memories": result.memories,
-                "merged": result.merged,
-                "folded": result.folded,
-                "facts": result.facts,
-                "relations": result.relations,
-                "digests": result.digests,
-                "affinity": result.affinity,
-            },
-        }
-
-    # ---------------- 阶段F：增量整理作业（登记序号 + 短事务） ----------------
-
-    def _consolidate_doc_key(self, session_id: str) -> str:
-        return f"{self.CONSOLIDATE_DOC_KEY}.{session_id}"
-
-    def _empty_consolidate_doc(self) -> dict[str, Any]:
-        return {"cursor": 0, "episode": None, "jobs": {}}
-
-    async def _load_consolidate_doc(self, session_id: str) -> dict[str, Any]:
-        """把这一份存档读出来；坏了也不炸——当作"还没有整理过"。"""
-
-        doc = self._empty_consolidate_doc()
-        try:
-            raw = await self.db.call("kv_get", self._consolidate_doc_key(session_id))
-        except Exception as exc:  # 读不出来就当空文档：整理可以慢慢再来
-            self._log("debug", f"整理存档读不出来：{exc}")
-            return doc
-        if not isinstance(raw, dict):
-            return doc
-        doc["cursor"] = max(0, int(raw.get("cursor") or 0))
-        episode = raw.get("episode")
-        if isinstance(episode, dict):
-            try:
-                doc["episode"] = EpisodeRecord.from_dict(episode)
-            except Exception:
-                doc["episode"] = None
-        jobs: dict[str, JobRecord] = {}
-        for job_id, item in dict(raw.get("jobs") or {}).items():
-            if not isinstance(item, dict):
-                continue
-            try:
-                record = JobRecord.from_dict({**item, "id": str(item.get("id") or job_id)})
-            except Exception:
-                continue
-            jobs[str(job_id)] = record
-        doc["jobs"] = jobs
-        return doc
-
-    def _dump_consolidate_doc(self, doc: dict[str, Any]) -> dict[str, Any]:
-        episode = doc.get("episode")
-        return {
-            "cursor": int(doc.get("cursor") or 0),
-            "episode": episode.as_dict() if isinstance(episode, EpisodeRecord) else None,
-            "jobs": {
-                str(job_id): job.as_dict()
-                for job_id, job in dict(doc.get("jobs") or {}).items()
-                if isinstance(job, JobRecord)
-            },
-        }
-
-    async def _save_consolidate_doc(self, session_id: str, doc: dict[str, Any]) -> None:
-        """存档只有"作业记账"（游标 / 分集 / 作业表），写失败不影响记忆本身。"""
-
-        try:
-            await self.db.call("kv_set", self._consolidate_doc_key(session_id), self._dump_consolidate_doc(doc))
-        except Exception as exc:
-            self._log("debug", f"整理存档写不进去：{exc}")
-
-    def _prune_jobs(self, doc: dict[str, Any]) -> None:
-        """作业记多了就按"最久没动"淘汰**已了结**的那些（没跑完的留着给面板看）。"""
-
-        limit = max(1, int(getattr(self.world.consolidation, "keep_jobs", 40) or 40))
-        jobs = dict(doc.get("jobs") or {})
-        if len(jobs) <= limit:
-            return
-        settled = sorted(
-            (job for job in jobs.values() if isinstance(job, JobRecord) and job.settled),
-            key=lambda item: (float(item.updated_at or 0.0), item.id),
-        )
-        for job in settled[: max(0, len(jobs) - limit)]:
-            jobs.pop(job.id, None)
-        doc["jobs"] = jobs
-
-    async def _resume_sleep_episode(self, state: WorldState, now: float) -> tuple[float, int]:
-        """睡下了：接着上一条分集跑（重启也算同一段），没有就开一条新的。
-
-        返回 ``(这段睡眠的起始时刻, 已经整理过几次)``。**次数从存档里读**，
-        所以进程重启不会把"一段最多两次"重新送她两次（F2）。
-        """
-
-        session_id = str(state.session_id)
-        kind = "nap" if str(state.state) == STATE_NAPPING else "sleep"
-        doc = await self._load_consolidate_doc(session_id)
-        episode = doc.get("episode")
-        if isinstance(episode, EpisodeRecord) and episode.open and str(episode.kind) == kind:
-            return float(episode.started_at or now), int(episode.passes or 0)
-        if isinstance(episode, EpisodeRecord) and episode.open:
-            # 上一段没收口（小睡接整觉 / 崩在睡眠里）：先合上再开新的
-            episode.closed_at = float(now)
-        fresh = EpisodeRecord(
-            id=f"episode-{int(float(now))}-{hashlib.sha1(session_id.encode('utf-8')).hexdigest()[:6]}",
-            session_id=session_id,
-            node_id=str(getattr(state, "node_id", "") or ""),
-            kind=kind,
-            started_at=float(now),
-            cursor=int(doc.get("cursor") or 0),
-        )
-        doc["episode"] = fresh
-        await self._save_consolidate_doc(session_id, doc)
-        return float(now), 0
-
-    async def _settle_sleep_episode(self, session_id: str, now: float) -> None:
-        """醒了：把这一段睡眠的分集收口（每一段醒着的时间只查一次存档）。"""
-
-        key = str(session_id)
-        if key in self._episode_checked and key not in self._episode_open:
-            return
-        self._episode_checked.add(key)
-        self._episode_open.discard(key)
-        doc = await self._load_consolidate_doc(key)
-        episode = doc.get("episode")
-        if isinstance(episode, EpisodeRecord) and episode.open:
-            episode.closed_at = float(now)
-            doc["episode"] = episode
-            await self._save_consolidate_doc(key, doc)
-
-    async def _note_sleep_pass(self, session_id: str, passes: int) -> None:
-        """这一段的次数落盘（进程重启后接着数）。"""
-
-        doc = await self._load_consolidate_doc(session_id)
-        episode = doc.get("episode")
-        if not isinstance(episode, EpisodeRecord):
-            return
-        episode.passes = max(0, int(passes or 0))
-        doc["episode"] = episode
-        await self._save_consolidate_doc(session_id, doc)
-
-    def _next_consolidate_job(
-        self, session_id: str, doc: dict[str, Any], latest: int, *, mode: str, now: float
-    ) -> JobRecord | None:
-        """下一件该做的作业：先把欠账（失败退避到点的）补完，再按游标开新的。"""
-
-        jobs: dict[str, JobRecord] = dict(doc.get("jobs") or {})
-        owed = [job for job in jobs.values() if job.open and retry_due(job, now)]
-        if owed:
-            owed.sort(key=lambda item: (float(item.created_at or 0.0), item.id))
-            return owed[0]
-        cursor = max(0, int(doc.get("cursor") or 0))
-        if int(latest) <= cursor:
-            return None
-        work = "nap" if str(mode) == "nap" else "full"
-        job_id = job_id_for(session_id, from_seq=cursor, to_seq=int(latest), mode=work)
-        known = jobs.get(job_id)
-        if known is not None:
-            if known.settled:
-                # 作业做完了但游标没推上去（崩在两次写之间）：先把游标补齐
-                doc["cursor"] = max(cursor, int(known.next_seq or known.to_seq or cursor))
-                doc["_dirty"] = True
-            return None
-        episode = doc.get("episode")
-        job = JobRecord(
-            id=job_id,
-            session_id=session_id,
-            mode=work,
-            episode_id=str(getattr(episode, "id", "") or ""),
-            from_seq=cursor,
-            to_seq=int(latest),
-            next_seq=cursor,
-            created_at=float(now),
-            updated_at=float(now),
-        )
-        jobs[job_id] = job
-        doc["jobs"] = jobs
-        return job
-
-    async def _incremental_consolidate(
-        self, state: WorldState, *, mode: str = "full", dry_run: bool = False
-    ) -> dict[str, Any] | None:
-        """阶段F 的入口：一次调用做最多 ``consolidation.jobs_per_sleep`` 件作业。"""
-
-        session_id = str(state.session_id)
-        now = self._now()
-        if dry_run:
-            # 想看看模型会说什么：拿"游标之后还没整理的那一段"当素材试跑，不写任何东西
-            return await self._preview_incremental(state, mode=mode, now=now)
-        doc = await self._load_consolidate_doc(session_id)
-        # 信赖值衰减（T15-S3）：只在夜间整理里跑一次，**只有负信赖**朝 0 靠拢 10%
-        #（正信赖不淡——信得过就是信得过）。失败只记一句，绝不阻断整理。
-        try:
-            faded = self.profiles.decay_trust(session_id, now=now)
-        except Exception as exc:
-            faded = []
-            self._log("warn", f"信赖衰减没跑成（不影响整理）：{exc}")
-        latest = int(await self.db.call("latest_source_event_seq") or 0)
-        budget = max(0, int(getattr(self.world.consolidation, "jobs_per_sleep", 4) or 0))
-        runs: list[dict[str, Any]] = []
-        while budget > 0:
-            job = self._next_consolidate_job(session_id, doc, latest, mode=mode, now=now)
-            if job is None:
-                break
-            runs.append(await self._run_consolidate_job(state, doc, job, now=self._now()))
-            budget -= 1
-        if doc.pop("_dirty", False) and not runs:
-            await self._save_consolidate_doc(session_id, doc)
-        counts: dict[str, int] = {}
-        dreams: list[str] = []
-        skipped: list[str] = []
-        raw = ""
-        for item in runs:
-            for key, value in dict(item.get("counts") or {}).items():
-                counts[key] = int(counts.get(key) or 0) + int(value or 0)
-            if item.get("dream"):
-                dreams.append(str(item["dream"]))
-            skipped.extend([str(one) for one in (item.get("skipped") or [])])
-            if item.get("raw"):
-                raw = str(item["raw"])
-        ok = bool(runs) and all(bool(item.get("ok")) for item in runs)
-        if not runs:
-            note = "还没有新的经历要整理"
-        elif ok:
-            note = "；".join(str(item.get("note") or "") for item in runs if item.get("note"))
-        else:
-            note = "；".join(str(item.get("note") or item.get("error") or "") for item in runs)
-        return {
-            "mode": mode,
-            "ok": ok,
-            "note": note,
-            "summary": note,
-            "dream": dreams[-1] if dreams else "",
-            "skipped": skipped[:5],
-            "raw": raw[:600],
-            "counts": counts,
-            "jobs": [item.get("job") or {} for item in runs],
-            "cursor": int(doc.get("cursor") or 0),
-        }
-
-    async def _job_material(
-        self, state: WorldState, job: JobRecord
-    ) -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]]]:
-        """把这一段的素材冻出来：``(WindowPlan, 整理器认的行, 来源事件行)``。"""
-
-        window = max(1, int(getattr(self.world.consolidation, "window", 200) or 200))
-        rows = await self.db.call(
-            "list_source_events_window",
-            after_seq=int(job.from_seq),
-            to_seq=int(job.to_seq),
-            limit=window,
-        )
-        plan = plan_window(
-            list(rows or []),
-            session_id=str(job.session_id or state.session_id),
-            from_seq=int(job.from_seq),
-            to_seq=int(job.to_seq),
-            limit=window,
-        )
-        return plan, window_chat_rows(plan.rows), list(plan.rows)
-
-    async def _preview_incremental(
-        self, state: WorldState, *, mode: str = "full", now: float = 0.0
-    ) -> dict[str, Any]:
-        """只试跑：拿还没整理的那一段素材问一次模型，什么都不写。"""
-
-        session_id = str(state.session_id)
-        if self.consolidate_llm is None:
-            return {"mode": mode, "ok": False, "note": "没有可用的整理模型", "dry_run": True,
-                    "preview": "", "raw": "", "parsed": {}}
-        doc = await self._load_consolidate_doc(session_id)
-        cursor = max(0, int(doc.get("cursor") or 0))
-        latest = int(await self.db.call("latest_source_event_seq") or 0)
-        probe = JobRecord(
-            id=job_id_for(session_id, from_seq=cursor, to_seq=latest, mode="full"),
-            session_id=session_id,
-            mode="full",
-            from_seq=cursor,
-            to_seq=latest,
-        )
-        plan, records, _rows = await self._job_material(state, probe)
-        if plan.empty:
-            return {"mode": mode, "ok": False, "note": "还没有新的经历要整理", "dry_run": True,
-                    "preview": "", "raw": "", "parsed": {}}
-        system, prompt = self.consolidator.build_prompt(
-            session_id=session_id,
-            records=records,
-            mode=mode,
-            persona_text=await self._persona_text(session_id),
-            pending=self._consolidate_pending(state),
-            session_labels=self.session_labels(state),
-            current_session=session_id,
-            now=now or self._now(),
-            current_node=state.node_id,
-        )
-        if not system:
-            return {"mode": mode, "ok": False, "note": "没有可用的整理模型", "dry_run": True,
-                    "preview": "", "raw": "", "parsed": {}}
-        reply = await self._ask_consolidate(session_id, system, prompt)
-        parsed = extract_json_object(reply or "")
-        return {
-            "mode": mode,
-            "ok": bool(parsed),
-            "note": "试跑：没有写任何东西",
-            "dry_run": True,
-            "preview": prompt,
-            "raw": str(reply or "")[:600],
-            "parsed": parsed if isinstance(parsed, dict) else {},
-        }
-
-    async def _run_consolidate_job(
-        self, state: WorldState, doc: dict[str, Any], job: JobRecord, *, now: float
-    ) -> dict[str, Any]:
-        """一件作业：短锁领作业 + 冻结素材 → **锁外**问模型 → 校验 → 一个事务提交。
-
-        规矩（计划 §10 F2/F3）：素材在作业里冻住（重试用同一段）；失败**不推进游标、不占
-        已完成次数**；成功时"记忆 + 画像 + 事实 + 游标 + 作业"在**同一个事务**里落，
-        不许部分成功却标全成功。
-        """
-
-        session_id = str(job.session_id or state.session_id)
-        jobs: dict[str, JobRecord] = dict(doc.get("jobs") or {})
-        jobs[job.id] = job
-        doc["jobs"] = jobs
-        job.claim(now)
-        # 领作业先落一次盘：这一步崩了下次也是"同一段素材、重试次数 +1"
-        await self._save_consolidate_doc(session_id, doc)
-        plan, records, event_rows = await self._job_material(state, job)
-        job.next_seq = int(plan.next_seq)
-        job.event_ids = list(plan.event_ids)
-        job.item_count = len(plan.rows)
-        if plan.empty:
-            # 空区间：没有素材要整理，但游标要往前走（不然每轮都重读同一段空区间）
-            job.no_change(now, note="这一段没有新素材")
-            doc["cursor"] = max(int(doc.get("cursor") or 0), int(job.next_seq))
-            jobs[job.id] = job
-            await self._save_consolidate_doc(session_id, doc)
-            return {"mode": job.mode, "ok": True, "note": job.note, "job": job_summary(job), "counts": {}}
-
-        if self.consolidate_llm is None:
-            job.fail(now, "没有可用的整理模型")
-            jobs[job.id] = job
-            await self._save_consolidate_doc(session_id, doc)
-            return {"mode": job.mode, "ok": False, "note": job.error, "job": job_summary(job), "counts": {}}
-
-        known = self.consolidator.known_ids(session_id, records)
-        allowed = self.consolidator.memory_ids(session_id, limit=max(120, len(records)))
-        aliases = window_aliases(event_rows)
-        system, prompt = self.consolidator.build_prompt(
-            session_id=session_id,
-            records=records,
-            mode=job.mode,
-            persona_text=await self._persona_text(session_id),
-            pending=self._consolidate_pending(state),
-            session_labels=self.session_labels(state),
-            current_session=session_id,
-            now=now,
-            current_node=state.node_id,
-        )
-        if not system:
-            job.fail(now, "没有可用的整理模型")
-            jobs[job.id] = job
-            await self._save_consolidate_doc(session_id, doc)
-            return {"mode": job.mode, "ok": False, "note": job.error, "job": job_summary(job), "counts": {}}
-
-        try:
-            # 慢调用放在让出世界状态锁的那一段里：别人能照常跟她说话
-            async with self.state_lock_yielded(state):
-                reply = await self._ask_consolidate(session_id, system, prompt)
-        except Exception as exc:  # 让锁失败之类：算这一件作业的失败，不炸整轮
-            reply = None
-            self._log("debug", f"整理作业让锁失败：{exc}")
-        if not reply:
-            job.fail(now, "整理模型没有回应")
-            jobs[job.id] = job
-            await self._save_consolidate_doc(session_id, doc)
-            return {
-                "mode": job.mode, "ok": False, "note": job.error, "error": job.error,
-                "job": job_summary(job), "counts": {},
-            }
-        parsed = extract_json_object(reply or "")
-        if not isinstance(parsed, dict):
-            job.fail(now, "整理模型没有给出可用的 JSON")
-            jobs[job.id] = job
-            await self._save_consolidate_doc(session_id, doc)
-            return {
-                "mode": job.mode, "ok": False, "note": job.error, "error": job.error,
-                "job": job_summary(job), "counts": {}, "raw": str(reply)[:600],
-            }
-        # 信赖值（T15-S3 日常通道 A）：``trust`` 不在 ``validate_proposal`` 的字段白名单里，
-        # 先摘出来自己核验（人认识、范围 ±0.05、证据能在素材里核对到），否则它只会变成
-        # 一条"不认识的字段 trust"被丢掉。
-        trust_raw = self.consolidator.take_trust(parsed)
-        trust_skipped: list[str] = []
-        trust_items: list[dict[str, Any]] = []
-        try:
-            trust_items = self.consolidator.validate_trust_items(
-                trust_raw,
-                session_id=session_id,
-                material=event_rows,
-                now=now,
-                known=known,
-                skipped=trust_skipped,
-            )
-        except Exception as exc:  # 核验本身出错：这次不计分，但整理照跑
-            self._log("warn", f"信赖证据核验失败（这次不计分）：{exc}")
-        validated = validate_proposal(
-            parsed,
-            known=known,
-            allowed_memory_ids=allowed,
-            material=event_rows,
-            aliases=aliases,
-            session_id=session_id,
-            now=now,
-        )
-        validated.skipped.extend(trust_skipped)
-        payload = stamp_operation_keys(validated.payload, job.id)
-        # 梦单独一类素材（F4）：从这一次的提交里摘出来，走自己的事务与预算
-        dream_text = str(payload.pop("dream", "") or "")
-        # 谈资（T8-2 夜间通道）和梦一样是"单独一类"：不进记忆/事实，事务后逐条登记
-        talk_items = [item for item in (payload.pop("talk", []) or []) if isinstance(item, Mapping)]
-        counts: dict[str, int] = {}
-        try:
-            if not validated.changed:
-                job.no_change(now, note="模型说没有什么要记的")
-                jobs[job.id] = job
-                doc["cursor"] = max(int(doc.get("cursor") or 0), int(job.next_seq))
-                await self._save_consolidate_doc(session_id, doc)
-            else:
-                def commit(_conn: Any) -> Any:
-                    outcome = self.consolidator.apply_proposal(
-                        session_id, payload, mode=job.mode, now=now, known=known
-                    )
-                    job.finish(
-                        now,
-                        counts={
-                            "memories": outcome.memories,
-                            "merged": outcome.merged,
-                            "folded": outcome.folded,
-                            "facts": outcome.facts,
-                            "relations": outcome.relations,
-                            "digests": outcome.digests,
-                            "affinity": outcome.affinity,
-                        },
-                        note=outcome.summary(),
-                    )
-                    doc["cursor"] = max(int(doc.get("cursor") or 0), int(job.next_seq))
-                    jobs[job.id] = job
-                    doc["jobs"] = jobs
-                    self._prune_jobs(doc)
-                    # 游标与写入同一事务：崩在这里就整体回滚，下次重取这一段
-                    self.db.raw.kv_set(
-                        self._consolidate_doc_key(session_id), self._dump_consolidate_doc(doc)
-                    )
-                    return outcome
-
-                outcome = await self.db.transaction(commit)
-                counts = {
-                    "memories": outcome.memories,
-                    "merged": outcome.merged,
-                    "folded": outcome.folded,
-                    "facts": outcome.facts,
-                    "relations": outcome.relations,
-                    "digests": outcome.digests,
-                    "affinity": outcome.affinity,
-                }
-        except Exception as exc:
-            # 事务回滚了：作业记一次失败（退避后重取同一段素材），游标不动
-            job.fail(now, f"整理提交失败：{exc}")
-            jobs[job.id] = job
-            doc["jobs"] = jobs
-            await self._save_consolidate_doc(session_id, doc)
-            self._log("debug", f"整理作业提交失败：{exc}")
-            await self._log_event(
-                state,
-                "consolidate",
-                {"mode": job.mode, "job": job.id, "ok": False, "error": job.error,
-                 "attempts": job.attempts, "from_seq": job.from_seq, "to_seq": job.to_seq},
-            )
-            return {
-                "mode": job.mode, "ok": False, "note": job.error, "error": job.error,
-                "job": job_summary(job), "counts": {},
-            }
-        # 信赖值（T15-S3）：事务**外**落库（画像是 payload 字段，跟记忆不是一个事务）。
-        # 幂等靠 ``source_kind="consolidate"`` + ``source_id="{作业}:{类别}"``：同一件作业
-        # 重试、同一个人同一种判断，只会加一次分。写失败只 WARN，不影响这次整理。
-        if trust_items:
-            try:
-                applied_trust = self.consolidator.apply_trust_items(
-                    session_id,
-                    trust_items,
-                    now=now,
-                    source_id=str(job.id),
-                )
-            except Exception as exc:
-                applied_trust = 0
-                self._log("warn", f"信赖值没写进去（不影响整理）：{exc}")
-            if applied_trust:
-                counts["trust"] = applied_trust
-        dream = ""
-        if dream_text:
-            dream = await self._commit_dream(state, doc, dream_text, job=job, now=now)
-        if talk_items:
-            try:
-                talked = await self._commit_talk(state, talk_items, job=job)
-            except Exception as exc:  # 谈资没登记不影响这次整理已经提交的记忆
-                talked = 0
-                self._log("debug", f"夜间谈资没登记：{exc}")
-            if talked:
-                counts["talk"] = talked
-        await self._log_event(
-            state,
-            "consolidate",
-            {
-                "mode": job.mode,
-                "job": job.id,
-                "ok": True,
-                "from_seq": job.from_seq,
-                "to_seq": job.to_seq,
-                "items": job.item_count,
-                "memories": counts.get("memories", 0),
-                "facts": counts.get("facts", 0),
-                "relations": counts.get("relations", 0),
-                "folded": counts.get("folded", 0),
-                "trust": counts.get("trust", 0),
-                "skipped": validated.skipped[:5],
-                "dream": dream,
-                "raw": str(reply)[:600],
-            },
-        )
-        return {
-            "mode": job.mode,
-            "ok": True,
-            "note": job.note or "整理完了",
-            "job": job_summary(job),
-            "counts": counts,
-            "skipped": validated.skipped[:5],
-            "raw": str(reply)[:600],
-            "dream": dream,
-        }
-
-    async def _commit_dream(
-        self, state: WorldState, doc: dict[str, Any], text: str, *, job: JobRecord, now: float
-    ) -> str:
-        """梦（阶段F4）：单独一类素材、独立的作业与事务，失败不影响记忆提交。"""
-
-        config = getattr(self.world, "dream", None)
-        if not bool(getattr(config, "enabled", False)):
-            return ""
-        chance = max(0.0, min(1.0, float(getattr(config, "chance", 0.3) or 0.0)))
-        if chance <= 0.0 or not (self.rng.random() < chance):
-            return ""
-        dream_job = JobRecord(
-            id=job_id_for(str(job.session_id), from_seq=job.from_seq, to_seq=job.to_seq, mode="dream"),
-            session_id=str(job.session_id),
-            mode="dream",
-            episode_id=str(job.episode_id or ""),
-            from_seq=int(job.from_seq),
-            to_seq=int(job.to_seq),
-            next_seq=int(job.next_seq),
-        )
-        dream_job.claim(now)
-        jobs: dict[str, JobRecord] = dict(doc.get("jobs") or {})
-        jobs[dream_job.id] = dream_job
-        doc["jobs"] = jobs
-        try:
-            def commit(_conn: Any) -> Any:
-                written = self.consolidator.apply_proposal(
-                    str(job.session_id), {"dream": text}, mode="full", now=now, known=None
-                )
-                dream_job.finish(now, counts={"dream": 1}, note="做了个梦")
-                jobs[dream_job.id] = dream_job
-                doc["jobs"] = jobs
-                self._prune_jobs(doc)
-                self.db.raw.kv_set(
-                    self._consolidate_doc_key(str(job.session_id)), self._dump_consolidate_doc(doc)
-                )
-                return written
-
-            written = await self.db.transaction(commit)
-        except Exception as exc:
-            dream_job.fail(now, f"梦没记下：{exc}")
-            jobs[dream_job.id] = dream_job
-            doc["jobs"] = jobs
-            await self._save_consolidate_doc(str(job.session_id), doc)
-            self._log("debug", f"梦没记下：{exc}")
-            return ""
-        dream = str(getattr(written, "dream", "") or text)
-        try:
-            # 梦也可以变成谈资，但要标清"这是梦、不是真事"（F4）
-            await self.register_source_topic(
-                state,
-                summary=f"做了个梦：{dream}",
-                source_kind=SOURCE_KIND_DREAM,
-                facts=(dream,),
-                episode_id=str(getattr(doc.get("episode"), "id", "") or job.episode_id or ""),
-                source_event_ids=(),
-                details={"dream": True, "unreal": True, "job": dream_job.id},
-                # 梦排在"聊天里聊出来的事"后面：默认门槛 0.5 下不会被她主动提，
-                # 只有把「多要紧的事才主动提」调到很低，梦才会自己冒出来。
-                importance=0.4,
-                topic_id=dream_job.id,
-                # 梦里可能出现任何东西——她白天听来的私事、别人的秘密，都可能在梦里
-                # 重演一遍。梦不是"她真的干过的事"，讲出去既没根据又可能漏别人的话，
-                # 所以直接按私密档记（清单 §2.2 对梦素材的口径），只在本会话说。
-                sensitivity=VISIBILITY_PRIVATE,
-                origin_session_id=str(state.session_id or ""),
-            )
-        except Exception as exc:  # 谈资没登记不影响梦本身
-            self._log("debug", f"梦的谈资没登记：{exc}")
-        return dream
-
-    async def _commit_talk(
-        self, state: WorldState, items: Iterable[Any], *, job: JobRecord
-    ) -> int:
-        """夜间通道（T8-2）：整理时从当天对话里抽出"以后可以聊的事"。
-
-        每条都已经过 :func:`core.consolidate_jobs.validate_proposal`（摘要 ≤40 字、
-        来源事件必须在这批素材里）。这里再过一遍质量闸（有具体动作或结果、不是第三人称
-        叙述、importance ≥ 0.35），同一 source 只说一次，同一 topic 冷却 7 天。
-        谈资登记失败不影响这次整理已经提交的记忆。
-        """
-
-        written = 0
-        for item in items or ():
-            if not isinstance(item, Mapping):
-                continue
-            summary = " ".join(str(item.get("summary") or "").split())
-            ids = [
-                str(one) for one in (item.get("source_event_ids") or ())
-                if str(one or "").strip()
-            ]
-            quote = " ".join(str(item.get("quote") or "").split())
-            if not summary or not ids:
-                continue
-            topic = await self.record_chat_share(
-                state,
-                summary,
-                source_event_ids=ids,
-                facts=(quote,) if quote else (),
-                session_id=str(job.session_id or state.session_id),
-                importance=0.5,
-                details={"nightly": True, "job": job.id},
-            )
-            if topic is not None:
-                written += 1
-        return written
-
-    def _consolidate_pending(self, state: WorldState) -> list[str]:
-        """还挂着的事（未完成的线索 / 约定）：整理时要优先"重放"它们。"""
-
-        rows: list[str] = []
-        thread = self._active_thread(state)
-        if thread is not None:
-            rows.append(f"还没完的事：{thread.get('title') or '一件事'}")
-        for item in list(getattr(state, "event_digest", None) or [])[-3:]:
-            rows.append(f"最近的事：{item}")
-        return rows
-
     GROUP_LIVELY_COOLDOWN_SECONDS = 300.0
-    """「群里很热闹」这条情绪脉冲最多 5 分钟结算一次（不然刷屏会把孤独扣光）。"""
-
-    def _group_lively_allowed(self, session_id: str, now: float) -> bool:
-        last = float(self._group_lively_at.get(str(session_id), 0.0) or 0.0)
-        if now - last < self.GROUP_LIVELY_COOLDOWN_SECONDS:
-            return False
-        self._group_lively_at[str(session_id)] = float(now)
-        return True
-
-    def _update_miss(self, state: WorldState) -> None:
-        """「想念」每分钟长一点：只算"她没跟这个人说话"的人。
-
-        群里再热闹也不算陪她（见 ``EVENT_EFFECTS["group_lively"]``），所以
-        群里刷一天也可能攒出"有点想主人了"——这正是主动去找他的动机。
-
-        两件事分开看：
-
-        - **见过**（`last_seen_at`）：他在群里露过面就算，只用来判断"他在不在"；
-        - **聊过**（`last_talked_at`）：他直接跟她说过话才算陪过她——想念只认这个。
-
-        每次清零之后会随机等一段时间（``miss_cooldown_min/max_minutes``）再开始涨，
-        所以"想他"不是固定节拍：有时一下午就想，有时一整天都没想起来。
-
-        另外**越孤独涨得越快**（``miss_loneliness_weight``）：没人陪她的时候，
-        她更容易想起某个具体的人；刚聊得热乎时就不太会惦记。
-        """
-
-        config = self.world.profile
-        if not bool(getattr(config, "enabled", True)):
-            return
-        now = self._now()
-        minutes = max(0.1, float(self.tick_seconds) / 60.0)
-        rate = max(0.0, float(getattr(config, "miss_growth_per_min", 0.0006) or 0.0))
-        if rate <= 0:
-            return
-        lonely = max(0.0, min(1.0, float(state.loneliness or 0.0)))
-        lonely_bonus = 1.0 + max(
-            0.0, float(getattr(config, "miss_loneliness_weight", 0.8) or 0.0)
-        ) * lonely
-        miss = dict(state.miss or {})
-        ready = dict(getattr(state, "miss_ready_at", None) or {})
-        for user_id in list(state.user_presence.keys()):
-            uid = str(user_id or "")
-            if not uid:
-                continue
-            view = self.profiles.view(state.session_id, uid)
-            if view is None:
-                continue
-            # 不喜欢的人不惦记：挂过"讨厌的人 / 敌人"、或者好感是负的，直接清零不算
-            if self._miss_ignored(view):
-                miss.pop(uid, None)
-                ready.pop(uid, None)
-                continue
-            # 刚聊过 / 刚去找过他：先随机等一段，再开始想
-            open_at = float(ready.get(uid) or 0.0)
-            if open_at <= 0:
-                open_at = self._next_miss_open_at(now)
-                ready[uid] = open_at
-                miss[uid] = 0.0
-                continue
-            if now < open_at:
-                miss[uid] = 0.0
-                continue
-            # 越亲近越想：陌生人不会让她惦记
-            bond_bonus = 0.4 * max(0, len(view.affinities) - 1)
-            closeness = max(0.0, min(1.0, float(view.affinity) / 100.0))
-            miss[uid] = min(1.0, float(miss.get(uid) or 0.0) + rate * minutes * (
-                0.5 + closeness + bond_bonus
-            ) * lonely_bonus)
-        state.miss = {key: value for key, value in miss.items() if value > 0}
-        state.miss_ready_at = {key: value for key, value in ready.items() if key in state.user_presence}
-
-    def _next_miss_open_at(self, now: float) -> float:
-        """下一次"开始想他"是从什么时候起：在配置区间里随机取一个。"""
-
-        config = self.world.profile
-        low = max(0.0, float(getattr(config, "miss_cooldown_min_minutes", 45) or 0)) * 60
-        high = max(low, float(getattr(config, "miss_cooldown_max_minutes", 240) or 0) * 60)
-        if high <= 0:
-            return float(now)
-        return float(now) + low + (high - low) * float(self.miss_rng.random())
-
-    def _miss_ignored(self, view: Any) -> bool:
-        """这个人值不值得惦记：负面关系 / 负好感 / 还没熟到那一档，都不算。"""
-
-        if float(getattr(view, "affinity", 0.0) or 0.0) < 0:
-            return True
-        for name in list(getattr(view, "affinities", None) or []):
-            bond = self.world.profile.bond_by_name(str(name))
-            if bond is not None and bool(getattr(bond, "negative", False)):
-                return True
-        # 想念是熟起来之后的事（默认「熟人」起）：刚认识的人不该出现在
-        # 「你有点想他们了」里，也不该让她主动去找
-        try:
-            floor = int(getattr(self.world.profile, "miss_min_level", 3) or 0)
-        except (TypeError, ValueError):
-            floor = 3
-        if floor > 0 and int(getattr(view, "level_index", 0) or 0) < floor:
-            return True
-        return False
-
-    @staticmethod
-    def _ago_text(minutes: int) -> str:
-        """把"多少分钟以前"说成人话：3 小时 / 2 天。"""
-
-        minutes = max(0, int(minutes))
-        if minutes >= 1440:
-            return f"{minutes // 1440} 天"
-        if minutes >= 60:
-            hours = minutes // 60
-            return f"{hours} 小时"
-        return f"{max(1, minutes)} 分钟"
-
-    def _miss_idle_text(self, state: WorldState, user_id: str, profile: dict) -> str:
-        """「多久没聊过」（他直接跟她说话）与「多久没见过」（露过面）分开说。
-
-        这两件事分开之后，主人才不会被"群里天天刷屏"糊弄过去：他一直在群里
-        说话，但没找过她，她想念里看到的仍然是"上次跟他说话是 X 前"。
-        """
-
-        now = self._now()
-        talked = self.profiles.last_talked_at(state.session_id, user_id)
-        try:
-            seen = float((profile or {}).get("last_seen_at") or 0.0)
-        except (TypeError, ValueError):
-            seen = 0.0
-        parts: list[str] = []
-        if talked > 0:
-            parts.append(f"上次跟他说话是 {self._ago_text((now - talked) / 60)}前")
-        elif seen > 0:
-            parts.append("你们还没正经聊过")
-        if seen > 0 and seen > talked + 60:
-            parts.append(f"他 {self._ago_text((now - seen) / 60)}前在群里露过面")
-        return "，".join(parts)
-
-    def miss_overview(self, state: WorldState) -> dict[str, Any]:
-        """「她想找谁」的只读快照：给编辑器看，不用去翻代码或日志。
-
-        包含三样东西：
-        - 每个人的**想念值**（0~1，到阈值她就会主动去找）；
-        - 刚聊过、还在冷却里的人（想念值暂时为 0，标出还要多久才会开始想他）——
-          不然"她怎么不想我"看不出来；
-        - 今天的主动找人额度用掉了几次。
-        """
-
-        now = self._now()
-        config = self.world.profile
-        try:
-            threshold = float(getattr(config, "miss_push_threshold", 0.70) or 0.70)
-        except (TypeError, ValueError):
-            threshold = 0.70
-        presence = {
-            str(item.get("user_id") or ""): str(item.get("name") or "")
-            for item in (state.user_presence or {}).values()
-            if isinstance(item, dict)
-        }
-        ready_map = dict(getattr(state, "miss_ready_at", None) or {})
-        people: list[dict[str, Any]] = []
-        for uid, value in (state.miss or {}).items():
-            uid = str(uid or "")
-            if not uid:
-                continue
-            view = self.profiles.view(state.session_id, uid)
-            name = (getattr(view, "name", "") or presence.get(uid) or uid) if view else (
-                presence.get(uid) or uid
-            )
-            try:
-                score = float(value or 0.0)
-            except (TypeError, ValueError):
-                score = 0.0
-            if score <= 0:
-                continue
-            people.append(
-                {
-                    "user_id": uid,
-                    "name": name,
-                    "value": round(score, 3),
-                    "waiting": False,
-                    "ready_in_minutes": 0,
-                    "will_reach_out": score >= threshold,
-                }
-            )
-        known = {item["user_id"] for item in people}
-        for uid, open_at in ready_map.items():
-            uid = str(uid or "")
-            if not uid or uid in known:
-                continue
-            try:
-                at = float(open_at or 0.0)
-            except (TypeError, ValueError):
-                at = 0.0
-            if at <= now:
-                continue
-            minutes = max(1, int(round((at - now) / 60.0)))
-            people.append(
-                {
-                    "user_id": uid,
-                    "name": presence.get(uid) or uid,
-                    "value": 0.0,
-                    "waiting": True,
-                    "ready_in_minutes": minutes,
-                    "will_reach_out": False,
-                }
-            )
-        people.sort(key=lambda item: (item["value"], -item["ready_in_minutes"]), reverse=True)
-        try:
-            cap = max(0, int(getattr(config, "miss_push_daily_max", 0) or 0))
-        except (TypeError, ValueError):
-            cap = 0
-        return {
-            "enabled": bool(getattr(config, "miss_push_enabled", True)),
-            "threshold": round(threshold, 3),
-            "push_left": self._miss_push_left(state),
-            "push_cap": cap,
-            "people": people[:8],
-        }
-
-    def _miss_push_left(self, state: WorldState) -> int:
-        """今天还能软推几次（整个会话组一份，按世界日期算）。"""
-
-        cap = max(0, int(getattr(self.world.profile, "miss_push_daily_max", 0) or 0))
-        if cap <= 0:
-            return 0
-        today = time.strftime("%Y-%m-%d", time.localtime(self._now()))
-        if str(state.miss_push_day or "") != today:
-            state.miss_push_day = today
-            state.miss_push_count = 0
-        return max(0, cap - int(state.miss_push_count or 0))
-
-    def _top_miss_candidate(
-        self, state: WorldState, *, eagerness: float = 1.0
-    ) -> tuple[str, float] | None:
-        """现在最想找、而且今天还允许主动去找的那个人。
-
-        ``eagerness``（1.0 = 平常）：她这会儿有多想主动找人。孤独感高、今天是"黏人"
-        的日子、或者很想被碰一碰时，这个数会大一点，门槛就跟着降——
-        原来那条"孤独 → 走去大厅喊一声"的规则删掉之后，就靠这里接住。
-        """
-
-        threshold = float(
-            getattr(self.world.profile, "miss_push_threshold", 0.70) or 0.70
-        )
-        # 越想找他就越容易够线：门槛按下不设下限，但别低到"随便一点点就冲过去"
-        threshold = max(0.25, threshold / max(0.2, min(4.0, float(eagerness or 1.0))))
-        best: tuple[str, float] | None = None
-        for user_id, value in (state.miss or {}).items():
-            try:
-                score = float(value)
-            except (TypeError, ValueError):
-                continue
-            if score < threshold:
-                continue
-            uid = str(user_id or "")
-            view = self.profiles.view(state.session_id, uid)
-            if view is None or self._miss_ignored(view):
-                continue
-            if self.profiles.proactive_quota_left(state.session_id, uid) <= 0:
-                continue
-            if best is None or score > best[1]:
-                best = (uid, score)
-        return best
-
-    # ---------------- 想被碰一碰：交给她自己安排 ----------------
-    #
-    # 这里**不替她决定动作**：只把"你现在很想被人碰一下"+ 手边有哪些人、
-    # 哪些肢体接触、可以在哪些会话里做，一起交给大模型，让她自己挑一个。
-    # （规则决策器只知道数值、不认识人，硬塞一个动作会变成"她一想要就去抱"，
-    #   抱谁、抱成什么样、在群里还是私聊，那些都得看关系和她当时的心情。）
-
-    def desire_push_ready(self, state: WorldState) -> bool:
-        """现在该不该把这一轮交给大模型，让她自己想想怎么贴。"""
-
-        config = self.world.state_dynamics
-        if not bool(getattr(config, "desire_push_enabled", True)):
-            return False
-        if float(getattr(state, "desire", 0.0) or 0.0) <= 0.0:
-            return False
-        if not self._desire_push_left(state):
-            return False
-        gap = max(0, int(getattr(config, "desire_push_min_interval_minutes", 40) or 0))
-        last = float(getattr(state, "desire_push_at", 0.0) or 0.0)
-        if gap and last and self._now() - last < gap * 60:
-            return False
-        # 今天的基调也会拨一下：黏人的日子更容易"想要"，想独处的日子基本不会
-        try:
-            strength = float(getattr(config, "daily_mood_strength", 1.0))
-        except (TypeError, ValueError):
-            strength = 1.0
-        weight = day_mood_branch(
-            str(getattr(state, "day_mood", "") or ""), "cuddle", strength=strength
-        )
-        threshold = float(getattr(config, "desire_push_threshold", 0.75) or 0.75)
-        return float(state.desire) * weight >= threshold
-
-    def _desire_push_left(self, state: WorldState) -> int:
-        """今天还能推几次（整个会话组一份，按世界日期算）。"""
-
-        cap = max(
-            0, int(getattr(self.world.state_dynamics, "desire_push_daily_max", 0) or 0)
-        )
-        if cap <= 0:
-            return 0
-        today = time.strftime("%Y-%m-%d", time.localtime(self._now()))
-        if str(state.desire_push_day or "") != today:
-            state.desire_push_day = today
-            state.desire_push_count = 0
-        return max(0, cap - int(state.desire_push_count or 0))
-
-    def _cuddle_people(self, state: WorldState, session_id: str) -> list[dict[str, Any]]:
-        """能去贴的人，**按亲密度从高到低**排。
-
-        每人带上：现在是什么关系档、这一档明确不许的动作、今天还剩几次主动找他的额度。
-        """
-
-        rows: list[dict[str, Any]] = []
-        presence = state.user_presence or {}
-        for user_id in list(presence.keys()):
-            uid = str(user_id or "").strip()
-            if not uid:
-                continue
-            view = self.profiles.view(session_id, uid)
-            if view is None or self._miss_ignored(view):
-                continue
-            level = getattr(view, "level", None)
-            rows.append(
-                {
-                    "user_id": uid,
-                    "name": str(getattr(view, "name", "") or uid),
-                    "affinity": float(getattr(view, "affinity", 0.0) or 0.0),
-                    "level": str(getattr(level, "name", "") or ""),
-                    "deny": [str(item) for item in (getattr(level, "deny", None) or [])],
-                    "quota_left": int(
-                        self.profiles.proactive_quota_left(session_id, uid) or 0
-                    ),
-                    "places": self._person_places(state, uid),
-                }
-            )
-        rows.sort(key=lambda item: (-item["affinity"], item["user_id"]))
-        return rows
-
-    async def _maybe_desire_push(
-        self,
-        state: WorldState,
-        node: NodeDef | None,
-        outcome: TickOutcome,
-        session_id: str,
-    ) -> bool:
-        """「很想被人碰一碰」：把这一轮交给大模型，让她自己安排。
-
-        提示词里给全三件事——**现在什么状态**、**能找谁**（按亲密度排，附关系档与
-        那条档位不许的动作）、**能做哪些肢体接触**（附亲密程度），然后让她自己决定
-        去哪说（``send_to``）、做什么、对谁做。什么都不想做也可以，写别的计划就行。
-        """
-
-        if self.llm is None or not self.desire_push_ready(state):
-            return False
-        if self.conversation_active(state):
-            # 2026-11-02：正聊着时别另起一段"想要被碰一碰"——聊天途中插播最出戏。
-            outcome.notes.append("正聊着，这会儿不另起一句想被碰")
-            return False
-        people = [
-            item for item in self._cuddle_people(state, session_id) if item["quota_left"] > 0
-        ]
-        selfs = self._self_comfort_options(state)
-        if not people and not selfs:
-            # 既没人可找、也没有"自己解决"这种动作 → 这一轮没什么可摆给她的
-            return False
-        actions = (
-            self._cuddle_action_lines(state, people[0].get("deny") or []) if people else []
-        )
-        who_lines = []
-        for item in people[:4]:
-            deny = "、".join(
-                self.world.action_map().get(name, None).name or name
-                if self.world.action_map().get(name, None)
-                else name
-                for name in (item["deny"] or [])[:6]
-            )
-            where = f"；他最近在：{item['places']}" if item["places"] else ""
-            who_lines.append(
-                f"- {item['name']}（好感 {item['affinity']:.0f}，{item['level'] or '还不熟'}；"
-                f"今天还能主动找他 {item['quota_left']} 次{where}）"
-                + (f"。**跟他不能做**：{deny}" if deny else "")
-            )
-        parts = [
-            f"你这会儿**很想被人碰一碰**（欲求 {float(state.desire):.2f}）。"
-            "不是非得做什么——想凑过去蹭一下、想被摸摸头、想拉他的手、想凑近了说句话、"
-            "或者只想让他注意到你，都算。**想要就直接说**——说清你想被怎么碰、"
-            "想让他在哪儿、想他怎么做，别只绕着「抱紧我一点」打转；"
-            "**做什么、对谁做、在哪儿做都由你定。**"
-        ]
-        if who_lines:
-            parts.append(
-                "你能找的人（越靠前越亲近）：\n"
-                + "\n".join(who_lines)
-                + "\n\n能做的肢体接触（括号里是贴得多近，0~1）：\n"
-                + ("\n".join(actions) or "（这个地点这会儿没有能做的接触动作）")
-                + "\n\n在哪说也由你定：想私密、想撒娇就发他的私聊；"
-                "想让别人看见你们关系好就发群里（计划里写 send_to）。"
-            )
-        else:
-            parts.append(
-                "这会儿没有能找的人（不在身边、或者今天的次数已经用完了）——"
-                "那就别硬凑上去。"
-            )
-        if selfs:
-            listed = "、".join(f"{action_id}（{label}）" for action_id, label in selfs)
-            parts.append(
-                "**也可以自己解决**（如果你不想让任何人知道、或者实在没人在）："
-                f"{listed}。\n"
-                "　自己解决不用找谁、也不会被谁看见，但**只是没那么急了**，不算被满足——"
-                "做完会有点空落、反而更想他；被人抱着是完全不一样的。"
-            )
-        parts.append(
-            "**也可以什么都不做**：如果这会儿不方便、或者你其实不太想，"
-            "那就写个别的计划（看会儿书、发会儿呆都行），不用勉强。"
-        )
-        hint = "\n\n".join(parts) + "\n" + self.autonomous_prompt_note(state)
-        # 落点先定：她要在哪个会话里被看见，这一轮的生成权限就得按那儿冻结（同 miss_push）
-        who = str((people[0] or {}).get("user_id") or "") if people else ""
-        target = await self.resolve_proactive_target(
-            state,
-            outcome,
-            path="desire_push",
-            person=who,
-            fallback=session_id,
-            allow_fallback=True,
-        )
-        if not target:
-            outcome.notes.append("想被人碰一碰，但没找到他现在真能收到的会话")
-            await self.note_delivery_skipped(
-                state,
-                outcome,
-                path="desire_push",
-                person=who,
-                fallback=session_id,
-            )
-            return False
-        outcome.session_id = target
-        plan = await self._ask_llm_for_plan(
-            state, node, outcome, force=True, hint=hint, with_extension=True
-        )
-        state.desire_push_at = self._now()
-        state.desire_push_count = int(state.desire_push_count or 0) + 1
-        if plan is None:
-            outcome.notes.append("想被人碰一碰，但这一轮没想出要做什么")
-            return False
-        # 模型要发去别的会话（同一个 scope 内）就听她的
-        chosen = self.plan_send_to(state, plan)
-        if (
-            chosen
-            and chosen != target
-            and self.delivery_usable(chosen)
-            and self.topic_scope(chosen) == self.topic_scope(target)
-        ):
-            target = chosen
-            outcome.session_id = chosen
-        frozen = self._freeze_plan_target(state, outcome, plan, fallback=target)
-        self.retarget_plan(plan, frozen, target)
-        outcome.session_id = target
-        await self._apply_plan(state, node, outcome, plan)
-        self._count_autonomous(state)
-        await self._log_event(
-            state,
-            "desire_push",
-            {
-                "desire": round(float(state.desire), 3),
-                "people": [item["name"] for item in people[:4]],
-                "self_options": [action_id for action_id, _label in selfs],
-                "plan": plan.get("steps"),
-                "reason": plan.get("reason"),
-                "target": str(outcome.session_id or ""),
-            },
-            outcome=outcome,
-            target=str(outcome.session_id or ""),
-        )
-        return True
-
-    def _self_comfort_options(self, state: WorldState) -> list[tuple[str, str]]:
-        """扩展提供的"不用找人也能解决"的动作：动作上打了 ``self_option`` 标记的。
-
-        主插件不认识具体是哪个扩展：**谁注册了带这个标记的动作，就多出那个选项**。
-        没装扩展 → 空列表 → 那一轮只摆「找谁」和「什么都不做」。
-        """
-
-        picked: list[tuple[str, str]] = []
-        for definition in self.world.actions_in(state.node_id):
-            if not bool(getattr(definition, "enabled", True)):
-                continue
-            label = str(getattr(definition, "self_option", "") or "").strip()
-            if not label:
-                continue
-            picked.append((definition.id, label))
-        return picked
-
-    def _cuddle_action_lines(
-        self, state: WorldState, deny: list[str] | None = None
-    ) -> list[str]:
-        """这个地点现在能做的"肢体接触"动作，一行一个（附亲密程度）。"""
-
-        blocked = {str(item) for item in (deny or [])}
-        rows: list[tuple[float, str]] = []
-        for definition in self.world.actions_in(state.node_id):
-            if not bool(getattr(definition, "enabled", True)):
-                continue
-            if str(getattr(definition, "target_type", "none") or "none") != "user":
-                continue
-            if definition.id in blocked:
-                continue
-            score = action_intimacy(definition)
-            if score <= 0:
-                continue
-            rows.append((score, definition.id))
-        rows.sort(key=lambda item: -item[0])
-        lines: list[str] = []
-        for score, action_id in rows[:10]:
-            definition = self.world.action_map().get(action_id)
-            name = (definition.name or action_id) if definition is not None else action_id
-            lines.append(f"- {action_id}（{name}，{score:.1f}）")
-        return lines
-
-    def desire_panel(self, state: WorldState) -> dict[str, Any]:
-        """编辑器「想念」那一栏旁边要显示的欲求信息（含"还要多久才轮到她主动"）。"""
-
-        config = self.world.state_dynamics
-        return {
-            "value": round(float(getattr(state, "desire", 0.0) or 0.0), 3),
-            "threshold": round(
-                float(getattr(config, "desire_push_threshold", 0.75) or 0.75), 3
-            ),
-            "enabled": bool(getattr(config, "desire_push_enabled", True)),
-            "push_left": self._desire_push_left(state),
-            "push_cap": max(0, int(getattr(config, "desire_push_daily_max", 0) or 0)),
-            "last_push_at": float(getattr(state, "desire_push_at", 0.0) or 0.0),
-        }
-
-    async def _maybe_miss_push(
-        self,
-        state: WorldState,
-        node: NodeDef | None,
-        outcome: TickOutcome,
-        session_id: str,
-    ) -> bool:
-        """「想他想到不行了」：软推一次，让她自己去把他找出来。
-
-        在哪说由她自己定：想私密、想撒娇就发私聊；想让别人看到关系好就发群里——
-        提示词里把她能说话的地方都摆出来（``session_directory``），她照着挑一个写 ``send_to``。
-        """
-
-        config = self.world.profile
-        if not bool(getattr(config, "enabled", True)):
-            return False
-        if not bool(getattr(config, "miss_push_enabled", True)):
-            return False
-        if self.conversation_active(state):
-            # 2026-11-02：正聊着的时候别另起一句"我想你"——聊天途中插播同样出戏，
-            # 等这轮聊完（窗口过去）再想他。
-            outcome.notes.append("正聊着，这会儿不另起一句找他")
-            return False
-        if self._miss_push_left(state) <= 0:
-            return False
-        # 有多想主动找他：今天的基调、欲求，以及"孤独感偏高"（原来那条
-        # "走去大厅喊一声"的规则删掉之后，孤独就靠这里接住）
-        eagerness = self.decider.reach_out_eagerness(state)
-        if float(getattr(state, "loneliness", 0.0) or 0.0) > 0.7:
-            eagerness *= 1.4
-        candidate = self._top_miss_candidate(state, eagerness=eagerness)
-        if candidate is None or self.llm is None:
-            return False
-        uid, score = candidate
-        profile = self.profiles.profile(state.session_id, uid)
-        payload = dict((profile or {}).get("payload") or {})
-        names = [str(item) for item in (payload.get("names") or []) if str(item)]
-        name = names[-1] if names else str(payload.get("qq_name") or uid)
-        idle = self._miss_idle_text(state, uid, profile or {})
-        where = self._person_places(state, uid)
-        hint = (
-            f"你这会儿特别想 {name}（{idle or '刚想起来'}），想去跟他说句话。\n"
-            "**在哪说由你自己决定**：想私密一点、想撒娇、想问他一句只给他听的话，"
-            "就发到他的私聊；想让别人都看到你们关系好，就发到你们都在的群里。"
-            "想先做点什么（走动、倒杯茶顺手提醒他喝水）再开口也可以，一起排进计划。\n"
-            "注意：**换地方说 ≠ 把刚才那句话再说一遍**。"
-            "如果你刚在群里说过一句、没人理，那就别把它原样搬到私聊——"
-            "要么接着往下说（“刚才那个…”），要么说点别的（你正在做的事、你自己的事）。\n"
-            f"他现在能在这些地方跟你说上话：{where or '（还没记录到他最近在哪儿说话）'}。\n"
-            + self.autonomous_prompt_note(state)
-            + "\n按你自己的节奏安排这一轮要做什么，输出计划 JSON。"
-        )
-        # 落点必须**在生成之前**定下来：生成权限里的 scope 是照着当时的会话冻结的，
-        # 事后再改道会被 `prepare_topic_reply` 判死（线上那回 25 段才全落进 webchat 测试私聊）。
-        # 顺序：她自己写的 send_to（模型还没写，这里只有人给的线索）→「这个人现在在哪个会话」。
-        target = await self.resolve_proactive_target(
-            state,
-            outcome,
-            path="miss_push",
-            person=uid,
-            fallback=session_id,
-            allow_fallback=True,
-        )
-        if not target:
-            # 指不出一个真能收的地方：这一句不发，别假装说过了
-            outcome.notes.append(f"想找 {name}，但没找到他现在真能收到的会话")
-            await self.note_delivery_skipped(
-                state,
-                outcome,
-                path="miss_push",
-                person=uid,
-                fallback=session_id,
-            )
-            state.miss[uid] = max(0.0, score * 0.5)
-            return False
-        # 这一轮就在那个会话里生成、也在那儿发出去
-        outcome.session_id = target
-        plan = await self._ask_llm_for_plan(state, node, outcome, force=True, hint=hint)
-        if plan is None:
-            outcome.notes.append(f"想找 {name}，但这一轮没想出要说什么")
-            # 想不出来就先把这个人的想念压一半，别每轮都来问一次
-            state.miss[uid] = max(0.0, score * 0.5)
-            return False
-        # 模型自己写了别的地方（同一个 scope 内）就听她的
-        chosen = self.plan_send_to(state, plan)
-        if (
-            chosen
-            and chosen != target
-            and self.delivery_usable(chosen)
-            and self.topic_scope(chosen) == self.topic_scope(target)
-        ):
-            target = chosen
-            outcome.session_id = chosen
-        frozen = self._freeze_plan_target(state, outcome, plan, fallback=target)
-        self.retarget_plan(plan, frozen, target)
-        outcome.session_id = target
-        await self._apply_plan(state, node, outcome, plan)
-        self._count_autonomous(state)
-        self.profiles.note_proactive(state.session_id, uid)
-        state.miss[uid] = 0.0
-        # 刚找过他：下一次"想他"重新随机等一段时间
-        state.miss_ready_at[uid] = self._next_miss_open_at(self._now())
-        state.miss_push_count = int(state.miss_push_count or 0) + 1
-        await self._log_event(
-            state,
-            "miss_push",
-            {
-                "user": uid,
-                "score": round(score, 3),
-                "note": str(plan.get("reason") or "")[:80],
-                # 落点也记一份：主动开口最怕"以为说过了，其实落在测试会话"（2026-10-26 那回）
-                "target": str(outcome.session_id or ""),
-            },
-            outcome=outcome,
-            target=str(outcome.session_id or ""),
-        )
-        self._log("debug", f"[virtual_world] 想他想到主动去找：{uid}")
-        await self._tick_plan(state, node, outcome, depth=0)
-        return True
-
-    def miss_block(self, state: WorldState) -> str:
-        """「有点想他」那一段：超过阈值的人才写，附带他能在哪儿说话。"""
-
-        config = self.world.profile
-        if not bool(getattr(config, "enabled", True)):
-            return ""
-        threshold = float(getattr(config, "miss_threshold", 0.6) or 0.6)
-        limit = max(1, int(getattr(config, "miss_limit", 3) or 3))
-        rows: list[tuple[float, str]] = []
-        for user_id, value in (state.miss or {}).items():
-            try:
-                score = float(value)
-            except (TypeError, ValueError):
-                continue
-            if score < threshold:
-                continue
-            rows.append((score, str(user_id)))
-        rows.sort(reverse=True)
-        lines: list[str] = []
-        for _score, user_id in rows[:limit]:
-            view = self.profiles.view(state.session_id, user_id)
-            if view is None or self._miss_ignored(view):
-                continue
-            profile = self.profiles.profile(state.session_id, user_id)
-            payload = dict((profile or {}).get("payload") or {})
-            names = [str(item) for item in (payload.get("names") or []) if str(item)]
-            name = (
-                names[-1]
-                if names
-                else str(getattr(view, "name", "") or payload.get("qq_name") or user_id)
-            )
-            idle = self._miss_idle_text(state, user_id, profile)
-            where = self._person_places(state, user_id)
-            body = f"- {name}"
-            if idle:
-                body += f"（{idle}）"
-            if where:
-                body += f"：找他可以说给 {where}"
-            else:
-                body += "：你有点想他"
-            lines.append(body)
-        if not lines:
-            return ""
-        return (
-            "# 你有点想他们了\n"
-            "（不用马上做什么；真想找人就主动说一句，落点写上面那个）\n" + "\n".join(lines)
-        )
-
-    def extra_reminders(
-        self, state: WorldState, *, autonomy: bool = False, ctx: Any = None
-    ) -> str:
-        """给提示词的几段提醒：有点想谁 + 刚想起的事（后者读过一次就不再重复提）。
-
-        ``autonomy``：这一轮是"她自己决定要做什么"（不是回谁的话）。只有这时候才把
-        「好奇心上来了，想去问问谁」带进去——回话时带这段等于把话题拐到第三个人身上。
-
-        ``ctx``：正在跟谁说话。心事 / 记着的账 / 她自己的事都是**分人**的，
-        不回话的场合（``ctx`` 为空）就按"她自己心里的事"带上名字。
-        """
-
-        parts = [self.miss_block(state)]
-        parts.append(self._greet_hint(state))
-        parts.append(self._outdoor_hint(state))
-        parts.append(self._heart_knot_block(state, ctx, autonomy=autonomy))
-        parts.append(self._grudge_block(state, ctx, autonomy=autonomy))
-        parts.append(self._own_topic_block(state, ctx, autonomy=autonomy))
-        if autonomy:
-            parts.append(self._ask_about_block(state))
-        pending = str(getattr(state, "pending_review", "") or "").strip()
-        if pending:
-            parts.append(pending)
-            state.pending_review = ""
-        return "\n\n".join(part for part in parts if part)
-
-    def _outdoor_hint(self, state: WorldState) -> str:
-        """一直窝在家里时的一句提醒：想出去走走就直接 walk_to。
-
-        没有这一句她能在客厅连着待好几天——规则那条"出门"容易被别的动机挤掉，
-        大模型看着满满一屋子能做的事，也不会主动往外走。
-        """
-
-        if not self.world.is_home_zone(state.node_id):
-            return ""
-        now = self._now()
-        last = float(getattr(state, "last_outdoor_at", 0.0) or 0.0)
-        hours = (now - last) / 3600.0 if last else 0.0
-        if last and hours < OUTDOOR_HINT_HOURS:
-            return ""
-        said = float(getattr(state, "outdoor_hint_at", 0.0) or 0.0)
-        if said and (now - said) < OUTDOOR_HINT_HOURS:
-            # 说过一次就别每轮念：隔几个小时再说
-            return ""
-        span = f"已经 {int(hours)} 小时没出过门了" if last else "这两天一直在家里"
-        state.outdoor_hint_at = now
-        return (
-            f"你{span}——想出去走走就直接 `walk_to` 一个外面的地点"
-            "（街口 street_gate / 商场 mall / 小吃街 snacks / 公园公园大门 park_gate / "
-            "湖边 park_lake / 海滨步道 boardwalk…），一次写清目标就行；"
-            "在外面逛一逛、买点东西、看看新鲜的，比一直在家转圈有意思。"
-        )
-
-    def _note_greet_candidate(
-        self, state: WorldState, ctx: MessageContext, *, now: float
-    ) -> None:
-        """有人隔了大半天又冒头 → 记一笔，让提示词里提一句"这人好久没来了"。
-
-        只在群里算：私聊本来就是一对一，谈不上"回来打个招呼"。
-        阈值、每人每天一次、全群每天几次都在「自主决策」里配。
-        """
-
-        config = self.world.decider
-        gap_hours = max(0, int(getattr(config, "greet_gap_hours", 0) or 0))
-        if gap_hours <= 0 or ctx.is_private:
-            return
-        uid = str(ctx.user_id or "")
-        if not uid:
-            return
-        previous = float((state.user_presence.get(uid) or {}).get("last_seen") or 0.0)
-        if previous <= 0:
-            return  # 第一次见到他，不算"好久没来"
-        gap = (float(now) - previous) / 3600.0
-        if gap < gap_hours:
-            return
-        day = self.world_day_key(now)
-        if str(state.greet_done.get(uid) or "") == day:
-            return
-        daily_max = max(0, int(getattr(config, "greet_daily_max", 0) or 0))
-        if daily_max <= 0:
-            return
-        state.greet_pending[uid] = {
-            "name": str(ctx.user_name or uid),
-            "gap_hours": round(gap, 1),
-            "at": float(now),
-        }
-
-    def _greet_hint(self, state: WorldState) -> str:
-        """「这人好久没来了」那段提示词（读过一次就把这一笔销掉）。"""
-
-        config = self.world.decider
-        day = self.world_day_key(self._now())
-        if str(state.greet_day or "") != day:
-            state.greet_day = day
-            state.greet_count = 0
-        daily_max = max(0, int(getattr(config, "greet_daily_max", 0) or 0))
-        if daily_max <= 0:
-            state.greet_pending = {}
-            return ""
-        if int(state.greet_count or 0) >= daily_max:
-            state.greet_pending = {}
-            return ""
-        picked: list[str] = []
-        for uid, info in list((state.greet_pending or {}).items()):
-            if len(picked) >= max(1, daily_max - int(state.greet_count or 0)):
-                break
-            name = str((info or {}).get("name") or uid)
-            gap = float((info or {}).get("gap_hours") or 0.0)
-            when = f"{gap / 24:.0f} 天" if gap >= 24 else f"{gap:.0f} 小时"
-            picked.append(f"- {name}（QQ {uid}）上次露面是 {when} 前，刚回来了")
-            state.greet_done[uid] = day
-            state.greet_count = int(state.greet_count or 0) + 1
-            state.greet_pending.pop(uid, None)
-        if not picked:
-            return ""
-        return (
-            "# 有人好久没来了\n"
-            "这人好久没来了，刚在群里冒头。**可以戳一戳 ta 并打个招呼**——"
-            "一句话就够，别追问人家去哪了，也别拉着一块儿聊。\n" + "\n".join(picked)
-        )
-
-    def _ask_about_hint(self, state: WorldState, ctx: MessageContext | None) -> str:
-        """「你还不知道他的这些事」那段提示词。
-
-        关系熟了之后才会出现；一次只提一件、同一件有冷却、每天有上限——
-        不这么做就是查户口，不是关心。
-        """
-
-        config = self.world.profile
-        if not bool(getattr(config, "ask_about_enabled", True)):
-            return ""
-        if ctx is None or not str(getattr(ctx, "user_id", "") or ""):
-            return ""
-        wanted = [str(item) for item in (getattr(config, "ask_about_fields", None) or []) if str(item)]
-        if not wanted:
-            return ""
-        uid = str(ctx.user_id or "")
-        view = self.profiles.view(state.session_id, uid)
-        if view is None:
-            return ""
-        floor = max(0, int(getattr(config, "ask_about_min_level", 0) or 0))
-        if int(getattr(view, "level_index", 0) or 0) < floor:
-            return ""
-        known = " ".join(str(item.get("text") or "") for item in (view.facts or []))
-        now = self._now()
-        day = self.world_day_key(now)
-        if str(state.ask_day or "") != day:
-            state.ask_day = day
-            state.ask_count = 0
-        room = max(0, int(getattr(config, "ask_about_daily_max", 0) or 0)) - int(
-            state.ask_count or 0
-        )
-        if room <= 0:
-            return ""
-        cooldown = max(0.0, float(getattr(config, "ask_about_cooldown_days", 7) or 7)) * 86400.0
-        log = dict((state.ask_log or {}).get(uid) or {})
-        # 对同一个人：一天最多提一件（不然一晚上把生日年龄性别挨个问一遍，像查户口）
-        person_gap = max(
-            0.0, float(getattr(config, "ask_about_person_gap_hours", 24) or 24)
-        ) * 3600.0
-        if person_gap > 0 and now - float(log.get("_last") or 0.0) < person_gap:
-            return ""
-        missing = [item for item in wanted if item not in known]
-        missing = [
-            item for item in missing if now - float(log.get(item) or 0.0) >= cooldown
-        ]
-        if not missing:
-            return ""
-        picked = missing[0]
-        log[picked] = now
-        log["_last"] = now
-        state.ask_log[uid] = log
-        state.ask_count = int(state.ask_count or 0) + 1
-        others = "、".join(missing[1:3])
-        return (
-            "# 你还不知道他的事\n"
-            f"你到现在还不知道他的{picked}。**合适的时候自然问一句就行**（你自己找时机，"
-            "别在人家正说着别的的时候硬插）。"
-            + (f"另外也不知道他的{others}，以后有机会再说。" if others else "")
-        )
-
-    def _ask_about_block(self, state: WorldState) -> str:
-        """「好奇心上来了，想去问问谁」那一段：只给自主决策用。
-
-        好奇高的时候除了上网查，还可以去问人——这条补的是"搜索不是唯一出路"。
-        问谁、问什么跟回话路径共用一套配额（每天几次、对同一个人隔多久、
-        同一件事多久内不再问），所以好奇心不会变成查户口。
-
-        回话路径不掺这段：别人正说着话，她突然打听第三个人的生日，那是跳戏。
-        """
-
-        config = self.world.profile
-        if not bool(getattr(config, "ask_about_enabled", True)):
-            return ""
-        if float(state.curiosity) < ASK_ABOUT_CURIOSITY:
-            return ""
-        wanted = [
-            str(item)
-            for item in (getattr(config, "ask_about_fields", None) or [])
-            if str(item)
-        ]
-        if not wanted:
-            return ""
-        now = self._now()
-        day = self.world_day_key(now)
-        if str(state.ask_day or "") != day:
-            state.ask_day = day
-            state.ask_count = 0
-        room = max(0, int(getattr(config, "ask_about_daily_max", 0) or 0)) - int(
-            state.ask_count or 0
-        )
-        if room <= 0:
-            return ""
-        floor = max(0, int(getattr(config, "ask_about_min_level", 0) or 0))
-        cooldown = (
-            max(0.0, float(getattr(config, "ask_about_cooldown_days", 7) or 7)) * 86400.0
-        )
-        person_gap = (
-            max(0.0, float(getattr(config, "ask_about_person_gap_hours", 24) or 24))
-            * 3600.0
-        )
-        # 先问"提示词里已经出现的人"：她刚看着这人说过话，顺口问一句最自然，
-        # 而且「群里还有谁」那几行里已经有他的缩略版，不至于问到个她全无概念的人。
-        order: list[str] = []
-        for item in self.other_people(state, state.session_id):
-            uid = str(item.get("user_id") or "")
-            if uid and uid not in order:
-                order.append(uid)
-        for row in self.profiles.list_people(state.session_id, limit=12):
-            uid = str(row.get("user_id") or "")
-            if uid and uid not in order:
-                order.append(uid)
-        for uid in order:
-            view = self.profiles.view(state.session_id, uid)
-            if view is None or bool(getattr(view, "negative", False)):
-                continue
-            if int(getattr(view, "level_index", 0) or 0) < floor:
-                continue
-            log = dict((state.ask_log or {}).get(uid) or {})
-            if person_gap > 0 and now - float(log.get("_last") or 0.0) < person_gap:
-                continue
-            known = " ".join(str(item.get("text") or "") for item in (view.facts or []))
-            missing = [
-                item
-                for item in wanted
-                if item not in known and now - float(log.get(item) or 0.0) >= cooldown
-            ]
-            if not missing:
-                continue
-            picked = missing[0]
-            log[picked] = now
-            log["_last"] = now
-            state.ask_log[uid] = log
-            state.ask_count = int(state.ask_count or 0) + 1
-            name = str(getattr(view, "name", "") or uid)
-            bonds = "、".join(
-                str(item) for item in (getattr(view, "affinities", None) or []) if str(item)
-            )
-            digest = str(getattr(view, "digest", "") or "").strip()
-            who = f"- 他是谁：{name}" + (f"（{bonds}）" if bonds else "")
-            if digest:
-                who += f"，你记得他：{digest}"
-            where = self._person_places(state, uid)
-            tail = (
-                f"- 想问就问一句，落点写这儿：{where}"
-                if where
-                else "- 想问就问一句"
-            )
-            others = "、".join(missing[1:3])
-            return (
-                "# 好奇心上来了\n"
-                f"你到现在还不知道{name}的{picked}，这事最近老在你脑子里转。\n"
-                f"{who}\n{tail}\n"
-                "**随口一问就行，别像查户口**。"
-                + (
-                    f"（他的{others}你也不知道，以后有机会再说。）"
-                    if others
-                    else ""
-                )
-            )
-        return ""
-
-    def _heart_knot_block(
-        self, state: WorldState, ctx: Any = None, *, autonomy: bool = False
-    ) -> str:
-        """「心里搁着的事」那一段：挂着、不推进，影响她说话的样子。
-
-        心事是**分了人的**（写进来时记了 ``about``）：跟谁说话就只想谁的那件，
-        不然她会把 A 的事拿到 B 面前说，还容易认错人。
-        自主决策那一路把名字带上（她可能要为此去找人）。
-        """
-
-        who = str(getattr(ctx, "user_id", "") or "")
-        lines: list[str] = []
-        for item in list(state.heart_knots or [])[:3]:
-            if not isinstance(item, dict):
-                continue
-            text = str(item.get("text") or "").strip()
-            if not text:
-                continue
-            about = str(item.get("about") or "")
-            # 跟谁说话就只想谁的事；没有归属的（早期数据 / 整理时发现的）两边都带
-            if who and about and about != who:
-                continue
-            since = float(item.get("since") or 0.0)
-            days = (self._now() - since) / 86400.0 if since > 0 else 0.0
-            age = f"（搁了 {days:.0f} 天了）" if days >= 1 else ""
-            label = ""
-            if autonomy and about and about != who:
-                name = self._user_label(state, about)
-                label = f"（关于 {name}）" if name else ""
-            lines.append(f"- {label}{text}{age}")
-        if not lines:
-            return ""
-        return (
-            "# 你心里搁着的事\n"
-            "这些不是任务、也不用去解决，只是你心里还惦记着——说话时会带出来一点："
-            "要么语气淡一些，要么在合适的时机主动提一句。**别反复念叨、也别硬把话题拽过去**。\n"
-            "**但他要是直接问你「怎么了 / 谁惹你了 / 还在生气吗」，就照你的口气说出来**："
-            "不用一次说全，可以嘴硬、可以说一半、可以让他猜——但嘴硬一次就够，"
-            "别把每句话都变成较劲；也不能装没事，"
-            "也不能只用冷淡回答他。被问到了还什么都不说，那不是你的性格。\n"
-            + "\n".join(lines)
-        )
-
-    def _user_label(self, state: WorldState, user_id: str) -> str:
-        """这个 QQ 号在她眼里叫什么（拿不到名字就回落到号码）。"""
-
-        uid = str(user_id or "")
-        if not uid:
-            return ""
-        if self.profiles.enabled():
-            profile = self.profiles.profile(state.session_id, uid)
-            if profile is not None:
-                payload = dict(profile.get("payload") or {})
-                names = [str(item) for item in (payload.get("names") or []) if str(item)]
-                if names:
-                    return names[-1]
-                if str(payload.get("qq_name") or ""):
-                    return str(payload["qq_name"])
-        return uid
-
-    # ---------------- 她记着的账（记仇） ----------------
-
-    def grudge_for(self, state: WorldState, user_id: str) -> dict[str, Any] | None:
-        """这个人身上有没有她还记着的账。"""
-
-        uid = str(user_id or "")
-        if not uid:
-            return None
-        for item in list(state.grudges or []):
-            if isinstance(item, dict) and str(item.get("user_id") or "") == uid:
-                return item
-        return None
-
-    def note_grudge(
-        self,
-        state: WorldState,
-        reason: str,
-        *,
-        user_id: str = "",
-        user_name: str = "",
-        session_id: str = "",
-        force: bool = False,
-    ) -> bool:
-        """记一笔账：他做了什么让她现在还气着。
-
-        门槛（配额）是刻意卡紧的：同一个人最多一笔、一天最多记一笔新的、
-        同时最多 ``grudge_max`` 笔——不然她会变成一个天天记仇的人。
-        ``force``：编辑器里手动加的（不走"每天最多一笔"那道闸）。
-        """
-
-        config = self.world.profile
-        if not bool(getattr(config, "grudge_enabled", True)):
-            return False
-        body = " ".join(str(reason or "").split())[:60]
-        uid = str(user_id or "")
-        if not body or not uid:
-            return False
-        now = self._now()
-        day = self.world_day_key(now)
-        if str(state.grudge_day or "") != day:
-            state.grudge_day = day
-            state.grudge_count = 0
-        daily = max(0, int(getattr(config, "grudge_daily_max", 1) or 0))
-        if not force and int(state.grudge_count or 0) >= daily:
-            self._log("debug", "今天记的账够多了，这一笔不记")
-            return False
-        items = [dict(item) for item in (state.grudges or []) if isinstance(item, dict)]
-        # 同一个人只留一笔：这件事比那件事更气人，就换掉，但不叠加
-        existing = next((item for item in items if str(item.get("user_id") or "") == uid), None)
-        if existing is not None and body in str(existing.get("reason") or ""):
-            return False
-        keep_days = max(1, int(getattr(config, "grudge_days", 7) or 7))
-        record = {
-            "user_id": uid,
-            "who_name": str(user_name or "") or self._user_label(state, uid),
-            "reason": body,
-            "at": now,
-            "until": now + keep_days * 86400.0,
-            "session": str(session_id or "") or state.session_id,
-        }
-        items = [item for item in items if str(item.get("user_id") or "") != uid]
-        items.append(record)
-        limit = max(1, int(getattr(config, "grudge_max", 2) or 2))
-        state.grudges = items[-limit:]
-        state.grudge_count = int(state.grudge_count or 0) + 1
-        # 当场气一下：只给一次脉冲，之后靠"冷一档 + 提示词"，不再反复扣
-        self.dynamics.apply_event(state, "grudge", now=float(now))
-        self._log("debug", f"记了一笔账：{body}")
-        return True
-
-    def resolve_grudge(self, state: WorldState, *, user_id: str = "") -> bool:
-        """这笔账算了：他道歉 / 补上 / 解释清楚了。返回有没有真的划掉一笔。"""
-
-        uid = str(user_id or "")
-        record = self.grudge_for(state, uid)
-        if record is None:
-            return False
-        state.grudges = [
-            item
-            for item in (state.grudges or [])
-            if not (isinstance(item, dict) and str(item.get("user_id") or "") == uid)
-        ]
-        reason = str(record.get("reason") or "").strip()
-        name = str(record.get("who_name") or "") or self._user_label(state, uid)
-        self.memory.remember(
-            session_id=state.session_id,
-            persona_id="",
-            node_id=state.node_id,
-            content=f"（跟他算清了一笔账）{name}：{reason}"[:120],
-            memory_type=INNER,
-            emotion=state.mood,
-            weight=0.35,
-            affect=state.affect,
-            valence=state.valence,
-        )
-        self._log("debug", f"这笔账算了：{reason}")
-        return True
-
-    def _decay_grudges(self, state: WorldState, *, now: float) -> None:
-        """到期的账自己淡掉（写进记忆），不留着一个半年前的仇。"""
-
-        config = self.world.profile
-        if not bool(getattr(config, "grudge_enabled", True)):
-            state.grudges = []
-            return
-        keep: list[dict[str, Any]] = []
-        for item in list(state.grudges or []):
-            if not isinstance(item, dict):
-                continue
-            until = float(item.get("until") or 0.0)
-            if until > 0 and float(now) >= until:
-                reason = str(item.get("reason") or "").strip()
-                name = str(item.get("who_name") or "")
-                if reason:
-                    self.memory.remember(
-                        session_id=state.session_id,
-                        persona_id="",
-                        node_id=state.node_id,
-                        content=f"（气过一阵就算了）{name}：{reason}"[:120],
-                        memory_type=INNER,
-                        emotion=state.mood,
-                        weight=0.3,
-                        affect=state.affect,
-                        valence=state.valence,
-                    )
-                continue
-            keep.append(item)
-        state.grudges = keep
-
-    def _grudge_block(
-        self, state: WorldState, ctx: Any = None, *, autonomy: bool = False
-    ) -> str:
-        """「他还欠着我一笔」那一段。
-
-        只对当事人说：跟别人说话时一个字都不提（这是"她记着这个人的账"，
-        不是"她今天心情不好"）。
-        """
-
-        config = self.world.profile
-        if not bool(getattr(config, "grudge_enabled", True)):
-            return ""
-        who = str(getattr(ctx, "user_id", "") or "")
-        lines: list[str] = []
-        for item in list(state.grudges or [])[:2]:
-            if not isinstance(item, dict):
-                continue
-            uid = str(item.get("user_id") or "")
-            if who and uid and uid != who:
-                continue
-            reason = str(item.get("reason") or "").strip()
-            if not reason:
-                continue
-            days = max(0.0, (self._now() - float(item.get("at") or 0.0)) / 86400.0)
-            age = f"（{days:.0f} 天前的事）" if days >= 1 else ""
-            label = ""
-            if autonomy and uid and uid != who:
-                name = str(item.get("who_name") or "") or self._user_label(state, uid)
-                label = f"{name}：" if name else ""
-            lines.append(f"- {label}{reason}{age}")
-        if not lines:
-            return ""
-        return (
-            "# 你还记着他一笔账\n"
-            "他有一件事到现在还没给你个说法。**你现在对他还气着**：说话可以短一点、"
-            "淡一点、可以带刺——但带刺只对他一个人、一次就够，在群里不挤对、不阴阳。"
-            "**别翻旧账、别每轮都提**，也别拿这件事去跟别人说。\n"
-            "**不过他要是问起你为什么生气（或者主动道歉），就把这笔账说出来**："
-            "可以只给个理由、可以继续嘴硬，但不能一问三不知。闷着不说、只摆脸色不算本事。\n"
-            "他要是道歉了、补上了，你心里那口气就松了——可以顺台阶下，也可以再嘴硬两句。\n"
-            + "\n".join(lines)
-        )
-
-    # ---------------- 她自己的事（答应过的、想做的） ----------------
-
-    def note_own_topic(
-        self,
-        state: WorldState,
-        text: str,
-        *,
-        user_id: str = "",
-        user_name: str = "",
-        session_id: str = "",
-        expire_days: int = 0,
-    ) -> bool:
-        """记一件**她自己**的事：答应过别人的、自己想做的，还没做。
-
-        ``expire_days`` > 0 时给这一条单独的保质期（0 = 用配置里的
-        ``own_topic_days``）；T16 的"丢了东西 / 错过机会"按 3 天记。
-        """
-
-        config = self.world.state_dynamics
-        if not bool(getattr(config, "own_topic_enabled", True)):
-            return False
-        body = " ".join(str(text or "").split())[:60]
-        if not body:
-            return False
-        now = self._now()
-        uid = str(user_id or "")
-        days = max(0, int(expire_days or 0))
-        items = [
-            dict(item) for item in (state.own_topics or []) if isinstance(item, dict)
-        ]
-        for item in items:
-            existing = str(item.get("text") or "")
-            if existing == body or (existing and (existing in body or body in existing)):
-                item["text"] = body
-                item["at"] = now
-                if days:
-                    item["days"] = days
-                state.own_topics = items
-                return True
-        row: dict[str, Any] = {
-            "text": body,
-            "who": uid,
-            "who_name": str(user_name or ""),
-            "session": str(session_id or "") or state.session_id,
-            "at": now,
-        }
-        if days:
-            row["days"] = days
-        items.append(row)
-        limit = max(1, int(getattr(config, "own_topic_max", 2) or 2))
-        state.own_topics = items[-limit:]
-        self._log("debug", f"记下一件自己的事：{body}")
-        return True
-
-    def mark_own_topic_done(self, state: WorldState, *, user_id: str = "") -> int:
-        """她自己那件事做完了：划掉。返回划掉了几件。"""
-
-        uid = str(user_id or "")
-        kept: list[dict[str, Any]] = []
-        removed = 0
-        for item in list(state.own_topics or []):
-            if not isinstance(item, dict):
-                continue
-            mine = str(item.get("who") or "")
-            # 只划掉跟当前这个人相关的；没写对谁的就当是她自己的打算
-            if not mine or not uid or mine == uid:
-                removed += 1
-                continue
-            kept.append(item)
-        state.own_topics = kept
-        if removed:
-            self._log("debug", f"划掉了 {removed} 件她自己的事")
-            # T12 Step 2：这就是"被后续动作兑现"——她真的去把自己那件事做完了。
-            # 只标状态（同步、fail-soft），日志留给下一拍 _sweep_intention 统一记。
-            self._mark_own_topic_intention(state, now=self._now())
-        return removed
-
-    def _decay_own_topics(self, state: WorldState, *, now: float) -> None:
-        """放太久的自己那点事：要么早做完了、要么她其实不在意，丢掉。"""
-
-        keep_days = max(1, int(getattr(self.world.state_dynamics, "own_topic_days", 3) or 3))
-        kept: list[dict[str, Any]] = []
-        for item in list(state.own_topics or []):
-            if not isinstance(item, dict):
-                continue
-            # T16：按条算保质期——丢东西 / 错过机会这类记 3 天，其余走配置。
-            try:
-                days = max(1, int(item.get("days") or keep_days))
-            except (TypeError, ValueError):
-                days = keep_days
-            if float(now) - float(item.get("at") or now) < days * 86400.0:
-                kept.append(item)
-        state.own_topics = kept
-
-    def _own_topic_block(
-        self, state: WorldState, ctx: Any = None, *, autonomy: bool = False
-    ) -> str:
-        """「你自己还记着的事」那一段：她答应过、想做但还没做的。"""
-
-        config = self.world.state_dynamics
-        if not bool(getattr(config, "own_topic_enabled", True)):
-            return ""
-        who = str(getattr(ctx, "user_id", "") or "")
-        lines: list[str] = []
-        for item in list(state.own_topics or [])[:2]:
-            if not isinstance(item, dict):
-                continue
-            text = str(item.get("text") or "").strip()
-            if not text:
-                continue
-            owner = str(item.get("who") or "")
-            if who and owner and owner != who:
-                continue
-            when = self._said_when_text(float(item.get("at") or 0.0))
-            label = "（你自己记着的）"
-            if autonomy and owner and owner != who:
-                name = str(item.get("who_name") or "") or self._user_label(state, owner)
-                label = f"（对 {name} 说的）" if name else "（对别人说的）"
-            lines.append(f"- {label}{text}{when}")
-        if not lines:
-            return ""
-        return (
-            "# 你自己还记着的事\n"
-            "这些是**你自己**答应过、或者想做的，还没做完。想起来了就顺手做掉——"
-            "比如答应给他看照片就把照片发出去；也可以顺口提一句（「上次说要给你看的」）。\n"
-            "**别当成任务清单逐条念**，也不用解释这是哪来的。\n" + "\n".join(lines)
-        )
-
-    def _said_when_text(self, stamp: float) -> str:
-        """「（今天记的）/（3 天前记的）」这种尾巴。"""
-
-        if stamp <= 0:
-            return ""
-        days = (self._now() - stamp) / 86400.0
-        if days >= 1:
-            return f"（{days:.0f} 天前记的）"
-        return ""
-
-    def _decay_heart_knots(self, state: WorldState, *, now: float) -> None:
-        """心事随时间淡掉、到期放下（写进记忆）。"""
-
-        config = self.world.state_dynamics
-        if not bool(getattr(config, "heart_knot_enabled", True)):
-            state.heart_knots = []
-            return
-        keep: list[dict[str, Any]] = []
-        per_hour = max(0.0, float(getattr(config, "heart_knot_decay_per_hour", 0.0) or 0.0))
-        for item in list(state.heart_knots or []):
-            if not isinstance(item, dict):
-                continue
-            last = float(item.get("at") or item.get("since") or now)
-            hours = max(0.0, (float(now) - last) / 3600.0)
-            strength = float(item.get("strength") or 0.0) - per_hour * hours
-            until = float(item.get("until") or 0.0)
-            expired = until > 0 and float(now) >= until
-            if strength <= 0.02 or expired:
-                text = str(item.get("text") or "").strip()
-                if text:
-                    self.memory.remember(
-                        session_id=state.session_id,
-                        persona_id="",
-                        node_id=state.node_id,
-                        content=f"（心里搁过的事）{text}"[:120],
-                        memory_type=INNER,
-                        emotion=state.mood,
-                        weight=0.3,
-                        affect=state.affect,
-                        valence=state.valence,
-                    )
-                continue
-            keep.append({**item, "strength": round(strength, 4), "at": float(now)})
-        state.heart_knots = keep
-
-    def note_heart_knot(self, state: WorldState, text: str, about: str = "") -> None:
-        """记下一件心事（她自己在回复里写的，或者整理时发现的）。"""
-
-        config = self.world.state_dynamics
-        if not bool(getattr(config, "heart_knot_enabled", True)):
-            return
-        body = " ".join(str(text or "").split())[:60]
-        if not body:
-            return
-        now = self._now()
-        max_days = max(0.0, float(getattr(config, "heart_knot_max_days", 5.0) or 5.0))
-        items = [
-            item
-            for item in list(state.heart_knots or [])
-            if str(item.get("text") or "").strip() != body
-        ]
-        items.append(
-            {
-                "text": body,
-                "about": " ".join(str(about or "").split())[:20],
-                "strength": 0.7,
-                "since": now,
-                "at": now,
-                "until": now + max_days * 86400.0 if max_days > 0 else 0.0,
-            }
-        )
-        limit = max(1, int(getattr(config, "heart_knot_max", 2) or 2))
-        # 超了先扔最旧的（新的那件说明她现在更在意）
-        state.heart_knots = items[-limit:]
-
-    # ---------------- 主动发言落在哪儿（用户 m00001，2026-10-26 线上报障） ----------------
-    #
-    # 线上那回：组主页是 WebUI 测试私聊，她「想你」时按组主页算落点，24 小时 35 段
-    # 输出里 25 段进了 ``webchat:FriendMessage:webchat!astrbot!vwprivate``，主人在 QQ
-    # （``snowluma``）一条都没收到。落点从头到尾只有一个来源：tick 传进来的
-    # ``session_id``（状态主页）。下面这套是「这个人现在在哪个会话」的唯一答案，
-    # ``miss_push`` / 「想被碰一碰」/ 自主开口 / 追问四条主动路径都走它。
-
-    def allow_webchat_target(self) -> bool:
-        """主动发言能不能落回 WebUI 测试会话（``webchat:*``）。默认不能。"""
-
-        return bool(getattr(self.world.profile, "allow_webchat_target", False))
-
-    @staticmethod
-    def is_webchat_umo(session_id: Any) -> bool:
-        """这个 umo 是不是 WebUI 测试会话（``webchat:...``）。"""
-
-        platform = str(session_id or "").split(":", 1)[0].strip().lower()
-        return platform in WEBCHAT_PLATFORMS
-
-    def delivery_usable(self, session_id: Any) -> bool:
-        """这个落点现在真的收得到她的主动发言吗。"""
-
-        sid = str(session_id or "").strip()
-        if not sid:
-            return False
-        if self.is_webchat_umo(sid) and not self.allow_webchat_target():
-            return False
-        if self.is_enabled(sid):
-            return True
-        if self.session_config(sid) is not None:
-            # 登记过但没勾上：勾掉就是不想让她往那儿说
-            return False
-        # 没登记的 ad-hoc 私聊（``<平台>:FriendMessage:<uid>``）：沿用「能不能主动私聊
-        # 没配过的地方」那个开关，并提前判掉"根本没加好友也群里对不上"的人
-        if self.umo_kind(sid) != "私聊" or not self.dm_enabled():
-            return False
-        try:
-            return not self.unreachable_reason(sid)
-        except Exception:
-            return False
-
-    def person_place_ids(self, state: WorldState, user_id: str) -> list[str]:
-        """这个人最近在哪个**会话**跟她说过话（按最近说话时间倒序的会话 id）。
-
-        ``_person_places()`` 给提示词的是标签（「私聊 2692047521」），发消息要的是
-        umo：线上那回她只拿到标签、发送端拿不到 id，于是退回了组主页。这里补上 id。
-        """
-
-        uid = str(user_id or "").strip()
-        if not uid:
-            return []
-        activity = dict(getattr(state, "session_activity", None) or {})
-        rows: list[tuple[float, str]] = []
-        for session_id, info in activity.items():
-            if str((info or {}).get("user_id") or "") != uid:
-                continue
-            try:
-                at = float((info or {}).get("at") or 0.0)
-            except (TypeError, ValueError):
-                at = 0.0
-            rows.append((at, str(session_id)))
-        rows.sort(key=lambda item: -item[0])
-        return [session_id for _at, session_id in rows if session_id]
-
-    def _person_places(self, state: WorldState, user_id: str) -> str:
-        """这个人最近在哪个会话跟她说过话（"找他发到哪儿"）。"""
-
-        hits = [
-            self.session_label(session_id, state)
-            for session_id in self.person_place_ids(state, user_id)
-        ]
-        return "、".join(hits[:2])
-
-    def dm_platform_for(self, state: WorldState | None, *, prefer: Any = ()) -> str:
-        """拼 ``<平台>:FriendMessage:<uid>`` 用哪个平台前缀：优先她最近说话的地方，且不要 webchat。"""
-
-        pool: list[str] = [str(item or "") for item in (prefer or ())]
-        if state is not None:
-            pool.append(str(getattr(state, "session_id", "") or ""))
-            pool.extend(self.group_sessions(state.session_id))
-            pool.extend(self.enabled_session_ids() or ())
-        for candidate in pool:
-            if not candidate or self.is_webchat_umo(candidate):
-                continue
-            platform = str(candidate).split(":", 1)[0].strip()
-            if platform:
-                return platform
-        return ""
-
-    def person_dm_umo(self, state: WorldState, user_id: str, *, platform: str = "") -> str:
-        """这个人的私聊 umo：先找已经配好的，再按平台前缀拼一个（绝不拼成 ``webchat:``）。"""
-
-        uid = str(user_id or "").strip()
-        if not uid:
-            return ""
-        for session_id in list(self.enabled_session_ids() or ()):
-            if str(session_id).split(":")[-1] == uid and self.umo_kind(session_id) == "私聊":
-                return str(session_id)
-        shape = " ".join(
-            str(getattr(self.world.profile, "dm_session_template", "") or "").split()
-        )
-        if "{user" in shape:
-            return shape.replace("{user_id}", uid).replace("{user}", uid)
-        prefix = str(platform or "").strip() or self.dm_platform_for(state)
-        if not prefix:
-            return ""
-        return f"{prefix}:FriendMessage:{uid}"
-
-    def last_speaker_id(self, state: WorldState) -> str:
-        """最后跟她说话的那个人（没有就是空串）。
-
-        「她主动追问」没有人可指，但那一句总是接着某个人说的——认这个人，才知道
-        该去哪个会话里接着说（组主页是 WebUI 测试私聊时尤其重要）。
-        """
-
-        best = ""
-        best_at = -1.0
-        for user_id, record in (getattr(state, "user_presence", None) or {}).items():
-            if not isinstance(record, dict):
-                continue
-            try:
-                at = float(record.get("at") or 0.0)
-            except (TypeError, ValueError):
-                at = 0.0
-            if at >= best_at:
-                best, best_at = str(user_id or "").strip(), at
-        if best:
-            return best
-        for item in reversed(list(getattr(state, "recent_chat", None) or ())):
-            if not isinstance(item, dict) or item.get("is_self") or item.get("internal"):
-                continue
-            uid = str(item.get("user_id") or "").strip()
-            if uid and uid != "__self__":
-                return uid
-        return ""
-
-    def proactive_candidates(self, state: WorldState, person: str) -> list[tuple[str, str]]:
-        """这个人现在在哪儿——全部候选 ``(来路, 会话 id)``，按可信度排好去重。
-
-        ① :meth:`person_place_ids`（他最近在哪个会话跟她说过话）
-        ② 他登记过的私聊 umo（画像 / ``sessions.json`` / 按平台前缀拼的）
-        ③ 他最近一次说话的那个会话（``state.recent_chat`` 的 ``origin``）
-
-        ``person`` 为空时只认 ③（"最近有人说话的地方"）：自主开口没有人可指，
-        但也不该因此落回组主页。
-        """
-
-        uid = str(person or "").strip()
-        hits: list[tuple[str, str]] = []
-
-        def add(source: str, session_id: Any) -> None:
-            sid = str(session_id or "").strip()
-            if sid and all(sid != item[1] for item in hits):
-                hits.append((source, sid))
-
-        for session_id in self.person_place_ids(state, uid) if uid else []:
-            add("person_places", session_id)
-        if uid:
-            record = dict((getattr(state, "user_presence", None) or {}).get(uid) or {})
-            add("presence", record.get("session"))
-            platform = ""
-            for _source, session_id in hits:
-                if not self.is_webchat_umo(session_id):
-                    platform = str(session_id).split(":", 1)[0]
-                    break
-            add("dm_session", self.person_dm_umo(state, uid, platform=platform))
-        for item in reversed(list(getattr(state, "recent_chat", None) or ())):
-            if not isinstance(item, dict):
-                continue
-            if item.get("is_self") or item.get("internal"):
-                continue
-            if uid and str(item.get("user_id") or "") != uid:
-                continue
-            add("recent_place", self._chat_origin(item, state))
-            if not uid:
-                break
-        return hits
-
-    def plan_send_to(
-        self, state: WorldState, plan: dict[str, Any] | None, *, here: str = ""
-    ) -> str:
-        """她在计划里写的 ``send_to`` 解析出来的会话（写不出来就是空串）。
-
-        ``here``：这一轮实际说话的会话。给人落点时要靠它的群号走群临时会话
-        （详见 :meth:`_adopt_private_target`）。
-        """
-
-        raw = str((plan or {}).get("send_to") or "").strip()
-        if not raw:
-            return ""
-        return str(self.resolve_send_to(state, raw, fallback="", here=here) or "")
-
-    def retarget_plan(
-        self, plan: dict[str, Any] | None, old: str, new: str
-    ) -> None:
-        """改道之后把计划里冻结的落点一起改掉（``send_to`` 与每一步的 ``session``）。
-
-        ``_freeze_plan_target`` 会把落点写死进 ``plan["send_to"]`` 和 ``step["session"]``，
-        执行时 ``_tick_plan`` 认的是 ``step["session"]``——不改它，消息照样发到旧地方。
-        """
-
-        if not plan or not old or not new or old == new:
-            return
-        if str(plan.get("send_to") or "") == old:
-            plan["send_to"] = new
-        for step in plan.get("steps") or []:
-            if not isinstance(step, dict):
-                continue
-            if str(step.get("session") or "") == old:
-                step["session"] = new
-                # 记下原来的落点：`_tick_plan` 的生成权限校验认「这一句是在哪儿生成的」，
-                # 改道之后 step 的 session 换了地方，得留个凭据才不会被判成
-                # "计划生成身份不属于原始处理批次"（2026-10-26 线上那回就是这样）。
-                step["retargeted_from"] = old
-            if str(step.get("send_to") or "") == old:
-                step["send_to"] = new
-
-    async def _note_delivery_target(
-        self,
-        state: WorldState,
-        outcome: TickOutcome | None,
-        *,
-        path: str,
-        chosen: str,
-        reason: str,
-        candidates: list[tuple[str, str]],
-        target: str = "",
-    ) -> None:
-        """落点被改道 / 被排除时写一条 ``delivery_target``（同会话 10 分钟一条，防刷屏）。"""
-
-        key = (str(state.session_id or ""), f"{path}:{reason}")
-        now = self._now()
-        last = float(self._delivery_at.get(key, 0.0) or 0.0)
-        if last and now - last < DELIVERY_TARGET_THROTTLE_SECONDS:
-            return
-        self._delivery_at[key] = now
-        await self._log_event(
-            state,
-            "delivery_target",
-            {
-                "path": str(path),
-                "chosen": str(chosen or ""),
-                "target": str(target or ""),
-                "reason": str(reason),
-                "candidates": [
-                    {"source": source, "session": session_id}
-                    for source, session_id in list(candidates or [])[:6]
-                ],
-            },
-            outcome=outcome,
-            target=str(target or ""),
-        )
-
-    async def resolve_proactive_target(
-        self,
-        state: WorldState,
-        outcome: TickOutcome | None,
-        *,
-        path: str,
-        person: str = "",
-        chosen: str = "",
-        fallback: str = "",
-        allow_fallback: bool = True,
-    ) -> str:
-        """她这一轮**主动**说出的话该落在哪个会话（用户 m00001，2026-10-26）。
-
-        优先级：
-
-        1. 她自己写的 ``send_to``（``chosen``）——只要那个地方真的收得到就照她说的；
-        2. 没有人可指的路径（自主开口 / 追问）：这一轮本来要说话的地方 ``fallback``，
-           可用就留着——组主页是群的时候她照旧在群里说，行为不变；
-        3. :meth:`proactive_candidates` 的 ①②③，第一个真能收的；
-        4. 还是指不出来、但 ``fallback`` 可用（``allow_fallback``）时用它收尾——
-           ``delivery_usable`` 已经把 ``webchat:*`` 挡掉了，所以这里只可能是真会话，
-           不会把话又丢回测试私聊；
-        5. 都没有 → **返回空串**：调用方不发，并写 ``delivery_skipped``。
-
-        **绝不**退回 ``state.session_id``，也**绝不**落 ``webchat:*``（除非配置打开
-        ``allow_webchat_target``）——线上那 25 段就是这么丢的。
-
-        返回空串时不再写第二条事件：``delivery_skipped`` 由调用方写（见
-        :meth:`note_delivery_skipped`），那样两处口径不会分叉。
-        """
-
-        chosen_sid = str(chosen or "").strip()
-        fallback_sid = str(fallback or "").strip()
-        uid = str(person or "").strip()
-        candidates = self.proactive_candidates(state, person)
-        if chosen_sid and self.delivery_usable(chosen_sid):
-            return chosen_sid
-        if allow_fallback and not uid and self.delivery_usable(fallback_sid):
-            return fallback_sid
-        for source, session_id in candidates:
-            if not self.delivery_usable(session_id):
-                continue
-            await self._note_delivery_target(
-                state,
-                outcome,
-                path=path,
-                chosen=chosen_sid,
-                reason=source,
-                candidates=candidates,
-                target=session_id,
-            )
-            return session_id
-        if allow_fallback and self.delivery_usable(fallback_sid):
-            return fallback_sid
-        return ""
-
-    async def note_delivery_skipped(
-        self,
-        state: WorldState,
-        outcome: TickOutcome | None,
-        *,
-        path: str,
-        person: str = "",
-        chosen: str = "",
-        fallback: str = "",
-        candidates: Any = None,
-    ) -> None:
-        """指不出一个真能收的地方：这一句**不发**，并在事件里留一条痕。
-
-        不写的话，她在时间线上看起来"想过他、但什么也没说"，分不清是没想还是发不出去。
-        """
-
-        rows = (
-            list(candidates)
-            if candidates is not None
-            else self.proactive_candidates(state, person)
-        )
-        key = (str(state.session_id or ""), f"{path}:skipped")
-        now = self._now()
-        last = float(self._delivery_at.get(key, 0.0) or 0.0)
-        if last and now - last < DELIVERY_TARGET_THROTTLE_SECONDS:
-            return
-        self._delivery_at[key] = now
-        await self._log_event(
-            state,
-            "delivery_skipped",
-            {
-                "path": str(path),
-                "person": str(person or ""),
-                "chosen": str(chosen or ""),
-                "fallback": str(fallback or ""),
-                "reason": "no_usable_target",
-                "candidates": [
-                    {"source": source, "session": session_id}
-                    for source, session_id in list(rows or [])[:6]
-                ],
-            },
-            outcome=outcome,
-            target=str(fallback or ""),
-        )
-
-    def _note_presence(self, state: WorldState, ctx: MessageContext) -> None:
-        """记下「谁在说话」（调用方负责持锁）。"""
-
-        now = self._now()
-        self._note_images(state, self._unattached_images(ctx), origin=ctx.session_id)
-        # 「好久没来的人回来了」：要在 touch_user 覆盖 last_seen **之前**算
-        self._note_greet_candidate(state, ctx, now=now)
-        state.touch_user(
-            ctx.user_id,
-            name=ctx.user_name,
-            anchor="near:bot" if ctx.is_wake else "topic_center",
-            max_tracked=self.world.limits.max_active_users_tracked,
-        )
-        # 画像：每条消息都更新"他是谁"（昵称、最后出现、聊了多少、来过几天），
-        # 第一次见到就按默认关系建档（默认陌生人）。
-        # 临时会话例外（用户 m00001 需求 7）：关系还没到 familiar 就不写档案——
-        # 陌生人的临时私聊不该在她的人才库里留下一个"认识的人"。已存在的不删。
-        skip_profile = self._temp_skip_memory(ctx.session_id, ctx.user_id)
-        if not skip_profile:
-            self.profiles.touch(ctx.session_id, ctx.user_id, ctx.user_name, now=now)
-            # 「混脸熟」：他露个面就加一点好感（不用 @ 她，也不用等她回）
-            self.profiles.note_contact(ctx.session_id, ctx.user_id, now=now)
-        if ctx.is_wake or ctx.is_mentioned or ctx.is_private:
-            # 「聊过」单独记一份：他直接跟她说话了，才算"陪过她"——
-            # 想念看的是这个时间，不是"他有没有在群里露过面"
-            if not skip_profile:
-                self.profiles.note_talked(ctx.session_id, ctx.user_id, now=now)
-        self._note_session_activity(state, ctx)
-        # 旁观这条钩子也会收到每一句话：指令（``/vw …``）在这儿同样得挡住，
-        # 不然它会从这条路溜进她的聊天记录——她就会一本正经地回一句"你怎么又敲这指令"。
-        if self._passes_safety(ctx.text) and not self.is_plugin_command(ctx.text):
-            recorded = state.note_chat(
-                user_id=ctx.user_id,
-                name=ctx.user_name,
-                text=ctx.text,
-                now=self._now(),
-                keep=self.chat_history_limit(),
-                images=ctx.chat_images,
-                media_ids=ctx.chat_media_ids,
-                origin=ctx.session_id,
-                at=ctx.at_targets,
-                reply_to=ctx.reply_to,
-                addressing=ctx.addressing,
-                message_id=ctx.message_id,
-                event_id=ctx.event_id,
-            )
-            self._tag_chat_origin(state, ctx.session_id, recorded)
-            # 意图路由放行时交过来的事前判定：按事件身份盖到这一批对应的留档上
-            self._stamp_router_view(state, ctx, recorded)
-        state.last_user_activity_at = self._now()
-        if ctx.is_wake:
-            # 有人 @她，就算一次有效互动
-            self.engagement.on_user_replied(state)
-
-    @staticmethod
-    def _unattached_images(ctx: MessageContext) -> list[str]:
-        """这一轮**没附给主模型**的图才回灌 pending（用户 2026-10-23，问题1）。
-
-        原来两处都写 ``_note_images(state, ctx.image_urls, ...)``：把"这一轮刚附过去
-        的图"又记回 pending，下一轮 ``main._reply_images`` 取回来当"最近 3 张"再发
-        一遍——附图永不退出，原图每轮重发。附图的那几条在 ``_reply_images`` 里已经
-        从 pending 取走（``take_pending_images``），这里就不该再塞回去。
-
-        只回灌 ``ctx.chat_images`` 里**不在** ``ctx.image_urls`` 的那些：本轮没附、
-        但确实收到的图（例如这一轮更早就攒下的），才是 pending 该留的东西。
-        """
-
-        attached = {
-            str(item).strip()
-            for item in (getattr(ctx, "image_urls", None) or [])
-            if str(item).strip()
-        }
-        fresh = [
-            str(item).strip()
-            for item in (getattr(ctx, "chat_images", None) or [])
-            if str(item).strip() and str(item).strip() not in attached
-        ]
-        return list(dict.fromkeys(fresh))
-
-    def _note_images(
-        self, state: WorldState, urls: list[str] | None, *, origin: str = ""
-    ) -> None:
-        """记住自上次回复以来收到的图片。
-
-        真正交给主模型看的张数由 ``context.image_max`` 决定（超出上限的旧图会被转成文字），
-        但这里要多留几张：不留就没有"超出的那几张"可以转述，只能白白丢掉。
-
-        ``origin`` 是这张图**来自哪个会话**。2026-10-20 补的：群和私聊可能共用同一个她
-        （同一个 scope、同一份 state），不记来源就会出现「私聊那轮看到她没发过的群图」。
-        """
-
-        if not urls:
-            return
-        limit = max(1, int(self.world.context.image_max), PENDING_IMAGE_KEEP)
-        seen = {str(item.get("url") or "") for item in state.pending_images}
-        for url in urls:
-            text = str(url or "").strip()
-            if not text or text in seen:
-                continue
-            state.pending_images.append(
-                {"url": text, "at": self._now(), "origin": str(origin or "")}
-            )
-            seen.add(text)
-        if len(state.pending_images) > limit:
-            state.pending_images = state.pending_images[-limit:]
-
-    async def take_pending_images(self, session_id: str) -> list[str]:
-        """取走「自上次回复以来**这个会话**收到的图片」。
-
-        别的会话攒下的图留在原地，等它自己那一轮来取。没有 ``origin`` 的老记录
-        （升级前写的）不知道属于谁，直接丢掉——宁可少看一张，也不能让她把群里的图
-        当成私聊里收到的。
-        """
-
-        if not self.is_enabled(session_id):
-            return []
-        target = str(session_id or "")
-        async with self.session_state(session_id) as state:
-            urls: list[str] = []
-            keep: list[dict[str, Any]] = []
-            stale = 0
-            for item in state.pending_images:
-                ref = str(item.get("url") or "")
-                origin = str(item.get("origin") or "")
-                if not ref:
-                    continue
-                if not origin:
-                    stale += 1
-                    continue
-                if origin == target:
-                    urls.append(ref)
-                else:
-                    keep.append(item)
-            if urls or stale or len(keep) != len(state.pending_images):
-                state.pending_images = keep
-            if stale:
-                self._log(
-                    "debug",
-                    f"丢掉 {stale} 张升级前的待看图（不知道属于哪个会话）session={target}",
-                )
-            return urls
-
-    @staticmethod
-    def _caption_ref(url: str, key: str) -> str:
-        """"这张已经转述过"的引用键：按**引用/版本**记，不是全局按 URL 一笔勾销。
-
-        同一个地址在群里发过好几遍、或者换过看图模型/提示词之后，旧描述就不算数了；
-        ``key`` 由调用方给（看图配方版本），空着时退化成只按地址。
-        """
-
-        address = str(url or "").strip()
-        if not address:
-            return ""
-        stamp = str(key or "").strip()
-        return f"{stamp}|{address}" if stamp else address
-
-    def uncaptioned_images(self, urls: list[str], *, key: str = "") -> list[str]:
-        """这几张里哪些还没转述过（同一张图、同一套配方不再转述第二遍）。"""
-
-        return [
-            str(url)
-            for url in urls
-            if self._caption_ref(str(url), key)
-            and self._caption_ref(str(url), key) not in self._image_captioned
-        ]
-
-    async def captioned_image_refs(self, session_id: str, *, key: str = "") -> set[str]:
-        """留档里已经挂着描述的那些图片引用（重启后也不会再重转述一遍）。
-
-        ``_image_captioned`` 只在进程里记，重启就忘了；而描述其实已经落在聊天记录
-        那一行上（``attach_image_captions`` 写的 ``captions``）。这里把那些引用读出来，
-        调用方就能按"内容身份"跳过，免得每次重启都把整窗图再看一遍。
-        """
-
-        refs: set[str] = set()
-        if not self.is_enabled(session_id):
-            return refs
-        async with self.session_state(session_id) as state:
-            for item in state.recent_chat:
-                if key and str(item.get("captions_key") or "") != key:
-                    continue
-                for ref in (item.get("captions") or {}):
-                    text = str(ref or "").strip()
-                    if text:
-                        refs.add(text)
-        return refs
-
-    def mark_images_captioned(self, urls: list[str], *, key: str = "") -> None:
-        """记下"这几张、这一套配方已经转述过了"。"""
-
-        now = time.time()
-        for url in urls:
-            ref = self._caption_ref(str(url), key)
-            if ref:
-                self._image_captioned[ref] = now
-        if len(self._image_captioned) > 400:
-            # 只留最近的一批：早期那几张早就掉出聊天窗口了
-            keep = sorted(self._image_captioned.items(), key=lambda item: item[1])[-200:]
-            self._image_captioned = dict(keep)
-
-    async def invalidate_image_captions(self, session_id: str, *, key: str) -> None:
-        """Discard derived history fields from older recipes before a new look."""
-
-        if not self.is_enabled(session_id):
-            return
-        async with self.session_state(session_id) as state:
-            for item in state.recent_chat:
-                if item.get("captions_key", "") != key or item.get("captions_version") != 2:
-                    item["captions"] = {}
-                    item["captions_key"] = key
-                    item["captions_version"] = 2
-
-    async def attach_image_captions(
-        self, session_id: str, captions: dict[str, str], *, key: str = ""
-    ) -> int:
-        """把转述结果挂回"当初发了这张图的那条聊天记录"上，返回挂上了几条。
-
-        给"没随这次请求交给主模型的旧图"用：图片本身留在留档里，
-        但下一轮（以及更晚的压缩）只能读到文字，所以描述要落在它自己那一行上，
-        而不是蹭在最新那条消息的注解里。
-
-        同一个地址可能出现在**多条**记录上（同一张图被发过两次、转发里又带了一遍），
-        所以这里只看、不 ``pop`` 调用方的字典：谁引用了它，谁那一行都该拿到描述。
-        """
-
-        if not captions or not self.is_enabled(session_id):
-            return 0
-        attached = 0
-        async with self.session_state(session_id) as state:
-            for item in state.recent_chat:
-                refs = [str(ref) for ref in (item.get("images") or []) if str(ref)]
-                hits = [ref for ref in refs if ref in captions]
-                if not hits:
-                    continue
-                stored = image_captions_of(item) if item.get("captions_key", "") == key else {}
-                for ref in hits:
-                    text = readable_caption(str(captions.get(ref) or ""))
-                    if text:
-                        # 这条消息里第几张图：跟「图1/图2」的编号对齐
-                        index = refs.index(ref) + 1
-                        label = f"第{index}张：" if len(refs) > 1 else ""
-                        stored[ref] = f"{label}{text}"
-                        attached += 1
-                # 转述**单独存一份**，不拼进正文：这一轮真把图发给主模型时，
-                # 渲染会跳过它（"已经转述过"的那份就不再重复念一遍）。
-                item["captions"] = stored
-                item["captions_version"] = 2
-                item["captions_key"] = key
-        return attached
-
-    # ================= 媒体资产库（阶段B1：收图与落盘） =================
 
     def media_settings(self) -> dict[str, Any]:
         """当前生效的媒体资产预算（``world.media``；缺字段、坏值一律退回默认）。"""
@@ -24418,7 +5782,6 @@ class VirtualWorldEngine:
                     pass
         return outcome
 
-
     async def cache_media_list(
         self, sources: Iterable[str], *, pin_ref: str = "", session_id: str = ""
     ) -> list[str]:
@@ -24808,8 +6171,6 @@ class VirtualWorldEngine:
         except Exception as exc:  # 记日志失败不该影响回复
             self._log("debug", f"图片事件写入失败: {exc}")
 
-    # ================= 工具 =================
-
     def available_tools(self) -> dict[str, str]:
         """工具名 -> 描述（描述里会带上工具自带的参数说明，供提示词直接使用）。"""
 
@@ -24913,8 +6274,6 @@ class VirtualWorldEngine:
     def allowed_tool_names(self, node_id: str) -> set[str]:
         return allowed_tools(self.world, self.node(node_id))
 
-    # ================= 时钟 / 日程 =================
-
     def _now(self) -> float:
         if self.clock is not None:
             return float(self.clock.now())
@@ -24944,17 +6303,13 @@ class VirtualWorldEngine:
         except Exception:
             return datetime.now()
 
-    # 日程检查游标最多往前回看多久（现实秒）。用于重启 / 刚启用时不要把很久以前
-    # 的日程翻出来补跑。
     SCHEDULE_LOOKBACK_SECONDS = 90
+
     SCHEDULE_MAX_GAP_SECONDS = 600
 
     sees_images: bool = True
-    """主模型这一轮能不能看见图（用户 m14731）。``False`` 时表情包候选没法"看见再挑"，
-    才允许按检索分数替她挑；``True`` 时始终把候选附图交回给她自己决定。"""
 
     max_followup_chars = 800
-    """动作结果交给大模型续说前的截断长度（base64 图片地址不能整条塞进提示词）。"""
 
     def _clip_followup(self, text: Any, need: Any = None) -> str:
         """续说前把结果收进提示词：**按句读分块**，绝不从一句话中间切（P0-7）。
@@ -24994,13 +6349,9 @@ class VirtualWorldEngine:
         )
         return head + note
 
-    # ---------------- 日程频率（cron） ----------------
-
     SCHEDULE_MAX_FIRES_PER_DAY = 24
-    """同一条日程一天最多跑几次（分钟级日程的刹车）。"""
 
     SCHEDULE_MIN_GAP_SECONDS = 300.0
-    """「每 N 分钟」这条日程两次之间至少隔多久，防止一拍补跑一串。"""
 
     def _schedule_day_allowed(self, schedule: Any, weekday: str, day_key: str) -> bool:
         """这条日程今天参不参与判定。
@@ -25344,12 +6695,8 @@ class VirtualWorldEngine:
             result[index] = text[:80]
         return result
 
-    # ---------------- 日程闸门：日程撞上事件时怎么办 ----------------
-    #
-    # 只在"这条日程是睡觉 / 小睡 / 换地方"而且她手上确实有件没完的事件时才介入，
-    # 所以绝大多数日程照常执行、一次模型都不调。
-
     GATE_HEAVY_ACTIONS = ("sleep", "nap")
+
     GATE_MOVING_ACTIONS = ("walk_to",)
 
     def _schedule_gate_kind(self, schedule: Any) -> str:
@@ -25900,10 +7247,6 @@ class VirtualWorldEngine:
             return False
         return True
 
-    # ================= Tick =================
-
-    # ================= 天气 =================
-
     async def weather_record(self) -> WeatherRecord:
         """当前那份天气（全局共享，重启后仍在）。"""
 
@@ -25994,8 +7337,6 @@ class VirtualWorldEngine:
         # 用户 m11055：她的处境（6~8 行）。动态段：平台/会话/本事/边界，不写模型版本号。
         notes["situation_block"] = self.situation_block(session_id)
         return notes
-
-    # ---- E2/E3：每日经历账（记录在真实动作/工具/回执边界，概览由代码生成） -------
 
     def _experience_scope(self, state: WorldState) -> dict[str, str]:
         """经历要归到哪一天 / 哪个会话 / 哪个人格（三个口径只在这里算一次）。"""
@@ -26119,15 +7460,6 @@ class VirtualWorldEngine:
             updated_at=now,
         )
         await self._record_experience(state, record)
-
-    def _node_name(self, node_id: Any) -> str:
-        """地点显示名（拿不到就空串，概览里那一行会退化成 id）。"""
-
-        try:
-            node = self.node(str(node_id or ""))
-        except Exception:
-            node = None
-        return str(getattr(node, "name", "") or "")
 
     async def daily_experience_overview(self, state: WorldState, *, limit: int = 12) -> str:
         """今天到现在（E3）：读今天的经历 → 代码生成概览 → 排成能进提示词的一段。
@@ -26894,7 +8226,6 @@ class VirtualWorldEngine:
         )
         return block
 
-
     def _skill_situation(self, state: Any, *, limit: int = 90) -> str:
         """自主/任务/计划轮的「情境」：当前动作或计划 + 最近一条消息摘要。
 
@@ -26996,7 +8327,6 @@ class VirtualWorldEngine:
             self._log("warning", f"{message}（首次 {when}；本次启动内不再重复，重启后才会再提示）")
         except Exception:
             pass
-
 
     async def review_experience(
         self,
@@ -27430,8 +8760,6 @@ class VirtualWorldEngine:
             return {"ok": False, "reason": "没有这个 skill"}
         return {"ok": True, "skill_id": key}
 
-    # ---------------- 插件工坊：她写插件、装上、再挂成动作（用户 m31581） ----------------
-
     def plugin_forge_enabled(self) -> bool:
         """允许她写插件草稿没有（L1）。
 
@@ -27693,10 +9021,8 @@ class VirtualWorldEngine:
         return dict(slot[1]) if slot else {}
 
     plugin_version: str = ""
-    """插件版本（`metadata.yaml` 里的 `version`），由插件在初始化时告诉引擎。"""
 
     llm_label: str = ""
-    """她说话用的模型（`llm_provider_id`），由插件写入；只用于「你的处境」那一行。"""
 
     def situation_block(self, session_id: str) -> str:
         """她此刻的处境（用户 m11055 / m14211）：只写**这一刻的具体事实**。
@@ -27917,10 +9243,6 @@ class VirtualWorldEngine:
 
         return Path(self.store.data_dir) / "manual.md"
 
-    #: 老版本写进 manual.md 的「插件说明书」模板。
-    #: 用户 m36545 指出：那段第二人称明说「你跑在一个叫虚拟世界的插件里」「这是插件的说明
-    #: 书，主人可以改」，等于每轮告诉她自己是插件造出来的 AI，还教她把这文档说出来。
-    #: 文件与它逐字相同（用户没改过）就换成 :attr:`MANUAL_DEFAULT`。
     MANUAL_PLUGIN_DOC = (
         "## 虚拟世界（VW）插件说明书"
         "\n"
@@ -27996,7 +9318,6 @@ class VirtualWorldEngine:
             self._log("debug", f"说明书读不出来（不影响这一轮）：{exc}")
             return ""
 
-    #: 老版本写进 manual.md 的"做人底线"模板（用户 m12215 纠正用途后迁移掉）
     MANUAL_LEGACY = (
         "## 她的说明书（可编辑）"
         + chr(10)
@@ -28416,54 +9737,6 @@ class VirtualWorldEngine:
             ),
         }
 
-    async def recover_agent_tasks(self, *, now: float = 0.0) -> dict[str, Any]:
-        """启动时把"没做完的任务"收一遍（P2-3）：**不重放任何副作用**。
-
-        * 上一进程还在跑的 → 一次性标成失败（`interrupted_at_restart`）：副作用可能
-          已经发生、也可能没发生，自动重来等于赌一把；
-        * 等对方的 → 打开着的问题还在就继续等，不在就落 `deferred`（别凭空恢复）；
-        * 等 VW 的 / 暂缓的 → 原样留着，交给下一拍；
-        * 终态 → 不动。
-
-        幂等：跑两遍结果一样（第二遍已经全是终态或可恢复态）。
-        """
-
-        stamp = float(now or self._now())
-        result: dict[str, Any] = {"interrupted": 0, "waiting_kept": 0, "deferred": 0, "errors": []}
-        try:
-            result["interrupted"] = int(await self.db.call("interrupt_running_tasks", now=stamp) or 0)
-        except Exception as exc:
-            result["errors"].append(f"标中断失败：{exc}")
-        try:
-            rows = await self.db.call("list_unfinished_tasks", limit=100)
-        except Exception as exc:
-            result["errors"].append(f"读未完成任务失败：{exc}")
-            return result
-        for row in rows or ():
-            task = dict(row)
-            status = str(task.get("status") or "")
-            if status in (agent_ledger.TASK_RUNNING, agent_ledger.TASK_QUEUED):
-                continue  # 上面那条 SQL 已经处理
-            open_question = True
-            if status == agent_ledger.TASK_WAITING_USER:
-                try:
-                    found = await self.db.call(
-                        "list_open_questions", task_id=str(task.get("task_id") or ""), limit=1
-                    )
-                except Exception:
-                    found = []
-                open_question = bool(found)
-            done = agent_ledger.recover_after_restart(
-                task, has_open_question=open_question, now=stamp
-            )
-            if str(done.get("status")) != status:
-                await self._agent_save_task(done)
-                if str(done.get("status")) == agent_ledger.TASK_DEFERRED:
-                    result["deferred"] += 1
-            else:
-                result["waiting_kept"] += 1
-        return result
-
     async def sweep_waiting_tasks(self, *, now: float = 0.0) -> list[dict[str, Any]]:
         """把到期的等待/暂缓收成失败（``wait_expired``）。**幂等**：收过的任务不再是等待态。
 
@@ -28487,8 +9760,6 @@ class VirtualWorldEngine:
                 continue
             expired.append(await self._agent_save_task(done))
         return expired
-
-    # ---------------- 追问：她问完没人接，隔一会儿再问一句（用户 m27236） ----------------
 
     def follow_up_config(self) -> dict[str, Any]:
         """追问的几个数：开着没、等多久、最多追几次。
@@ -28954,13 +10225,6 @@ class VirtualWorldEngine:
             "due_in_seconds": round(max(0.0, due_at - self._now()), 1) if item else 0.0,
         }
 
-    # ---- 「等会儿」的待办（用户 m00001）：说出口就得有下文 ----
-    #
-    # 协商里那句 ``deferred_at`` 以前只进了提示词，到点没人管——等于她随口开了一张
-    # 空头支票。现在分三段：这一轮先落库（``_remember_commitment``，失败就回退
-    # ``comply``）→ tick 到点写回 ``state.intention`` 提醒她（``sweep_commitments``）
-    # → 这一轮动作跑完看是不是已经做了（``_close_done_commitments``）。
-
     def commitment_config(self) -> dict[str, Any]:
         """「等会儿」待办的三只旋钮（坏值一律回默认，不让配置把这条路弄哑）。"""
 
@@ -29094,7 +10358,6 @@ class VirtualWorldEngine:
         return record
 
     _COMMITMENT_SPEECH_ACTIONS = frozenset({"say", "think"})
-    """她"说"的动作：``say`` / ``think`` 的正文一律不进完成判定。"""
 
     @classmethod
     def _commitment_action_evidence(cls, state: WorldState, actions: Any) -> str:
@@ -29784,20 +11047,6 @@ class VirtualWorldEngine:
                 detail=str(exc),
             )
 
-    # ================= 动作终态记账（E 流「每日经历账」的地基） =================
-    #
-    # 这一步只做**权威边界**：一个世界内动作从"真的开始了"到"有终态了"，
-    # 把这两个时刻按 ClockPort 的 epoch 毫秒落进 event_log。经历账本身（E2）还不建。
-    #
-    # 三个刻意的选择：
-    # 1. 状态词表复用 :class:`ToolStatus`（``core/models.py``），不另造一套；
-    #    "已开始"用 ``ok``，终态用 ``ok``/``failed``/``partial``/``timeout``/``unknown``。
-    # 2. 时间戳一律 ``ClockPort.now()`` 的**毫秒**。动作 payload 上现成的
-    #    ``started_at`` 是 ``world_time``（tick 计数器，见 ``_start_action``），
-    #    不能当墙钟用，所以另起 ``started_at_ms``/``ended_at_ms``。
-    # 3. 不新增事件类型：往已有的 ``action_start``/``action_done`` 事件的 detail
-    #    里补字段。这样加性（这两个事件今天已经在下发）、不双写、不动保留策略。
-
     def _ledger_ms(self) -> int:
         """当前墙钟的毫秒时间戳（一律从 ``ClockPort`` 取，测试注入时钟才可复现）。"""
 
@@ -29884,8 +11133,6 @@ class VirtualWorldEngine:
         action["action_id"] = self._new_action_id(started_ms)
         action["started_at_ms"] = started_ms
         return action
-
-    # ---------------- 工具调用回执（E1：让 ToolResult 真的产出） ----------------
 
     def _new_tool_call_id(self, started_ms: int) -> str:
         """给这一次工具调用一个稳定 id（``call-<毫秒>-<序号>``）。
@@ -30962,8 +12209,6 @@ class VirtualWorldEngine:
         }
         return True
 
-    # ---------- 连载进度（「在看的剧」）：VW-T19 ----------
-
     def _serial_definition(self, slot: str) -> Any:
         """按槽名找动作定义（升级时不知道是哪个动作完成的）。"""
 
@@ -31278,8 +12523,6 @@ class VirtualWorldEngine:
             outcome.notes.append(f"计划里的「{action.type}」没做成，跳过这一步")
             advance(state)
 
-    # ================= 自主行为 =================
-
     async def maybe_decide(
         self, session_id: str, *, force: bool = False
     ) -> TickOutcome | None:
@@ -31390,7 +12633,6 @@ class VirtualWorldEngine:
             await self._deliver(outcome)
         return outcome
 
-    #: 这些空拍原因是"正常作息"，不写时间线（用户 2026-10-29：逐拍记一遍太吵）。
     QUIET_IDLE_REASONS: tuple[str, ...] = (
         "规则和抽样都没选出这一拍要做的事",
         "这一拍只做了不需要开口的事",
@@ -31609,8 +12851,6 @@ class VirtualWorldEngine:
         await self._commit_plan(state, node, outcome, plan, session_id)
         return True
 
-    # ---------------- 「去哪」交给大模型（用户 m26298） ----------------
-
     def _destination_options(self, state: WorldState, kind: str) -> list[dict[str, str]]:
         """这条动机现在能去哪些地方（含到了那儿做什么），只列走得到的。
 
@@ -31752,8 +12992,6 @@ class VirtualWorldEngine:
             if re.search(rf"(?<![\w-]){re.escape(row['node'])}(?![\w-])", text):
                 return row
         return None
-
-    # ---------------- 分层候选与加权抽样（阶段 D） ----------------
 
     def action_selection_enabled(self) -> bool:
         """阶段 D 的分层候选开没开（默认开着；关掉就退回原来的顺序）。"""
@@ -32045,8 +13283,6 @@ class VirtualWorldEngine:
             return False
         # 光是走过去、把那件事丢了也不行：抽中的动作得还在计划里
         return any(str(step.get("action") or "") == wanted for step in steps)
-
-    # ---------------- 无聊上网池（T20） ----------------
 
     def _selection_candidates(
         self,
@@ -32744,7 +13980,6 @@ class VirtualWorldEngine:
             return created
         return None
 
-
     @staticmethod
     def _speech_opener(text: str) -> str:
         """一句话的开头（去掉标点空白后 6 个字）：去重按它算。"""
@@ -32997,7 +14232,6 @@ class VirtualWorldEngine:
         # ⑤（自主流）：同一个开头在半小时里第二次出现就不说了，别让她像复读机
         outcome.notes.append(f"「{label}」那句又是拿「{clash}」开头的，这一拍不说了")
         return []
-    # ================= 动作执行 =================
 
     def _available_action_ids(self, node_id: str) -> set[str]:
         return {
@@ -33442,7 +14676,6 @@ class VirtualWorldEngine:
         )
         return picked
 
-
     def _step_payload(
         self, item: PlannedAction, session: str = "", kind: str = ""
     ) -> dict[str, Any]:
@@ -33601,10 +14834,6 @@ class VirtualWorldEngine:
             outcome.notes.append(note)
 
     DEDUPE_ACTION_IDS = ("sleep", "nap")
-    """这些动作"做一次就够了"：同一份计划里排第二遍没有意义。
-
-    临睡期里她每回一句话就可能再排一次「睡觉」，计划很快就堆成"睡觉 ×4"。
-    """
 
     def _dedupe_queued_steps(
         self,
@@ -34310,13 +15539,10 @@ class VirtualWorldEngine:
     def _tool_exists(self, name: str) -> bool:
         return name in self.available_tools()
 
-    # ---------------- 工具熔断 ----------------
-    #
-    # 连续两次"工具本身不可用"（没注册 handler / 抛异常 / 超时）就临时不用它，
-    # 退避 30 秒起、逐次翻倍、上限 30 分钟。参数缺失或返回空结果**不算**失败。
-
     TOOL_BREAK_AFTER = 2
+
     TOOL_BREAK_BASE_SECONDS = 30.0
+
     TOOL_BREAK_MAX_SECONDS = 1800.0
 
     def _tool_breaker(self, name: str) -> dict[str, Any]:
@@ -34388,19 +15614,10 @@ class VirtualWorldEngine:
             backoff = self.TOOL_BREAK_BASE_SECONDS * (2 ** (record["count"] - self.TOOL_BREAK_AFTER))
             record["until"] = self._now() + min(self.TOOL_BREAK_MAX_SECONDS, backoff)
 
-    # ---------------- 环境没就绪：这是环境的问题，不是她的失败 ----------------
-    #
-    # ``ToolCallResult.infrastructure`` 为真的那些结果，工具**一次都没被调用**：
-    # 插件刚启动还没收到过消息（拿不到 event 当上下文）、工具没注册、没有可调用
-    # 的 handler。线上 ``deepseek_web_search`` 71 次全失败，100% 是这一支——以前
-    # 它被当成"她的动作失败了"，一次没跑起来就扣心情、还锁死变奏闸。
-    #
-    # 这里的账按 ``(会话, 动作, 工具)`` 记：同一条链路连续失手 3 次才临时不用它
-    # 15 分钟（别的会话、别的动作不受牵连），并且每 ``(会话, 工具)`` 10 分钟最多
-    # 写一条 ``tool_unavailable`` 事件，免得日志被刷爆。
-
     TOOL_INFRA_BREAK_AFTER = 3
+
     TOOL_INFRA_BREAK_SECONDS = 900.0
+
     TOOL_INFRA_EVENT_WINDOW_SECONDS = 600.0
 
     def _tool_infra_key(self, state: WorldState, action_id: str, tool: str) -> str:
@@ -34907,8 +16124,6 @@ class VirtualWorldEngine:
         self._act_set(action, "tool_params", stored)
         self._act_set(action, "params", dict(stored.get(names[0]) or {}))
         return True
-
-    # ---------------- 日程：查看 / 添加 / 删除（内置动作与对外工具共用） ----------------
 
     async def _run_command_action(
         self,
@@ -35980,16 +17195,7 @@ class VirtualWorldEngine:
             ids.discard(SEND_ACTION_ID)
         return ids
 
-    # ---------------- B3：Agent 动作的闸门与额度 ----------------
-    #
-    # `agent_task` 与表情包那三个动作同一处境：**不在世界动作表里**（老存档里永远
-    # 不会有它），所以提示词层、解析白名单、动作分发三处各要收一次口，而且三处都
-    # 只看这**一个**总开关（`world.agent.enabled`）。关着时提示词与解析必须与
-    # "系统不存在"逐字节一致（方案 §2）。
-
-    #: 四个子开关的世界配置字段名（与 Agent 页、`main.AGENT_SWITCH_LABELS` 同一批）
     AGENT_TIER_SWITCHES = tuple(agent_policy.TIER_SWITCHES.values())
-    """（注释）只读短表，方便测试与调试输出对齐；真正的分档判断在 core/agent_tools.py。"""
 
     def agent_config(self) -> Any:
         """`world.agent`（读不到就 `None`：旧引擎 / 坏配置都不该抛）。"""
@@ -36104,32 +17310,13 @@ class VirtualWorldEngine:
             return set()
         return ids
 
-    # ---------------- A6：每轮动作能力索引 ----------------
-    #
-    # 三件事，全部**纯代码、零额外模型调用**：
-    #
-    # 1. **筛选**：她此刻在哪个地点、手上有什么、当前状态如何——用权威字段过一遍，
-    #    不是把整本动作表倒进提示词（设计 §8）；
-    # 2. **渲染**：每条一行（A3 的发现视图；没有派生信息就走 A3 的回退视图，
-    #    **绝不因为缺派生信息就漏掉一个动作**），整段有字符上限，超了从队尾砍；
-    # 3. **记账**：砍了谁、为什么、占多少字符，全部进 :meth:`capability_index_debug`
-    #    ——调试输出里必须说清"截了什么"，否则用户只会看到"她怎么忘了这个动作"。
-    #
-    # 顺序上有两条硬规矩：
-    #
-    # * Agent 那一块**先占预算**（用户口径：一眼看得见），它只有一行；
-    # * 每一条要么进索引、要么进 `dropped` 并带原因——**没有第三种下场**。这样
-    #   "漏了一个动作"永远能查出来，而不是靠人肉比对两份清单。
-
-    #: 索引里排在**最前面**的那些（它们最容易被漏掉或者最该被想起来），数字越小越靠前。
     CAPABILITY_INDEX_RANK_HERE = 0
-    """当前地点专属（`scope == "node"` 且这个地点允许）：别处看不到，只在这一轮有效。"""
+
     CAPABILITY_INDEX_RANK_INNATE = 1
-    """内置的通用动作（到哪里都在）：最该被她想起来。"""
+
     CAPABILITY_INDEX_RANK_GLOBAL = 2
-    """用户 / 扩展带来的通用动作。"""
+
     CAPABILITY_INDEX_RANK_REMOTE = 3
-    """要**先走过去**才能在别处做的：可达就有价值，但排在最后（要去就得写两步）。"""
 
     def _switch_is_on(self, value: Any) -> bool:
         """世界配置里的开关：**只有 ``True`` 才算开**（与 B3 的 ``is True`` 同一套口径）。
@@ -38466,6 +19653,7 @@ class VirtualWorldEngine:
             action["tool_result"] = "\n\n".join(texts)
         elif last_params:
             action.setdefault("params", last_params)
+
     def _action_base_params(self, definition: ActionDef, action: Any) -> dict[str, Any]:
         """动作上配的固定参数打底，这一轮模型给的参数覆盖在它上面。"""
 
@@ -38744,7 +19932,6 @@ class VirtualWorldEngine:
 
         return not VirtualWorldEngine._search_sufficient(items)
 
-    # 这些标题基本等于"没搜到内容"：留着会挤占前八条，也会让压缩模型针对废话写要点。
     JUNK_EVIDENCE_TITLES = (
         "首页",
         "登录",
@@ -38776,7 +19963,6 @@ class VirtualWorldEngine:
             kept.append(item)
         return kept
 
-    # 标题/摘要里常见的日期写法：2026-10-19、2026/10/19、2026年10月19日、10月19日
     _DATE_PATTERNS = (
         re.compile(r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?"),
         re.compile(r"(?<!\d)(\d{1,2})月(\d{1,2})日"),
@@ -40879,7 +22065,6 @@ class VirtualWorldEngine:
             advance(state)
             await self._tick_plan(state, node, outcome, depth=depth + 1)
 
-    # 「想事情」这类内容型动作：产出的文字是内心活动，永远不发到群里
     INNER_ACTIONS = ("think",)
 
     def _action_speaks(self, definition: ActionDef) -> bool:
@@ -41925,8 +23110,6 @@ class VirtualWorldEngine:
         except Exception:
             return ""
 
-    # ================= 打断 / 唤醒 =================
-
     async def _ask_creator(self, session_id: str, system_prompt: str, prompt: str) -> str | None:
         """内容生成模型：编事件包，以及编辑器里批量生成动作 / 地点。"""
 
@@ -42424,8 +23607,6 @@ class VirtualWorldEngine:
             )
             return was_sleeping
 
-    # ================= 限额 =================
-
     def _hour_index(self, state: WorldState) -> int:
         return int(state.world_time * self.tick_seconds // 3600)
 
@@ -42464,8 +23645,6 @@ class VirtualWorldEngine:
             state.reply_hour_marker = hour
             state.reply_count_hour = 0
         state.reply_count_hour = int(state.reply_count_hour or 0) + 1
-
-    # ---------------- 动作的使用次数上限 ----------------
 
     def _usage_keys(self) -> dict[str, str]:
         """当前这三种周期各自的键（本地时间；换天/换周/换月自动换键 = 重新计数）。"""
@@ -42543,8 +23722,6 @@ class VirtualWorldEngine:
             return True
         return state.share_count_hour < self.world.limits.max_share_per_hour
 
-    # ---------------- LLM 预算 ----------------
-
     def _llm_plan_allowed(self, state: WorldState) -> bool:
         """是否还允许问 LLM 要计划（间隔 + 每小时次数双重限制）。"""
 
@@ -42589,8 +23766,6 @@ class VirtualWorldEngine:
         """
 
         return ""
-
-    # ---------------- 群聊上下文 / 插话 ----------------
 
     def _watermark(self, state: WorldState, session_id: str = "") -> tuple[float, int]:
         """这个会话的"已回应水位线"。
@@ -43338,8 +24513,6 @@ class VirtualWorldEngine:
                         status=status, message_ids=item.get("platform_message_ids", ()))
             await self.db.call("finalize_segment_exposure", segment_id,
                 now=self._now())
-        # record_segment_receipt aggregates the entire durable outbox, including media
-        # and routed channels. Never overwrite it with this channel's subset status.
 
     async def send_topic_routed_text(self, outcome: ReplyOutcome, target: str, texts: list[str]) -> SendReceipt:
         # 发不出去就别假装发（用户 m00001 需求 B）：ad-hoc 私聊 umo、又没共同群，
@@ -43617,8 +24790,6 @@ class VirtualWorldEngine:
         """她对「现在开口」的整体意愿（0~1）：给决策器与外部联动共用。"""
 
         return reply_willingness(state)
-
-    # ---------------- 群聊上下文：留档与压缩 ----------------
 
     def chat_history_limit(self) -> int:
         return max(20, int(self.world.context.chat_history_max))
@@ -44056,8 +25227,6 @@ class VirtualWorldEngine:
             return False
         return True
 
-    # ================= 群名片 =================
-
     async def _sync_nickname(self, state: WorldState, node: NodeDef | None) -> None:
         config = self.world.nickname_sync
         if not config.enabled or self.messenger is None:
@@ -44129,8 +25298,6 @@ class VirtualWorldEngine:
                 "debug",
                 f"群名片没改成：{outcome_reason}（接下来会按 5 分钟起退避重试）",
             )
-
-    # ================= 发送 =================
 
     def _messenger_blocked(self, session_id: str) -> bool:
         """发送方是否正处在"刚失败"的冷却里（宿主适配器不一定实现这个方法）。"""
@@ -44230,6 +25397,7 @@ class VirtualWorldEngine:
         if not ok:
             return "（语音没发出去）"
         return "（已经用语音说出来了，别再用文字重复这句）"
+
     def _attach_images(
         self,
         outcome: TickOutcome | None,
@@ -45234,10 +26402,6 @@ class VirtualWorldEngine:
         except Exception as exc:  # noqa: BLE001 - 提示失败不许反过来弄崩投递
             self._log("WARN", f"写库失败提示没发出去（{type(exc).__name__}: {exc}）")
 
-    # ================= 对外快照 =================
-
-    # ---------------- 编辑器「实时状态」用的几个小查询 ----------------
-
     WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
     def _clock_text(self) -> str:
@@ -45370,18 +26534,6 @@ class VirtualWorldEngine:
             "llm_provider": str(getattr(self.llm, "provider_id", "") or ""),
             "has_llm": self.llm is not None,
         }
-
-    # ================= B3：受限执行器（agent_task） =================
-    #
-    # 方案 §2。一次任务就是"账本一行 + 若干步工具调用"，所有判断都在这里，落库在
-    # core/db.py，状态机在 core/agent_tasks.py（纯逻辑、可单测）。四条硬规矩：
-    #
-    # * **先只读、再逐档放开**：每一步能调什么由 `core/agent_tools.py` 按子开关过滤，
-    #   总开关关着一个工具都不放出来（`agent_allowed_tools()` 回空表）；
-    # * **每一步都有回执**：工具调用走 `_call_tool`（权威回执 + `task_id`），插件自己
-    #   做的那两档（写产物 / 发产物）也走同一条 `_record_tool_result`；
-    # * **账本只记"做了什么、成没成、花了多久"**：正文在回执里，账本不抄一遍；
-    # * **任何异常都落成 failed + 一句中文**：绝不让这一轮 tick 崩（方案 §2.5）。
 
     async def recover_agent_tasks(self, *, now: float = 0.0) -> int:
         """把上次没落终态的任务按 ``interrupted`` 收尾（**幂等**）。
@@ -46351,7 +27503,6 @@ class VirtualWorldEngine:
             "spoken": spoken,
             "reason": str(result.get("reason") or ""),
         }
-
 
     async def _agent_task_loop(
         self,
@@ -47661,8 +28812,6 @@ class VirtualWorldEngine:
                 pass
             outcome.notes.append(f"Agent 结论没说出口：{text}")
 
-    # ================= Agent 能力观测（阶段 B0 / WP8） =================
-
     def agent_section(self) -> dict[str, Any]:
         """Agent 能力的只读观测段（编辑器调试页与 ``/vw debug state`` 共用这一份）。
 
@@ -48700,1196 +29849,1819 @@ class VirtualWorldEngine:
         self._log_once_at[str(key)] = now
         self._log(level, message)
 
-    # ============ 存储自检 / 写失败留痕 / 瘦身（2026-10 磁盘满事故） ============
-    #
-    # 事故回顾（真实发生）：生产机磁盘写满 → 每轮回复都要写 world_state /
-    # decision_batches / 记忆 → sqlite 抛 "database or disk is full" → 写失败在
-    # `except Exception: pass` 里被吞 → 她**整轮不说话**，用户只看到「她不理我」，
-    # 完全不知道是磁盘满了。现场数据：日志只有几百 K，plugin_data 已经 179 MB。
-    #
-    # 这一组方法只做"让人看得见"：只读磁盘、只告警，绝不抛到钩子外，也绝不把
-    # 异常交回主人格（磁盘满不是"该让模型说话"的错误）。
+    WRITE_NOTICE_THROTTLE_SECONDS = 30.0 * 60.0
+
+    WRITE_NOTICE_ERROR_CHARS = 40
+
+    ORPHAN_DECISION_REAP_INTERVAL = 60.0
+
+    ORPHAN_DECISION_REAP_LIMIT = 5000
+
+    # ================= 领域子系统委托（Facade） =================
+
+    def is_enabled(self, session_id: str) -> bool:
+        return subsystems_for(self).sessions.is_enabled(session_id)
+
+    def session_block_reason(self, session_id: str) -> str:
+        return subsystems_for(self).sessions.session_block_reason(session_id)
+
+    def enabled_session_ids(self) -> list[str]:
+        return subsystems_for(self).sessions.enabled_session_ids()
+
+    def session_config(self, session_id: str) -> SessionDef | None:
+        return subsystems_for(self).sessions.session_config(session_id)
+
+    async def load_temp_sessions(self, *, force: bool=False) -> dict[str, dict[str, Any]]:
+        return await subsystems_for(self).sessions.load_temp_sessions(force=force)
+
+    def temp_session(self, session_id: str) -> dict[str, Any] | None:
+        return subsystems_for(self).sessions.temp_session(session_id)
+
+    def temp_state_of(self, session_id: str) -> str:
+        return subsystems_for(self).sessions.temp_state_of(session_id)
+
+    def temp_ended(self, session_id: str) -> bool:
+        return subsystems_for(self).sessions.temp_ended(session_id)
+
+    def temp_active(self, session_id: str) -> dict[str, Any] | None:
+        return subsystems_for(self).sessions.temp_active(session_id)
+
+    def temp_user_id(self, session_id: str) -> str:
+        return subsystems_for(self).sessions.temp_user_id(session_id)
+
+    def _person_temp_relation(self, user_id: str, *, familiar_level: int | None=None) -> str:
+        return subsystems_for(self).sessions._person_temp_relation(user_id, familiar_level=familiar_level)
+
+    def temp_relation(self, session_id: str, user_id: str='') -> str:
+        return subsystems_for(self).sessions.temp_relation(session_id, user_id)
+
+    def temp_familiar(self, session_id: str, user_id: str='') -> bool:
+        return subsystems_for(self).sessions.temp_familiar(session_id, user_id)
+
+    def _temp_skip_memory(self, session_id: str, user_id: str='') -> bool:
+        return subsystems_for(self).sessions._temp_skip_memory(session_id, user_id)
+
+    def temp_closing(self, session_id: str) -> bool:
+        return subsystems_for(self).sessions.temp_closing(session_id)
+
+    def _temp_reply_note(self, session_id: str, user_id: str='') -> str:
+        return subsystems_for(self).sessions._temp_reply_note(session_id, user_id)
+
+    def temp_summary_note(self, session_id: str) -> str:
+        return subsystems_for(self).sessions.temp_summary_note(session_id)
+
+    def refresh_sessions(self) -> None:
+        return subsystems_for(self).sessions.refresh_sessions()
+
+    async def _adopt_temp_session(self, target: str, receipt: SendReceipt, *, origin: str='') -> None:
+        return await subsystems_for(self).sessions._adopt_temp_session(target, receipt, origin=origin)
+
+    async def sweep_temp_sessions(self, *, now: float=0.0) -> int:
+        return await subsystems_for(self).sessions.sweep_temp_sessions(now=now)
+
+    async def note_temp_round(self, session_id: str, *, user_id: str='', last_lines: list[str] | None=None) -> None:
+        return await subsystems_for(self).sessions.note_temp_round(session_id, user_id=user_id, last_lines=last_lines)
+
+    async def fail_temp_session(self, session_id: str, *, reason: str='undeliverable') -> None:
+        return await subsystems_for(self).sessions.fail_temp_session(session_id, reason=reason)
+
+    async def _refresh_temp_row(self, umo: str) -> dict[str, Any] | None:
+        return await subsystems_for(self).sessions._refresh_temp_row(umo)
+
+    async def _temp_summarize(self, session_id: str, *, extra_lines: list[str] | None=None) -> str:
+        return await subsystems_for(self).sessions._temp_summarize(session_id, extra_lines=extra_lines)
+
+    async def release_temp_session(self, session_id: str) -> bool:
+        return await subsystems_for(self).sessions.release_temp_session(session_id)
+
+    async def revive_temp_sessions(self, session_ids: list[str] | None=None) -> int:
+        return await subsystems_for(self).sessions.revive_temp_sessions(session_ids)
+
+    def group_of(self, session_id: str) -> Any | None:
+        return subsystems_for(self).sessions.group_of(session_id)
+
+    def member_sessions(self, session_id: str) -> list[str]:
+        return subsystems_for(self).sessions.member_sessions(session_id)
+
+    def group_by_id(self, group_id: str) -> Any | None:
+        return subsystems_for(self).sessions.group_by_id(group_id)
+
+    def scope_session(self, value: str) -> str:
+        return subsystems_for(self).sessions.scope_session(value)
+
+    def group_sessions(self, session_id: str) -> list[str]:
+        return subsystems_for(self).sessions.group_sessions(session_id)
+
+    def scope_id(self, session_id: str) -> str:
+        return subsystems_for(self).sessions.scope_id(session_id)
+
+    def main_session(self, session_id: str) -> str:
+        return subsystems_for(self).sessions.main_session(session_id)
+
+    def _group_state_key(self, session_id: str) -> str:
+        return subsystems_for(self).sessions._group_state_key(session_id)
+
+    def _temp_origin_of(self, session_id: str) -> str:
+        return subsystems_for(self).sessions._temp_origin_of(session_id)
+
+    def state_key(self, session_id: str) -> str:
+        return subsystems_for(self).sessions.state_key(session_id)
+
+    def tick_session_ids(self) -> list[str]:
+        return subsystems_for(self).sessions.tick_session_ids()
+
+    @staticmethod
+    def dedupe_session_refs(values: Any) -> list[str]:
+        return SessionSubsystem.dedupe_session_refs(values)
+
+    @classmethod
+    def schedule_session_ids(cls, schedule: Any) -> list[str]:
+        return SessionSubsystem.schedule_session_ids.__func__(cls, schedule)
+
+    def canonical_schedule_sessions(self, sessions: Any) -> list[str]:
+        return subsystems_for(self).sessions.canonical_schedule_sessions(sessions)
+
+    def schedule_sessions_of(self, schedule: Any) -> list[str]:
+        return subsystems_for(self).sessions.schedule_sessions_of(schedule)
+
+    def normalize_schedule_sessions(self, schedules: Any) -> tuple[Any, list[str]]:
+        return subsystems_for(self).sessions.normalize_schedule_sessions(schedules)
+
+    def schedule_candidates(self, schedule: Any, session_id: str) -> list[str]:
+        return subsystems_for(self).sessions.schedule_candidates(schedule, session_id)
+
+    def schedule_lock_targets(self, schedule: Any, session_id: str) -> list[str]:
+        return subsystems_for(self).sessions.schedule_lock_targets(schedule, session_id)
+
+    def schedule_targets(self, schedule: Any, session_id: str) -> list[str]:
+        return subsystems_for(self).sessions.schedule_targets(schedule, session_id)
+
+    def schedule_target(self, schedule: Any, session_id: str) -> str:
+        return subsystems_for(self).sessions.schedule_target(schedule, session_id)
+
+    async def resolve_schedule_target(self, state: WorldState, schedule: Any, session_id: str) -> str:
+        return await subsystems_for(self).sessions.resolve_schedule_target(state, schedule, session_id)
+
+    async def _pick_schedule_session(self, state: WorldState, schedule: Any, members: list[str]) -> str:
+        return await subsystems_for(self).sessions._pick_schedule_session(state, schedule, members)
+
+    def schedule_in_scope(self, schedule: Any, session_id: str) -> bool:
+        return subsystems_for(self).sessions.schedule_in_scope(schedule, session_id)
+
+    def session_note(self, session_id: str) -> str:
+        return subsystems_for(self).sessions.session_note(session_id)
+
+    def session_group_name(self, session_id: str) -> str:
+        return subsystems_for(self).sessions.session_group_name(session_id)
+
+    def note_session_name(self, session_id: str, name: str) -> None:
+        return subsystems_for(self).sessions.note_session_name(session_id, name)
+
+    def session_display_name(self, session_id: str, state: WorldState | None=None) -> str:
+        return subsystems_for(self).sessions.session_display_name(session_id, state)
+
+    def sent_labels(self, receipts: Any, state: WorldState) -> str:
+        return subsystems_for(self).sessions.sent_labels(receipts, state)
+
+    def session_directory(self, state: WorldState, current: str='') -> str:
+        return subsystems_for(self).sessions.session_directory(state, current)
+
+    def _dm_people_line(self, state: WorldState) -> str:
+        return subsystems_for(self).sessions._dm_people_line(state)
+
+    def resolve_send_to(self, state: WorldState, value: Any, *, fallback: str, here: str='') -> str:
+        return subsystems_for(self).sessions.resolve_send_to(state, value, fallback=fallback, here=here)
+
+    def _shared_group(self, target: str, place: str) -> str:
+        return subsystems_for(self).sessions._shared_group(target, place)
+
+    def _adopt_private_target(self, session_id: str, state: WorldState, here: str='') -> None:
+        return subsystems_for(self).sessions._adopt_private_target(session_id, state, here)
+
+    def _resolve_person_target(self, state: WorldState, text: str, *, here: str='') -> tuple[bool, str]:
+        return subsystems_for(self).sessions._resolve_person_target(state, text, here=here)
+
+    def _match_person(self, state: WorldState, text: str, *, here: str='') -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        return subsystems_for(self).sessions._match_person(state, text, here=here)
+
+    def group_hint(self, session_id: str) -> str:
+        return subsystems_for(self).sessions.group_hint(session_id)
+
+    def _prime_person_hint(self, session_id: str, target: str) -> None:
+        return subsystems_for(self).sessions._prime_person_hint(session_id, target)
+
+    def _profile_key(self, session_id: str) -> str:
+        return subsystems_for(self).sessions._profile_key(session_id)
+
+    def _remember_person_hint(self, session_id: str, *, user_id: Any='', group_id: Any='', groups: Any=None) -> None:
+        return subsystems_for(self).sessions._remember_person_hint(session_id, user_id=user_id, group_id=group_id, groups=groups)
+
+    def dm_enabled(self) -> bool:
+        return subsystems_for(self).sessions.dm_enabled()
+
+    def unreachable_reason(self, target: str) -> str:
+        return subsystems_for(self).sessions.unreachable_reason(target)
+
+    def _can_try_anyway(self, target: str) -> bool:
+        return subsystems_for(self).sessions._can_try_anyway(target)
+
+    def _messenger_hint(self, session_id: str) -> dict[str, Any]:
+        return subsystems_for(self).sessions._messenger_hint(session_id)
+
+    def _miss_target_names(self, targets: Any, state: Any=None) -> str:
+        return subsystems_for(self).sessions._miss_target_names(targets, state)
+
+    def delivery_failed_note(self, targets: Any, *, state: Any=None, reason: str='') -> str:
+        return subsystems_for(self).sessions.delivery_failed_note(targets, state=state, reason=reason)
+
+    def _spoken_reason(self, reason: str) -> str:
+        return subsystems_for(self).sessions._spoken_reason(reason)
+
+    def delivery_miss_hint(self, targets: Any, *, state: Any=None, reason: str='') -> str:
+        return subsystems_for(self).sessions.delivery_miss_hint(targets, state=state, reason=reason)
+
+    async def note_delivery_miss(self, session_id: str, hint: str) -> bool:
+        return await subsystems_for(self).sessions.note_delivery_miss(session_id, hint)
+
+    def _take_delivery_miss_note(self, state: Any) -> str:
+        return subsystems_for(self).sessions._take_delivery_miss_note(state)
+
+    async def dm_quota_left(self, now: float=0.0) -> int:
+        return await subsystems_for(self).sessions.dm_quota_left(now)
+
+    async def _record_dm_send(self, state: WorldState, target: str, *, count: int=1) -> None:
+        return await subsystems_for(self).sessions._record_dm_send(state, target, count=count)
+
+    def dm_session_id(self, user_id: Any, *, template: str='', session_id: str='') -> str:
+        return subsystems_for(self).sessions.dm_session_id(user_id, template=template, session_id=session_id)
+
+    def common_groups(self, session_id: str, user_id: Any) -> list[str]:
+        return subsystems_for(self).sessions.common_groups(session_id, user_id)
+
+    def known_people(self, session_id: str, *, limit: int=20) -> list[dict[str, Any]]:
+        return subsystems_for(self).sessions.known_people(session_id, limit=limit)
+
+    def session_ref_matches(self, session_id: str, text: str) -> bool:
+        return subsystems_for(self).sessions.session_ref_matches(session_id, text)
+
+    def resolve_session_refs(self, values: Any, *, session_id: str='') -> list[str]:
+        return subsystems_for(self).sessions.resolve_session_refs(values, session_id=session_id)
+
+    def default_node_id(self) -> str:
+        return subsystems_for(self).sessions.default_node_id()
+
+    def node(self, node_id: str) -> NodeDef | None:
+        return subsystems_for(self).sessions.node(node_id)
+
+    def lock(self, session_id: str) -> asyncio.Lock:
+        return subsystems_for(self).state_vitals.lock(session_id)
+
+    def is_busy(self, session_id: str) -> bool:
+        return subsystems_for(self).state_vitals.is_busy(session_id)
+
+    async def set_chat_summary(self, session_id: str, target_session: str, text: str) -> dict[str, Any]:
+        return await subsystems_for(self).state_vitals.set_chat_summary(session_id, target_session, text)
+
+    async def load_state(self, session_id: str, *, cold_start: bool=True) -> WorldState:
+        return await subsystems_for(self).state_vitals.load_state(session_id, cold_start=cold_start)
+
+    async def _adopt_group_state(self, key: str) -> WorldState | None:
+        return await subsystems_for(self).state_vitals._adopt_group_state(key)
+
+    def _default_state(self, session_id: str) -> WorldState:
+        return subsystems_for(self).state_vitals._default_state(session_id)
+
+    async def _cold_start(self, session_id: str) -> WorldState:
+        return await subsystems_for(self).state_vitals._cold_start(session_id)
+
+    async def _seed_preset_memories(self, state: WorldState) -> None:
+        return await subsystems_for(self).state_vitals._seed_preset_memories(state)
+
+    @staticmethod
+    def _immutable_plan_step(step: dict[str, Any]) -> dict[str, Any]:
+        return StateVitalsSubsystem._immutable_plan_step(step)
+
+    async def _register_plan_executions(self, plan: dict[str, Any] | None) -> None:
+        return await subsystems_for(self).state_vitals._register_plan_executions(plan)
+
+    async def save_state(self, state: WorldState) -> None:
+        return await subsystems_for(self).state_vitals.save_state(state)
+
+    def _buffer_dropped_chat(self) -> bool:
+        return subsystems_for(self).state_vitals._buffer_dropped_chat()
+
+    async def _reacquire_state_lock(self, lock: asyncio.Lock) -> None:
+        return await subsystems_for(self).state_vitals._reacquire_state_lock(lock)
+
+    @staticmethod
+    def _adopt_fresh_state(state: WorldState, fresh: WorldState) -> None:
+        return StateVitalsSubsystem._adopt_fresh_state(state, fresh)
+
+    def action_busy(self, session_id: str) -> bool:
+        return subsystems_for(self).state_vitals.action_busy(session_id)
+
+    def request_cancel(self, session_id: str, *, reason: str='') -> dict[str, Any]:
+        return subsystems_for(self).state_vitals.request_cancel(session_id, reason=reason)
+
+    def cancel_requested(self, session_id: str) -> dict[str, Any] | None:
+        return subsystems_for(self).state_vitals.cancel_requested(session_id)
+
+    def cancel_pending(self, session_id: str) -> bool:
+        return subsystems_for(self).state_vitals.cancel_pending(session_id)
+
+    def clear_cancel_request(self, session_id: str) -> None:
+        return subsystems_for(self).state_vitals.clear_cancel_request(session_id)
+
+    def note_new_request(self, session_id: str) -> float:
+        return subsystems_for(self).state_vitals.note_new_request(session_id)
+
+    def new_request_since(self, session_id: str, since: float) -> bool:
+        return subsystems_for(self).state_vitals.new_request_since(session_id, since)
+
+    def _take_cancel(self, state: WorldState) -> str:
+        return subsystems_for(self).state_vitals._take_cancel(state)
+
+    async def _await_cancellable(self, session_id: str, awaitable: Any, *, what: str, timeout: float | None=None, state: WorldState | None=None) -> tuple[bool, Any]:
+        return await subsystems_for(self).state_vitals._await_cancellable(session_id, awaitable, what=what, timeout=timeout, state=state)
+
+    async def _wait_cancellable(self, session_id: str, task: 'asyncio.Future[Any]', *, what: str, timeout: float | None=None) -> tuple[bool, Any]:
+        return await subsystems_for(self).state_vitals._wait_cancellable(session_id, task, what=what, timeout=timeout)
+
+    def _abandon_cancelled(self, state: WorldState, outcome: TickOutcome | None, what: str) -> str:
+        return subsystems_for(self).state_vitals._abandon_cancelled(state, outcome, what)
+
+    @staticmethod
+    def _cancel_aborted(outcome: TickOutcome | None) -> bool:
+        return StateVitalsSubsystem._cancel_aborted(outcome)
+
+    async def _cancel_plan_executions(self, plan: Any, *, keep_execution_ids: Iterable[str]=()) -> None:
+        return await subsystems_for(self).state_vitals._cancel_plan_executions(plan, keep_execution_ids=keep_execution_ids)
+
+    async def _expire_plan(self, state: WorldState) -> None:
+        return await subsystems_for(self).state_vitals._expire_plan(state)
+
+    async def _stop_actions_for_cancel(self, state: WorldState, outcome: TickOutcome, reason: str) -> None:
+        return await subsystems_for(self).state_vitals._stop_actions_for_cancel(state, outcome, reason)
+
+    def abilities_line(self, state: WorldState) -> str:
+        return subsystems_for(self).events_engine.abilities_line(state)
+
+    def pending_event_line(self, state: WorldState) -> str:
+        return subsystems_for(self).events_engine.pending_event_line(state)
+
+    def autonomous_prompt_note(self, state: WorldState) -> str:
+        return subsystems_for(self).events_engine.autonomous_prompt_note(state)
+
+    def _ensure_abilities(self, state: WorldState) -> dict[str, float]:
+        return subsystems_for(self).events_engine._ensure_abilities(state)
+
+    def _event_time(self) -> float:
+        return subsystems_for(self).events_engine._event_time()
+
+    def _interrupt_pending(self) -> bool:
+        return subsystems_for(self).events_engine._interrupt_pending()
+
+    def _event_gap_reason(self, state: WorldState, now: float) -> str:
+        return subsystems_for(self).events_engine._event_gap_reason(state, now)
+
+    def _stay_up_penalty(self, state: WorldState) -> float:
+        return subsystems_for(self).events_engine._stay_up_penalty(state)
+
+    @staticmethod
+    def _today_key(now: float) -> str:
+        return EventsSubsystem._today_key(now)
+
+    def world_day_key(self, now: float | None=None) -> str:
+        return subsystems_for(self).events_engine.world_day_key(now)
+
+    def _roll_day_mood(self, state: WorldState, now: float) -> bool:
+        return subsystems_for(self).events_engine._roll_day_mood(state, now)
+
+    def _event_block_reason(self, state: WorldState, now: float, *, manual: bool=False) -> str:
+        return subsystems_for(self).events_engine._event_block_reason(state, now, manual=manual)
+
+    def _event_allowed(self, state: WorldState, now: float) -> bool:
+        return subsystems_for(self).events_engine._event_allowed(state, now)
+
+    def _event_roll_gap_hours(self, state: WorldState, now: float) -> float:
+        return subsystems_for(self).events_engine._event_roll_gap_hours(state, now)
+
+    def _roll_event_tier(self, state: WorldState, now: float, gap_hours: float) -> tuple[str, dict[str, float]]:
+        return subsystems_for(self).events_engine._roll_event_tier(state, now, gap_hours)
+
+    def _pick_genre(self, state: WorldState, tier: str='') -> dict[str, Any] | None:
+        return subsystems_for(self).events_engine._pick_genre(state, tier)
+
+    @staticmethod
+    def _genre_weight(item: dict[str, Any], tier: str) -> float:
+        return EventsSubsystem._genre_weight(item, tier)
+
+    @staticmethod
+    def _genre_values(raw: Any) -> list[str]:
+        return EventsSubsystem._genre_values(raw)
+
+    def _sample_rotate(self, values: list[str], count: int) -> list[str]:
+        return subsystems_for(self).events_engine._sample_rotate(values, count)
+
+    def _sample_genre(self, genre: dict[str, Any]) -> dict[str, Any]:
+        return subsystems_for(self).events_engine._sample_genre(genre)
+
+    def _event_recent_hooks(self, state: WorldState) -> list[str]:
+        return subsystems_for(self).events_engine._event_recent_hooks(state)
+
+    def _active_thread(self, state: WorldState) -> dict[str, Any] | None:
+        return subsystems_for(self).events_engine._active_thread(state)
+
+    def _active_threads(self, state: WorldState) -> list[dict[str, Any]]:
+        return subsystems_for(self).events_engine._active_threads(state)
+
+    def _exclusive_thread(self, state: WorldState) -> dict[str, Any] | None:
+        return subsystems_for(self).events_engine._exclusive_thread(state)
+
+    def _ambient_threads(self, state: WorldState) -> list[dict[str, Any]]:
+        return subsystems_for(self).events_engine._ambient_threads(state)
+
+    def _span_thread(self, state: WorldState, span: str) -> dict[str, Any] | None:
+        return subsystems_for(self).events_engine._span_thread(state, span)
+
+    def _event_span_limits(self, span: str) -> tuple[int, float]:
+        return subsystems_for(self).events_engine._event_span_limits(span)
+
+    def _exclusive_cooldown_reason(self, state: WorldState, now: float) -> str:
+        return subsystems_for(self).events_engine._exclusive_cooldown_reason(state, now)
+
+    def _event_slot_reason(self, state: WorldState, package: EventPackage, now: float) -> str:
+        return subsystems_for(self).events_engine._event_slot_reason(state, package, now)
+
+    def _note_thread_closed(self, state: WorldState, thread: dict[str, Any], now: float) -> None:
+        return subsystems_for(self).events_engine._note_thread_closed(state, thread, now)
+
+    def _wake_dormant_threads(self, state: WorldState, now: float) -> int:
+        return subsystems_for(self).events_engine._wake_dormant_threads(state, now)
+
+    def _event_weight_factors(self, state: WorldState, now: float) -> dict[str, float]:
+        return subsystems_for(self).events_engine._event_weight_factors(state, now)
+
+    def _thread_critical(self, thread: dict[str, Any] | None) -> bool:
+        return subsystems_for(self).events_engine._thread_critical(thread)
+
+    def _thread_package(self, thread: dict[str, Any] | None, *, source: str='pool') -> EventPackage | None:
+        return subsystems_for(self).events_engine._thread_package(thread, source=source)
+
+    def _advance_thread_phase(self, thread: dict[str, Any] | None, phase: str, *, now: float=0.0) -> bool:
+        return subsystems_for(self).events_engine._advance_thread_phase(thread, phase, now=now)
+
+    def _event_place(self, package: EventPackage, state: WorldState) -> tuple[str, str]:
+        return subsystems_for(self).events_engine._event_place(package, state)
+
+    def _event_place_line(self, thread: dict[str, Any] | None) -> str:
+        return subsystems_for(self).events_engine._event_place_line(thread)
+
+    def _journal_time_text(self, at: float, now: float) -> str:
+        return subsystems_for(self).events_engine._journal_time_text(at, now)
+
+    def event_journal(self, state: WorldState, now: float | None=None) -> str:
+        return subsystems_for(self).events_engine.event_journal(state, now)
+
+    def schedule_journal(self, state: WorldState, now: float | None=None) -> str:
+        return subsystems_for(self).events_engine.schedule_journal(state, now)
+
+    def _next_time_text(self, schedule: Any, moment: datetime) -> str:
+        return subsystems_for(self).events_engine._next_time_text(schedule, moment)
+
+    def _thread_suspended(self, state: WorldState, thread: dict[str, Any] | None, now: float) -> bool:
+        return subsystems_for(self).events_engine._thread_suspended(state, thread, now)
+
+    async def _generate_event_package(self, state: WorldState, node: NodeDef | None, *, tier: str, seed: str='', thread: dict[str, Any] | None=None, genre: dict[str, Any] | None=None) -> EventPackage | None:
+        return await subsystems_for(self).events_engine._generate_event_package(state, node, tier=tier, seed=seed, thread=thread, genre=genre)
+
+    def _event_current_action_line(self, state: WorldState) -> str:
+        return subsystems_for(self).events_engine._event_current_action_line(state)
+
+    def _event_failure_lines(self, state: WorldState) -> str:
+        return subsystems_for(self).events_engine._event_failure_lines(state)
+
+    def _note_event_failure(self, state: WorldState, package: EventPackage, settlement: Any) -> None:
+        return subsystems_for(self).events_engine._note_event_failure(state, package, settlement)
+
+    def _event_stake_of(self, package: EventPackage) -> str:
+        return subsystems_for(self).events_engine._event_stake_of(package)
+
+    def _ensure_event_stake(self, package: EventPackage) -> str:
+        return subsystems_for(self).events_engine._ensure_event_stake(package)
+
+    def _ensure_event_lead(self, package: EventPackage, state: WorldState, node: NodeDef | None) -> str:
+        return subsystems_for(self).events_engine._ensure_event_lead(package, state, node)
+
+    @staticmethod
+    def _event_text_links(text: str, haystack: str) -> bool:
+        return EventsSubsystem._event_text_links(text, haystack)
+
+    def _event_quality_issues(self, package: EventPackage, state: WorldState, node: NodeDef | None, *, current_action: str='', chat_summary: str='') -> list[str]:
+        return subsystems_for(self).events_engine._event_quality_issues(package, state, node, current_action=current_action, chat_summary=chat_summary)
+
+    def _conservative_event_package(self, package: EventPackage, state: WorldState, node: NodeDef | None) -> EventPackage:
+        return subsystems_for(self).events_engine._conservative_event_package(package, state, node)
+
+    def _state_persona_line(self, state: WorldState, node: NodeDef | None) -> str:
+        return subsystems_for(self).events_engine._state_persona_line(state, node)
+
+    async def _maybe_run_event(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome) -> None:
+        return await subsystems_for(self).events_engine._maybe_run_event(state, node, outcome)
+
+    async def _start_event(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, *, tier: str, seed: str='', source: str='roll', thread: dict[str, Any] | None=None, roll_info: dict[str, float] | None=None) -> None:
+        return await subsystems_for(self).events_engine._start_event(state, node, outcome, tier=tier, seed=seed, source=source, thread=thread, roll_info=roll_info)
+
+    def _seed_package(self, seed: str, *, tier: str='small') -> EventPackage:
+        return subsystems_for(self).events_engine._seed_package(seed, tier=tier)
+
+    def _cached_decision(self, thread: dict[str, Any]) -> Decision | None:
+        return subsystems_for(self).events_engine._cached_decision(thread)
+
+    async def _run_event_step(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, thread: dict[str, Any], package: EventPackage, *, second_round: bool=False, suggestions: Any=None, recap: bool=False) -> None:
+        return await subsystems_for(self).events_engine._run_event_step(state, node, outcome, thread, package, second_round=second_round, suggestions=suggestions, recap=recap)
+
+    def _render_options(self, state: WorldState, package: EventPackage) -> list[str]:
+        return subsystems_for(self).events_engine._render_options(state, package)
+
+    async def _ask_for_help(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, thread: dict[str, Any], package: EventPackage, decision: Decision) -> None:
+        return await subsystems_for(self).events_engine._ask_for_help(state, node, outcome, thread, package, decision)
+
+    async def _compose_help_lines(self, state: WorldState, package: EventPackage) -> list[str]:
+        return await subsystems_for(self).events_engine._compose_help_lines(state, package)
+
+    def _max_say_lines(self) -> int:
+        return subsystems_for(self).events_engine._max_say_lines()
+
+    def _help_block_reason(self, state: WorldState) -> str:
+        return subsystems_for(self).events_engine._help_block_reason(state)
+
+    def _event_public_speech(self, state: WorldState) -> bool:
+        return subsystems_for(self).events_engine._event_public_speech(state)
+
+    def _event_say_limit(self, kind: str='ask') -> int:
+        return subsystems_for(self).events_engine._event_say_limit(kind)
+
+    async def _resolve_event_step(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, thread: dict[str, Any], package: EventPackage, decision: Decision, *, suggestions: Any=None, forced: bool=False) -> None:
+        return await subsystems_for(self).events_engine._resolve_event_step(state, node, outcome, thread, package, decision, suggestions=suggestions, forced=forced)
+
+    async def _compose_event_speech(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, thread: dict[str, Any], package: EventPackage, decision: Decision, settlement: Any, check: Any, *, followup: str, share_allowed: bool) -> tuple[list[str], str]:
+        return await subsystems_for(self).events_engine._compose_event_speech(state, node, outcome, thread, package, decision, settlement, check, followup=followup, share_allowed=share_allowed)
+
+    def _event_contribution_lines(self, thread: dict[str, Any] | None) -> str:
+        return subsystems_for(self).events_engine._event_contribution_lines(thread)
+
+    def _event_audience_line(self, state: WorldState, thread: dict[str, Any] | None) -> str:
+        return subsystems_for(self).events_engine._event_audience_line(state, thread)
+
+    def _mark_audience(self, thread: dict[str, Any], session_id: str, revision: int) -> None:
+        return subsystems_for(self).events_engine._mark_audience(thread, session_id, revision)
+
+    async def _maybe_topic_for_event(self, state: WorldState, thread: dict[str, Any] | None, package: EventPackage, settlement: Any) -> None:
+        return await subsystems_for(self).events_engine._maybe_topic_for_event(state, thread, package, settlement)
+
+    def _photo_action_id(self) -> str:
+        return subsystems_for(self).events_engine._photo_action_id()
+
+    async def photo_now(self, state: WorldState, *, intent: str='', reason: str='') -> str:
+        return await subsystems_for(self).events_engine.photo_now(state, intent=intent, reason=reason)
+
+    def _photo_urge(self, state: WorldState, package: EventPackage, tendency: float) -> float:
+        return subsystems_for(self).events_engine._photo_urge(state, package, tendency)
+
+    def _photo_scene(self, thread: dict[str, Any]) -> str:
+        return subsystems_for(self).events_engine._photo_scene(thread)
+
+    async def _maybe_photo_for_event(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, thread: dict[str, Any], package: EventPackage) -> None:
+        return await subsystems_for(self).events_engine._maybe_photo_for_event(state, node, outcome, thread, package)
+
+    async def _settle_micro(self, state: WorldState, outcome: TickOutcome, thread: dict[str, Any], package: EventPackage) -> None:
+        return await subsystems_for(self).events_engine._settle_micro(state, outcome, thread, package)
+
+    async def _settle_event(self, state: WorldState, node: NodeDef | None, package: EventPackage, decision: Decision, *, check: Any, suggestions: Any=None, thread: dict[str, Any] | None=None):
+        return await subsystems_for(self).events_engine._settle_event(state, node, package, decision, check=check, suggestions=suggestions, thread=thread)
+
+    def _take_event_retry_bonus(self, thread: dict[str, Any] | None) -> float:
+        return subsystems_for(self).events_engine._take_event_retry_bonus(thread)
+
+    def _event_party_id(self, state: WorldState, thread: dict[str, Any] | None) -> tuple[str, str]:
+        return subsystems_for(self).events_engine._event_party_id(state, thread)
+
+    async def _apply_event_cost(self, state: WorldState, outcome: TickOutcome, thread: dict[str, Any], package: EventPackage, settlement: Any, *, check: Any, decision: Decision):
+        return await subsystems_for(self).events_engine._apply_event_cost(state, outcome, thread, package, settlement, check=check, decision=decision)
+
+    def _thread_by_id(self, state: WorldState, thread_id: str) -> dict[str, Any] | None:
+        return subsystems_for(self).events_engine._thread_by_id(state, thread_id)
+
+    def _event_action_budget(self, state: WorldState, thread: dict[str, Any]) -> int:
+        return subsystems_for(self).events_engine._event_action_budget(state, thread)
+
+    def _event_action_defs(self, state: WorldState, thread: dict[str, Any]) -> list[ActionDef]:
+        return subsystems_for(self).events_engine._event_action_defs(state, thread)
+
+    def event_action_lines(self, defs: list[ActionDef]) -> str:
+        return subsystems_for(self).events_engine.event_action_lines(defs)
+
+    def _event_observation_text(self, thread: dict[str, Any]) -> str:
+        return subsystems_for(self).events_engine._event_observation_text(thread)
+
+    async def _run_event_action(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, thread: dict[str, Any], package: EventPackage, decision: Decision) -> None:
+        return await subsystems_for(self).events_engine._run_event_action(state, node, outcome, thread, package, decision)
+
+    async def _latest_event_id(self, session_id: str) -> int:
+        return await subsystems_for(self).events_engine._latest_event_id(session_id)
+
+    async def _action_results_since(self, session_id: str, marker: int) -> list[str]:
+        return await subsystems_for(self).events_engine._action_results_since(session_id, marker)
+
+    def _followup_package(self, thread: dict[str, Any], hint: str) -> EventPackage:
+        return subsystems_for(self).events_engine._followup_package(thread, hint)
+
+    async def _continue_thread(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, now: float, *, thread_id: str='') -> bool:
+        return await subsystems_for(self).events_engine._continue_thread(state, node, outcome, now, thread_id=thread_id)
+
+    def _audience_known(self, state: WorldState, thread: dict[str, Any] | None) -> int:
+        return subsystems_for(self).events_engine._audience_known(state, thread)
+
+    def _audience_behind(self, state: WorldState, thread: dict[str, Any] | None) -> bool:
+        return subsystems_for(self).events_engine._audience_behind(state, thread)
+
+    def _needs_recap(self, state: WorldState, thread: dict[str, Any]) -> bool:
+        return subsystems_for(self).events_engine._needs_recap(state, thread)
+
+    def _event_share_mode(self, tier: str) -> str:
+        return subsystems_for(self).events_engine._event_share_mode(tier)
+
+    def _event_step_no(self, thread: dict[str, Any] | None) -> int:
+        return subsystems_for(self).events_engine._event_step_no(thread)
+
+    def _event_share_allows(self, state: WorldState, *, tier: str, thread: dict[str, Any] | None=None, followup: str='', ask_for_help: bool=False) -> bool:
+        return subsystems_for(self).events_engine._event_share_allows(state, tier=tier, thread=thread, followup=followup, ask_for_help=ask_for_help)
+
+    def _event_must_continue(self, thread: dict[str, Any] | None, *, tier: str) -> bool:
+        return subsystems_for(self).events_engine._event_must_continue(thread, tier=tier)
+
+    def _note_event_memory(self, state: WorldState, package: EventPackage, settlement: Any, thread: dict[str, Any], *, followup: str) -> None:
+        return subsystems_for(self).events_engine._note_event_memory(state, package, settlement, thread, followup=followup)
+
+    def _apply_thread_target(self, state: WorldState, outcome: TickOutcome, thread: dict[str, Any] | None) -> None:
+        return subsystems_for(self).events_engine._apply_thread_target(state, outcome, thread)
+
+    async def _compose_remind_line(self, state: WorldState, *, title: str, hook: str, asked: str) -> str:
+        return await subsystems_for(self).events_engine._compose_remind_line(state, title=title, hook=hook, asked=asked)
+
+    async def _advance_pending_help(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, now: float) -> None:
+        return await subsystems_for(self).events_engine._advance_pending_help(state, node, outcome, now)
+
+    async def _filter_suggestions(self, state: WorldState, package: EventPackage, decision: Decision, messages: list[str]):
+        return await subsystems_for(self).events_engine._filter_suggestions(state, package, decision, messages)
+
+    def _record_thread_contributions(self, thread: dict[str, Any], suggestions: Any, *, user_id: str='', user_name: str='', session_id: str='', now: float=0.0) -> list[dict[str, Any]]:
+        return subsystems_for(self).events_engine._record_thread_contributions(thread, suggestions, user_id=user_id, user_name=user_name, session_id=session_id, now=now)
+
+    def _contribution_rounds(self, thread: dict[str, Any]) -> int:
+        return subsystems_for(self).events_engine._contribution_rounds(thread)
+
+    async def _consume_help_reply(self, ctx: MessageContext) -> ReplyOutcome | None:
+        return await subsystems_for(self).events_engine._consume_help_reply(ctx)
+
+    @staticmethod
+    def _persona_brief_key(persona: str) -> str:
+        return StateVitalsSubsystem._persona_brief_key(persona)
+
+    async def persona_brief_state(self, session_id: str) -> dict[str, Any]:
+        return await subsystems_for(self).state_vitals.persona_brief_state(session_id)
+
+    async def _latest_persona_brief(self) -> dict[str, Any]:
+        return await subsystems_for(self).state_vitals._latest_persona_brief()
+
+    async def save_persona_brief(self, session_id: str, brief: str, *, source: str='manual', persona_text: str='') -> str:
+        return await subsystems_for(self).state_vitals.save_persona_brief(session_id, brief, source=source, persona_text=persona_text)
+
+    async def generate_persona_brief(self, session_id: str, *, persona_text: str='') -> str:
+        return await subsystems_for(self).state_vitals.generate_persona_brief(session_id, persona_text=persona_text)
+
+    async def event_persona_brief(self, session_id: str) -> str:
+        return await subsystems_for(self).state_vitals.event_persona_brief(session_id)
+
+    def persona_samples(self) -> list[dict[str, Any]]:
+        return subsystems_for(self).state_vitals.persona_samples()
+
+    async def run_eval(self, session_id: str, rounds: list[dict[str, Any]], *, llm: Any=None, concurrency: int=3, user_name: str='测试者', variant: str='full', director_llm: Any=None) -> dict[str, Any]:
+        return await subsystems_for(self).state_vitals.run_eval(session_id, rounds, llm=llm, concurrency=concurrency, user_name=user_name, variant=variant, director_llm=director_llm)
+
+    async def generate_eval_script(self, session_id: str, rounds: int=20) -> dict[str, Any]:
+        return await subsystems_for(self).state_vitals.generate_eval_script(session_id, rounds)
+
+    def _persona_text_now(self) -> str:
+        return subsystems_for(self).state_vitals._persona_text_now()
+
+    async def review_persona(self, session_id: str) -> dict[str, Any]:
+        return await subsystems_for(self).state_vitals.review_persona(session_id)
+
+    def apply_persona_changes(self, rewrites: list[dict[str, Any]] | None=None, adds: list[dict[str, Any]] | None=None) -> dict[str, Any]:
+        return subsystems_for(self).state_vitals.apply_persona_changes(rewrites, adds)
+
+    async def generate_voice_samples(self, session_id: str, scenes: list[str] | None=None, *, persona_text: str='') -> dict[str, Any]:
+        return await subsystems_for(self).state_vitals.generate_voice_samples(session_id, scenes, persona_text=persona_text)
+
+    def tone_signal(self, state: WorldState, text: str='') -> str:
+        return subsystems_for(self).state_vitals.tone_signal(state, text)
+
+    def voice_sample_lines(self, state: WorldState, session_id: str, *, signal: str='', preview: bool=False) -> list[dict[str, Any]]:
+        return subsystems_for(self).state_vitals.voice_sample_lines(state, session_id, signal=signal, preview=preview)
+
+    def voice_sample_candidates_from_chat(self, state: WorldState, *, limit: int=12) -> list[dict[str, Any]]:
+        return subsystems_for(self).state_vitals.voice_sample_candidates_from_chat(state, limit=limit)
+
+    async def pending_intervention(self, session_id: str) -> float:
+        return await subsystems_for(self).state_vitals.pending_intervention(session_id)
+
+    async def submit_event(self, session_id: str, text: str) -> str:
+        return await subsystems_for(self).state_vitals.submit_event(session_id, text)
+
+    async def advance_thread(self, session_id: str, thread_id: str='') -> str:
+        return await subsystems_for(self).state_vitals.advance_thread(session_id, thread_id)
+
+    async def close_thread(self, session_id: str, thread_id: str='') -> str:
+        return await subsystems_for(self).state_vitals.close_thread(session_id, thread_id)
+
+    def _thread_waiting_help(self, state: WorldState, thread: dict[str, Any]) -> bool:
+        return subsystems_for(self).state_vitals._thread_waiting_help(state, thread)
+
+    async def event_overview(self, session_id: str) -> dict[str, Any]:
+        return await subsystems_for(self).state_vitals.event_overview(session_id)
+
+    def _thread_overview(self, state: WorldState, thread: dict[str, Any], *, now: float, active_id: str, help_thread_id: str, help_state: str) -> dict[str, Any]:
+        return subsystems_for(self).state_vitals._thread_overview(state, thread, now=now, active_id=active_id, help_thread_id=help_thread_id, help_state=help_state)
+
+    def _is_asleep(self, state: WorldState) -> bool:
+        return subsystems_for(self).state_vitals._is_asleep(state)
+
+    def is_asleep(self, state: WorldState) -> bool:
+        return subsystems_for(self).state_vitals.is_asleep(state)
+
+    def _wake_hit(self, ctx: MessageContext) -> bool:
+        return subsystems_for(self).state_vitals._wake_hit(ctx)
+
+    def _wake_note_text(self, ctx: MessageContext) -> str:
+        return subsystems_for(self).state_vitals._wake_note_text(ctx)
+
+    def _wake_leftover(self, text: str) -> str:
+        return subsystems_for(self).state_vitals._wake_leftover(text)
+
+    @staticmethod
+    def _take_wake_note(state: WorldState) -> str:
+        return StateVitalsSubsystem._take_wake_note(state)
+
+    def _sleep_reply_text(self, state: WorldState, ctx: MessageContext) -> str:
+        return subsystems_for(self).state_vitals._sleep_reply_text(state, ctx)
+
+    def _sleep_reply_on_cooldown(self, state: WorldState) -> bool:
+        return subsystems_for(self).state_vitals._sleep_reply_on_cooldown(state)
+
+    def _startled_config(self):
+        return subsystems_for(self).state_vitals._startled_config()
+
+    def _agency_history_stamps(self, state: WorldState) -> list[float]:
+        return subsystems_for(self).state_vitals._agency_history_stamps(state)
+
+    def _agency_own_intention(self, state: WorldState, now: float) -> str:
+        return subsystems_for(self).state_vitals._agency_own_intention(state, now)
+
+    def _agency_is_familiar(self, profile: Any) -> bool:
+        return subsystems_for(self).state_vitals._agency_is_familiar(profile)
+
+    def _agency_gate(self, state: WorldState, parsed: Any, profile: Any, *, now: float) -> agency_rules.AgencyDecision:
+        return subsystems_for(self).state_vitals._agency_gate(state, parsed, profile, now=now)
+
+    def _agency_refine(self, decision: agency_rules.AgencyDecision, parsed: Any, *, seed: Any, days_since_last: float) -> agency_rules.AgencyDecision:
+        return subsystems_for(self).state_vitals._agency_refine(decision, parsed, seed=seed, days_since_last=days_since_last)
+
+    @staticmethod
+    def _agency_say_text(actions: Sequence[Any]) -> str:
+        return StateVitalsSubsystem._agency_say_text(actions)
+
+    def _agency_apply(self, parsed: Any, decision: agency_rules.AgencyDecision, *, extra_notes: list[str] | None=None) -> tuple[list[str], list[str]]:
+        return subsystems_for(self).state_vitals._agency_apply(parsed, decision, extra_notes=extra_notes)
+
+    @staticmethod
+    def _agency_visible_actions(parsed: Any, actions: list[Any]) -> list[Any]:
+        return StateVitalsSubsystem._agency_visible_actions(parsed, actions)
+
+    async def _record_agency_choice(self, state: WorldState, decision: agency_rules.AgencyDecision, *, kind: str, kept: list[str] | None=None, dropped: list[str] | None=None, actions_before: list[str] | None=None, actions_after: list[str] | None=None, request: str='', intention_id: str='', outcome: TickOutcome | None=None) -> None:
+        return await subsystems_for(self).state_vitals._record_agency_choice(state, decision, kind=kind, kept=kept, dropped=dropped, actions_before=actions_before, actions_after=actions_after, request=request, intention_id=intention_id, outcome=outcome)
+
+    async def _note_agency_unmet(self, state: WorldState, decision: agency_rules.AgencyDecision, *, kind: str, actions_before: list[str] | None=None, actions_after: list[str] | None=None, outcome: TickOutcome | None=None) -> None:
+        return await subsystems_for(self).state_vitals._note_agency_unmet(state, decision, kind=kind, actions_before=actions_before, actions_after=actions_after, outcome=outcome)
+
+    def _refresh_intention(self, state: WorldState, now: float) -> bool:
+        return subsystems_for(self).state_vitals._refresh_intention(state, now)
+
+    @staticmethod
+    def _agency_topic_at(item: dict[str, Any]) -> float:
+        return StateVitalsSubsystem._agency_topic_at(item)
+
+    @staticmethod
+    def _agency_own_topic_text(item: Mapping[str, Any]) -> str:
+        return StateVitalsSubsystem._agency_own_topic_text(item)
+
+    @staticmethod
+    def _agency_topic_source(text: str) -> str:
+        return StateVitalsSubsystem._agency_topic_source(text)
+
+    @staticmethod
+    def _agency_intention_source(intention: Mapping[str, Any]) -> str:
+        return StateVitalsSubsystem._agency_intention_source(intention)
+
+    def _agency_intention_quiet(self) -> dict[str, float]:
+        return subsystems_for(self).state_vitals._agency_intention_quiet()
+
+    def _agency_intention_quieted(self, state: WorldState, source: str, text: str, to: str, now: float, window: float) -> bool:
+        return subsystems_for(self).state_vitals._agency_intention_quieted(state, source, text, to, now, window)
+
+    def _agency_intention_mark_quiet(self, state: WorldState, source: str, to: str, now: float) -> None:
+        return subsystems_for(self).state_vitals._agency_intention_mark_quiet(state, source, to, now)
+
+    def _agency_intention_cooling(self, state: WorldState, source: str, text: str, now: float) -> bool:
+        return subsystems_for(self).state_vitals._agency_intention_cooling(state, source, text, now)
+
+    def _agency_intention_lived(self, intention: Mapping[str, Any], now: float) -> bool:
+        return subsystems_for(self).state_vitals._agency_intention_lived(intention, now)
+
+    @staticmethod
+    def _agency_intention_id(text: str, now: float) -> str:
+        return StateVitalsSubsystem._agency_intention_id(text, now)
+
+    def _agency_new_intention(self, *, text: Any, kind: str, origin: str, now: float, target: str='', ttl: float=agency_rules.AGENCY_INTENTION_TTL, **extra: Any) -> dict[str, Any]:
+        return subsystems_for(self).state_vitals._agency_new_intention(text=text, kind=kind, origin=origin, now=now, target=target, ttl=ttl, **extra)
+
+    def _agency_intention_retired_until(self, state: WorldState, text: Any, now: float) -> float:
+        return subsystems_for(self).state_vitals._agency_intention_retired_until(state, text, now)
+
+    def _agency_retire_intention(self, state: WorldState, text: Any, now: float) -> dict[str, float]:
+        return subsystems_for(self).state_vitals._agency_retire_intention(state, text, now)
+
+    async def _note_self_intention(self, state: WorldState, text: Any, *, session_id: str='', now: float=0.0) -> bool:
+        return await subsystems_for(self).state_vitals._note_self_intention(state, text, session_id=session_id, now=now)
+
+    @staticmethod
+    def _agency_action_signature(actions: Any) -> list[str]:
+        return StateVitalsSubsystem._agency_action_signature(actions)
+
+    def _agency_current_intention_id(self, state: WorldState) -> str:
+        return subsystems_for(self).state_vitals._agency_current_intention_id(state)
+
+    def _agency_note_alternative(self, state: WorldState, note: str) -> None:
+        return subsystems_for(self).state_vitals._agency_note_alternative(state, note)
+
+    def _agency_recent_stamps(self, state: WorldState, now: float) -> list[float]:
+        return subsystems_for(self).state_vitals._agency_recent_stamps(state, now)
+
+    def _agency_intention_progress(self, state: WorldState, intention: dict[str, Any]) -> tuple[bool, str]:
+        return subsystems_for(self).state_vitals._agency_intention_progress(state, intention)
+
+    async def _note_intention_state(self, state: WorldState, intention: Mapping[str, Any], *, previous: str, to: str, reason: str='', now: float=0.0) -> dict[str, Any]:
+        return await subsystems_for(self).state_vitals._note_intention_state(state, intention, previous=previous, to=to, reason=reason, now=now)
+
+    async def _sweep_intention(self, state: WorldState, now: float) -> list[dict[str, Any]]:
+        return await subsystems_for(self).state_vitals._sweep_intention(state, now)
+
+    def _mark_own_topic_intention(self, state: WorldState, *, now: float) -> bool:
+        return subsystems_for(self).state_vitals._mark_own_topic_intention(state, now=now)
+
+    def agency_section(self, state: WorldState, *, now: float | None=None) -> dict[str, Any]:
+        return subsystems_for(self).state_vitals.agency_section(state, now=now)
+
+    def _startled_active(self, state: WorldState) -> bool:
+        return subsystems_for(self).state_vitals._startled_active(state)
+
+    def _note_sleep_noise(self, state: WorldState, ctx: MessageContext) -> None:
+        return subsystems_for(self).state_vitals._note_sleep_noise(state, ctx)
+
+    def _named_at_her(self, state: WorldState, text: str) -> bool:
+        return subsystems_for(self).state_vitals._named_at_her(state, text)
+
+    def _startled_threshold(self, state: WorldState) -> int:
+        return subsystems_for(self).state_vitals._startled_threshold(state)
+
+    async def _maybe_startle_wake(self, state: WorldState, ctx: MessageContext) -> bool:
+        return await subsystems_for(self).state_vitals._maybe_startle_wake(state, ctx)
+
+    async def _startle(self, state: WorldState, ctx: MessageContext, *, reason: str) -> None:
+        return await subsystems_for(self).state_vitals._startle(state, ctx, reason=reason)
+
+    def _set_grumpy(self, state: WorldState, *, minutes: int, valence: float, affect: float, note: str) -> None:
+        return subsystems_for(self).state_vitals._set_grumpy(state, minutes=minutes, valence=valence, affect=affect, note=note)
+
+    def sleep_notes(self, state: WorldState) -> list[str]:
+        return subsystems_for(self).state_vitals.sleep_notes(state)
+
+    def _should_drowse(self, state: WorldState, definition: ActionDef, *, skip_drowsy: bool=False) -> bool:
+        return subsystems_for(self).state_vitals._should_drowse(state, definition, skip_drowsy=skip_drowsy)
+
+    async def _enter_drowsy(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, definition: ActionDef, action: PlannedAction, depth: int) -> None:
+        return await subsystems_for(self).state_vitals._enter_drowsy(state, node, outcome, definition, action, depth)
+
+    async def _drowsy_tick(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome) -> None:
+        return await subsystems_for(self).state_vitals._drowsy_tick(state, node, outcome)
+
+    async def _go_to_sleep(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, *, reason: str) -> None:
+        return await subsystems_for(self).state_vitals._go_to_sleep(state, node, outcome, reason=reason)
+
+    async def _maybe_say_goodnight(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome) -> bool:
+        return await subsystems_for(self).state_vitals._maybe_say_goodnight(state, node, outcome)
+
+    async def _maybe_say_goodmorning(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome) -> bool:
+        return await subsystems_for(self).state_vitals._maybe_say_goodmorning(state, node, outcome)
+
+    def _apply_wake_quality(self, state: WorldState, *, slept_minutes: float, startled: int=0) -> None:
+        return subsystems_for(self).state_vitals._apply_wake_quality(state, slept_minutes=slept_minutes, startled=startled)
+
+    def sleep_delay_minutes(self, state: WorldState) -> int:
+        return subsystems_for(self).state_vitals.sleep_delay_minutes(state)
+
+    def delay_sleep(self, state: WorldState, *, minutes: int | float | None=None, reason: str='', by: str='') -> int:
+        return subsystems_for(self).state_vitals.delay_sleep(state, minutes=minutes, reason=reason, by=by)
+
+    def relieve_sleep_pressure(self, state: WorldState, amount: int | float | None=None, *, reason: str='') -> float:
+        return subsystems_for(self).state_vitals.relieve_sleep_pressure(state, amount, reason=reason)
+
+    def _sleep_delay_hit(self, ctx: MessageContext, state: WorldState) -> str:
+        return subsystems_for(self).state_vitals._sleep_delay_hit(ctx, state)
+
+    async def _wake_up_state(self, state: WorldState, ctx: MessageContext) -> None:
+        return await subsystems_for(self).state_vitals._wake_up_state(state, ctx)
+
+    async def should_block_sleep(self, ctx: MessageContext) -> bool:
+        return await subsystems_for(self).state_vitals.should_block_sleep(ctx)
+
+    async def sleep_gate(self, ctx: MessageContext) -> SleepReply | None:
+        return await subsystems_for(self).state_vitals.sleep_gate(ctx)
+
+    async def handle_incoming(self, ctx: MessageContext) -> str | None:
+        return await subsystems_for(self).state_vitals.handle_incoming(ctx)
+
+    def note_dialogue(self, state: WorldState, *, user_id: str='', name: str='', text: str='', is_self: bool=False, persona_id: str='') -> None:
+        return subsystems_for(self).state_vitals.note_dialogue(state, user_id=user_id, name=name, text=text, is_self=is_self, persona_id=persona_id)
+
+    def note_memory_hint(self, state: WorldState, hint: str) -> None:
+        return subsystems_for(self).state_vitals.note_memory_hint(state, hint)
+
+    def _memory_flush_reason(self, state: WorldState) -> str:
+        return subsystems_for(self).state_vitals._memory_flush_reason(state)
+
+    @staticmethod
+    def _fallback_memory_text(entries: list[dict[str, Any]]) -> str:
+        return StateVitalsSubsystem._fallback_memory_text(entries)
+
+    async def flush_pending_memory(self, session_id: str) -> TickOutcome | None:
+        return await subsystems_for(self).state_vitals.flush_pending_memory(session_id)
+
+    @staticmethod
+    def _clean_memory_summary(reply: str | None) -> str:
+        return StateVitalsSubsystem._clean_memory_summary(reply)
+
+    def _passes_safety(self, text: str) -> bool:
+        return subsystems_for(self).state_vitals._passes_safety(text)
+
+    @staticmethod
+    def command_words(text: str) -> list[str]:
+        return StateVitalsSubsystem.command_words(text)
+
+    @classmethod
+    def is_plugin_command(cls, text: str) -> bool:
+        return StateVitalsSubsystem.is_plugin_command.__func__(cls, text)
+
+    @classmethod
+    def is_event_command(cls, text: str) -> bool:
+        return StateVitalsSubsystem.is_event_command.__func__(cls, text)
+
+    def bot_names(self, state: WorldState) -> list[str]:
+        return subsystems_for(self).state_vitals.bot_names(state)
+
+    def remember_hint(self, text: str, *, ctx: MessageContext | None=None) -> str:
+        return subsystems_for(self).state_vitals.remember_hint(text, ctx=ctx)
+
+    def reply_addressing(self, state: WorldState, ctx: MessageContext) -> str:
+        return subsystems_for(self).state_vitals.reply_addressing(state, ctx)
+
+    def speech_density_hint(self, state: WorldState, *, direct: bool=False) -> str:
+        return subsystems_for(self).state_vitals.speech_density_hint(state, direct=direct)
+
+    def chat_is_group(self, session_id: str) -> bool:
+        return subsystems_for(self).state_vitals.chat_is_group(session_id)
+
+    def _group_is_lively(self, state: WorldState, *, now: float | None=None) -> bool:
+        return subsystems_for(self).state_vitals._group_is_lively(state, now=now)
+
+    def _she_was_hurting(self, state: WorldState, *, user_id: str='') -> bool:
+        return subsystems_for(self).state_vitals._she_was_hurting(state, user_id=user_id)
+
+    @staticmethod
+    def _router_row_fields(row: dict | None) -> dict[str, Any]:
+        return StateVitalsSubsystem._router_row_fields(row)
+
+    @staticmethod
+    def _router_row_for(ctx: MessageContext) -> dict[str, Any] | None:
+        return StateVitalsSubsystem._router_row_for(ctx)
+
+    @staticmethod
+    def _router_line_matches(row: dict, item: dict) -> bool:
+        return StateVitalsSubsystem._router_line_matches(row, item)
+
+    def _stamp_router_view(self, state: WorldState, ctx: MessageContext, recorded: dict | None=None) -> int:
+        return subsystems_for(self).state_vitals._stamp_router_view(state, ctx, recorded)
+
+    def _mark_reply_addressing(self, state: WorldState, ctx: MessageContext, addressing: str) -> str:
+        return subsystems_for(self).state_vitals._mark_reply_addressing(state, ctx, addressing)
+
+    def _comfort_pulse(self, state: WorldState, tone: str, *, user_id: str='') -> str:
+        return subsystems_for(self).state_vitals._comfort_pulse(state, tone, user_id=user_id)
+
+    def _intimacy_traits(self) -> dict[str, Any]:
+        return subsystems_for(self).state_vitals._intimacy_traits()
+
+    @staticmethod
+    def _action_fingerprint(definition: ActionDef) -> str:
+        return StateVitalsSubsystem._action_fingerprint(definition)
+
+    def intimacy_of(self, definition: ActionDef | None) -> float | None:
+        return subsystems_for(self).state_vitals.intimacy_of(definition)
+
+    async def _ensure_intimacy_traits(self) -> None:
+        return await subsystems_for(self).state_vitals._ensure_intimacy_traits()
+
+    async def _classify_intimacy(self, state: WorldState, definition: ActionDef) -> float:
+        return await subsystems_for(self).state_vitals._classify_intimacy(state, definition)
+
+    async def _maybe_soothe_from_action(self, state: WorldState, definition: ActionDef | None, *, outcome: TickOutcome | None=None) -> bool:
+        return await subsystems_for(self).state_vitals._maybe_soothe_from_action(state, definition, outcome=outcome)
+
+    async def _apply_tone_pulse(self, state: WorldState, tone: str, *, user_id: str='', outcome: TickOutcome | None=None, intimate: bool=False) -> str:
+        return await subsystems_for(self).state_vitals._apply_tone_pulse(state, tone, user_id=user_id, outcome=outcome, intimate=intimate)
+
+    def _desire_tease_scale(self, state: WorldState, user_id: str) -> float:
+        return subsystems_for(self).state_vitals._desire_tease_scale(state, user_id)
+
+    def _tone_magnitude(self, state: WorldState, event: str, user_id: str) -> float:
+        return subsystems_for(self).state_vitals._tone_magnitude(state, event, user_id)
+
+    def _negative_streak_scale(self, state: WorldState) -> float:
+        return subsystems_for(self).state_vitals._negative_streak_scale(state)
+
+    def _cap_negative_valence(self, state: WorldState, before: float, *, now: float | None=None) -> None:
+        return subsystems_for(self).state_vitals._cap_negative_valence(state, before, now=now)
+
+    def note_open_topic(self, state: WorldState, ctx: Any, text: str) -> None:
+        return subsystems_for(self).state_vitals.note_open_topic(state, ctx, text)
+
+    def mark_open_topics_asked(self, state: WorldState, ctx: Any) -> None:
+        return subsystems_for(self).state_vitals.mark_open_topics_asked(state, ctx)
+
+    def _apply_valence_delta(self, state: WorldState, raw: float, *, intimate: bool=False) -> None:
+        return subsystems_for(self).state_vitals._apply_valence_delta(state, raw, intimate=intimate)
+
+    def _intimate_turn(self, state: WorldState, parsed, actions) -> bool:
+        return subsystems_for(self).state_vitals._intimate_turn(state, parsed, actions)
+
+    def _company_relief(self, state: WorldState, ctx, parsed) -> float:
+        return subsystems_for(self).state_vitals._company_relief(state, ctx, parsed)
+
+    def _closeness(self, state: WorldState, user_id: str) -> float:
+        return subsystems_for(self).state_vitals._closeness(state, user_id)
+
+    async def _record_history(self, state: WorldState, node: NodeDef | None) -> None:
+        return await subsystems_for(self).state_vitals._record_history(state, node)
+
+    async def state_history(self, session_id: str, *, hours: int=24) -> dict[str, Any]:
+        return await subsystems_for(self).state_vitals.state_history(session_id, hours=hours)
+
+    def topics_enabled(self) -> bool:
+        return subsystems_for(self).topic_pipeline.topics_enabled()
+
+    def topic_scope(self, session_id: str) -> str:
+        return subsystems_for(self).topic_pipeline.topic_scope(session_id)
+
+    def _claim_ttl(self) -> float:
+        return subsystems_for(self).topic_pipeline._claim_ttl()
+
+    def _proactive_limit(self) -> int:
+        return subsystems_for(self).topic_pipeline._proactive_limit()
+
+    def _recall_limit(self) -> int:
+        return subsystems_for(self).topic_pipeline._recall_limit()
+
+    def _proactive_min_importance(self) -> float:
+        return subsystems_for(self).topic_pipeline._proactive_min_importance()
+
+    async def topic_pool(self) -> TopicPool | None:
+        return await subsystems_for(self).topic_pipeline.topic_pool()
+
+    async def _require_topic_pool(self) -> TopicPool:
+        return await subsystems_for(self).topic_pipeline._require_topic_pool()
+
+    async def followup_coordinator(self) -> FollowupCoordinator | None:
+        return await subsystems_for(self).topic_pipeline.followup_coordinator()
+
+    async def _save_topic(self, topic: Topic) -> bool:
+        return await subsystems_for(self).topic_pipeline._save_topic(topic)
+
+    async def _save_claim(self, claim: ShareClaim) -> bool:
+        return await subsystems_for(self).topic_pipeline._save_claim(claim)
+
+    async def shares_of_source(self, source_id: str, *, revision: int | None=None) -> list[dict[str, Any]]:
+        return await subsystems_for(self).topic_pipeline.shares_of_source(source_id, revision=revision)
+
+    async def sweep_topic_expiry(self) -> dict[str, int]:
+        return await subsystems_for(self).topic_pipeline.sweep_topic_expiry()
+
+    async def retract_source(self, event_id: str, *, now: float | None=None) -> list[str]:
+        return await subsystems_for(self).topic_pipeline.retract_source(event_id, now=now)
+
+    def _topic_daily_share_limit(self) -> int:
+        return subsystems_for(self).topic_pipeline._topic_daily_share_limit()
+
+    def _talk_min_importance(self) -> float:
+        return subsystems_for(self).topic_pipeline._talk_min_importance()
+
+    def _topic_day_start(self, now: float=0.0) -> float:
+        return subsystems_for(self).topic_pipeline._topic_day_start(now)
+
+    async def shared_today(self, *, now: float=0.0) -> int:
+        return await subsystems_for(self).topic_pipeline.shared_today(now=now)
+
+    def topic_source_label(self, topic: Any, *, speaker: str='') -> str:
+        return subsystems_for(self).topic_pipeline.topic_source_label(topic, speaker=speaker)
+
+    async def _talk_recent(self, session_id: str, ids: Iterable[str], body: str) -> bool:
+        return await subsystems_for(self).topic_pipeline._talk_recent(session_id, ids, body)
+
+    async def record_chat_share(self, state: WorldState, text: str, *, source_event_ids: Iterable[str]=(), facts: Iterable[str]=(), session_id: str='', heard_in: str='', speaker: str='', importance: float=0.5, details: Mapping[str, Any] | None=None) -> Any:
+        return await subsystems_for(self).topic_pipeline.record_chat_share(state, text, source_event_ids=source_event_ids, facts=facts, session_id=session_id, heard_in=heard_in, speaker=speaker, importance=importance, details=details)
+
+    def reference_hint_note(self, candidates: Iterable[Any], request_text: str='') -> str:
+        return subsystems_for(self).topic_pipeline.reference_hint_note(candidates, request_text)
+
+    async def register_source_topic(self, state: WorldState, *, summary: str, source_kind: str=SOURCE_KIND_ACTIVITY, facts: Iterable[str]=(), episode_id: str='', source_event_ids: Iterable[str]=(), details: Mapping[str, Any] | None=None, importance: float=0.0, new_information: bool=True, topic_id: str='', sensitivity: Any='', persons: Iterable[str]=(), person_ids: Iterable[str]=(), lock: bool=False, origin_session_id: str='') -> Topic | None:
+        return await subsystems_for(self).topic_pipeline.register_source_topic(state, summary=summary, source_kind=source_kind, facts=facts, episode_id=episode_id, source_event_ids=source_event_ids, details=details, importance=importance, new_information=new_information, topic_id=topic_id, sensitivity=sensitivity, persons=persons, person_ids=person_ids, lock=lock, origin_session_id=origin_session_id)
+
+    def _topic_expires_at(self, sensitivity: Any) -> float | None:
+        return subsystems_for(self).topic_pipeline._topic_expires_at(sensitivity)
+
+    def _topic_ttl(self, sensitivity: Any) -> float:
+        return subsystems_for(self).topic_pipeline._topic_ttl(sensitivity)
+
+    @staticmethod
+    def _positive_seconds(value: Any, fallback: float) -> float:
+        return TopicSubsystem._positive_seconds(value, fallback)
+
+    async def _write_source_visibility(self, event_ids: Iterable[str], visibility: Mapping[str, Any]) -> None:
+        return await subsystems_for(self).topic_pipeline._write_source_visibility(event_ids, visibility)
+
+    async def share_candidates(self, state: WorldState, *, session_id: str='', limit: int | None=None, usage: str='introduce', request_evidence: Any=None, request_text: str='', request_event_id: str='', **budget) -> tuple[Candidate, ...]:
+        return await subsystems_for(self).topic_pipeline.share_candidates(state, session_id=session_id, limit=limit, usage=usage, request_evidence=request_evidence, request_text=request_text, request_event_id=request_event_id, **budget)
+
+    @staticmethod
+    def topic_query_terms(text: str) -> tuple[str, ...]:
+        return TopicSubsystem.topic_query_terms(text)
+
+    @staticmethod
+    def _topic_recall_trace(request_text: str, coverage: dict[str, Any], examined: dict[str, Any], allowed: dict[str, Any], semantic_scores: dict[str, Any], candidates: tuple[Any, ...], limit: int=8) -> dict[str, Any]:
+        return TopicSubsystem._topic_recall_trace(request_text, coverage, examined, allowed, semantic_scores, candidates, limit)
+
+    async def query_topic_candidates(self, state: WorldState, *, session_id: str='', limit: int | None=None, usage: str='introduce', request_evidence: Any=None, request_text: str='', request_event_id: str='', max_rows: int=1000, max_seconds: float=0.25, max_sources: int=8000, reference_gate: bool=False, min_importance: float | None=None) -> dict[str, Any]:
+        return await subsystems_for(self).topic_pipeline.query_topic_candidates(state, session_id=session_id, limit=limit, usage=usage, request_evidence=request_evidence, request_text=request_text, request_event_id=request_event_id, max_rows=max_rows, max_seconds=max_seconds, max_sources=max_sources, reference_gate=reference_gate, min_importance=min_importance)
+
+    async def _note_topic_recall(self, session_id: str, usage: str, phase_id: str, query: Any) -> None:
+        return await subsystems_for(self).topic_pipeline._note_topic_recall(session_id, usage, phase_id, query)
+
+    async def _enqueue_topic_index(self, topic: Topic, *, scope: str, facts: Any=()) -> int:
+        return await subsystems_for(self).topic_pipeline._enqueue_topic_index(topic, scope=scope, facts=facts)
+
+    @staticmethod
+    def _topic_index_facts(topic: Topic) -> list[str]:
+        return TopicSubsystem._topic_index_facts(topic)
+
+    @classmethod
+    def _topic_index_parts(cls, topic: Topic) -> tuple[str, tuple[str, ...]]:
+        return TopicSubsystem._topic_index_parts.__func__(cls, topic)
+
+    @classmethod
+    def _topic_index_rows(cls, topic: Topic) -> list[dict[str, Any]]:
+        return TopicSubsystem._topic_index_rows.__func__(cls, topic)
+
+    async def _refresh_topic_index(self, topic: Topic) -> int:
+        return await subsystems_for(self).topic_pipeline._refresh_topic_index(topic)
+
+    async def _drive_topic_index(self) -> dict[str, Any] | None:
+        return await subsystems_for(self).topic_pipeline._drive_topic_index()
+
+    def _config_index_queue_or_none(self) -> ConfigIndexQueue | None:
+        return subsystems_for(self).topic_pipeline._config_index_queue_or_none()
+
+    def _config_index_handler(self) -> ConfigIndexHandler:
+        return subsystems_for(self).topic_pipeline._config_index_handler()
+
+    def config_index_target(self, target_id: Any) -> Any:
+        return subsystems_for(self).topic_pipeline.config_index_target(target_id)
+
+    def _config_index_payload(self, target_id: str) -> dict[str, Any] | None:
+        return subsystems_for(self).topic_pipeline._config_index_payload(target_id)
+
+    def _config_index_input(self, target_id: str) -> dict[str, Any] | None:
+        return subsystems_for(self).topic_pipeline._config_index_input(target_id)
+
+    def _config_index_fingerprint(self, target_id: str) -> str:
+        return subsystems_for(self).topic_pipeline._config_index_fingerprint(target_id)
+
+    def _config_index_locked_fields(self, target_id: str) -> tuple[str, ...]:
+        return subsystems_for(self).topic_pipeline._config_index_locked_fields(target_id)
+
+    async def _generate_action_discovery(self, payload: dict[str, Any], *, kind: str, target_id: str, model_slot: str) -> dict[str, Any] | None:
+        return await subsystems_for(self).topic_pipeline._generate_action_discovery(payload, kind=kind, target_id=target_id, model_slot=model_slot)
+
+    @staticmethod
+    def _action_discovery_prompt(payload: dict[str, Any]) -> tuple[str, str]:
+        return TopicSubsystem._action_discovery_prompt(payload)
+
+    @staticmethod
+    def _parse_action_discovery(text: Any) -> dict[str, Any] | None:
+        return TopicSubsystem._parse_action_discovery(text)
+
+    async def _apply_config_index_result(self, row: Any) -> bool:
+        return await subsystems_for(self).topic_pipeline._apply_config_index_result(row)
+
+    def _discovery_view_hash(self, action_id: Any) -> str:
+        return subsystems_for(self).topic_pipeline._discovery_view_hash(action_id)
+
+    async def _drive_config_index(self) -> dict[str, Any] | None:
+        return await subsystems_for(self).topic_pipeline._drive_config_index()
+
+    def config_index_debug(self) -> dict[str, Any]:
+        return subsystems_for(self).topic_pipeline.config_index_debug()
+
+    def actions_needing_tidy(self) -> list[dict[str, Any]]:
+        return subsystems_for(self).topic_pipeline.actions_needing_tidy()
+
+    async def _any_session_sleeping(self) -> bool:
+        return await subsystems_for(self).topic_pipeline._any_session_sleeping()
+
+    async def auto_tidy_actions(self, *, now: float=0.0, force: bool=False) -> dict[str, Any]:
+        return await subsystems_for(self).topic_pipeline.auto_tidy_actions(now=now, force=force)
+
+    def auto_tidy_section(self) -> dict[str, Any]:
+        return subsystems_for(self).topic_pipeline.auto_tidy_section()
+
+    def _retrieval_config(self) -> Any:
+        return subsystems_for(self).topic_pipeline._retrieval_config()
+
+    @staticmethod
+    def _retrieval_knob(source: Any, name: str, default: Any) -> Any:
+        return TopicSubsystem._retrieval_knob(source, name, default)
+
+    @classmethod
+    def _retrieval_int(cls, source: Any, name: str, default: int, *, low: int=0, high: int=1000) -> int:
+        return TopicSubsystem._retrieval_int.__func__(cls, source, name, default, low=low, high=high)
+
+    @classmethod
+    def _retrieval_seconds(cls, source: Any, name: str, default: float, *, low: float=_SEMANTIC_QUERY_MIN_BUDGET_SECONDS, high: float=60.0) -> float:
+        return TopicSubsystem._retrieval_seconds.__func__(cls, source, name, default, low=low, high=high)
+
+    def _prefetch_settings(self) -> tuple[bool, float, float]:
+        return subsystems_for(self).topic_pipeline._prefetch_settings()
+
+    @staticmethod
+    def _semantic_query_turns(items: Any, target: str) -> list[dict[str, str]]:
+        return TopicSubsystem._semantic_query_turns(items, target)
+
+    @staticmethod
+    def _semantic_query_text(request_text: str, turns: Any) -> str:
+        return TopicSubsystem._semantic_query_text(request_text, turns)
+
+    @staticmethod
+    def _semantic_cache_key(text: str, *, provider_id: str, fingerprint: str) -> str:
+        return TopicSubsystem._semantic_cache_key(text, provider_id=provider_id, fingerprint=fingerprint)
+
+    def _memory_semantic_ready(self) -> bool:
+        return subsystems_for(self).topic_pipeline._memory_semantic_ready()
+
+    def _memory_semantic_pool(self, limit: int) -> int:
+        return subsystems_for(self).topic_pipeline._memory_semantic_pool(limit)
+
+    def _memory_vector_scope(self) -> tuple[str, str, str]:
+        return subsystems_for(self).topic_pipeline._memory_vector_scope()
+
+    def _memory_vector_text(self, item: Any) -> str:
+        return subsystems_for(self).topic_pipeline._memory_vector_text(item)
+
+    @staticmethod
+    def _memory_text_hash(text: str) -> str:
+        return TopicSubsystem._memory_text_hash(text)
+
+    async def _memory_db_call(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        return await subsystems_for(self).topic_pipeline._memory_db_call(name, *args, **kwargs)
+
+    async def _memory_vectors_cached(self, memory_ids: list[int], provider: str, fingerprint: str) -> dict[int, tuple[str, list[float]]]:
+        return await subsystems_for(self).topic_pipeline._memory_vectors_cached(memory_ids, provider, fingerprint)
+
+    async def _memory_vectors_store(self, items: list[tuple[Any, list[float]]], provider: str, fingerprint: str) -> bool:
+        return await subsystems_for(self).topic_pipeline._memory_vectors_store(items, provider, fingerprint)
+
+    async def _semantic_memory_rerank(self, memories: list[Any], *, query: str, limit: int) -> list[Any]:
+        return await subsystems_for(self).topic_pipeline._semantic_memory_rerank(memories, query=query, limit=limit)
+
+    def memory_warm_state(self) -> dict[str, Any]:
+        return subsystems_for(self).topic_pipeline.memory_warm_state()
+
+    def start_memory_warm(self, *, limit: int=0) -> dict[str, Any]:
+        return subsystems_for(self).topic_pipeline.start_memory_warm(limit=limit)
+
+    async def _warm_memory_vectors(self, *, limit: int, state: dict[str, Any]) -> None:
+        return await subsystems_for(self).topic_pipeline._warm_memory_vectors(limit=limit, state=state)
+
+    def _schedule_topic_prefetch(self) -> None:
+        return subsystems_for(self).topic_pipeline._schedule_topic_prefetch()
+
+    async def _prefetch_topic_query(self, session_id: str) -> None:
+        return await subsystems_for(self).topic_pipeline._prefetch_topic_query(session_id)
+
+    async def _semantic_recall_stage(self, *, state: WorldState, scope: str, target: str, query_now: float, request_text: str, coverage: dict[str, Any], started: float, known_ids: set[str], source_budget: int) -> dict[str, Any] | None:
+        return await subsystems_for(self).topic_pipeline._semantic_recall_stage(state=state, scope=scope, target=target, query_now=query_now, request_text=request_text, coverage=coverage, started=started, known_ids=known_ids, source_budget=source_budget)
+
+    async def _visibility_for_candidates(self, scope: str, *, missing: set[str]) -> dict[str, dict[str, Any]]:
+        return await subsystems_for(self).topic_pipeline._visibility_for_candidates(scope, missing=missing)
+
+    def _session_speaker_id(self, state: WorldState, session_id: str) -> str:
+        return subsystems_for(self).topic_pipeline._session_speaker_id(state, session_id)
+
+    async def topic_hint(self, state: WorldState, session_id: str='', *, source_id: str='', revision: int=0) -> str:
+        return await subsystems_for(self).topic_pipeline.topic_hint(state, session_id, source_id=source_id, revision=revision)
+
+    def action_episode_id(self, state: WorldState, outcome: TickOutcome, action: Mapping[str, Any] | None, definition: Any=None) -> str:
+        return subsystems_for(self).topic_pipeline.action_episode_id(state, outcome, action, definition)
+
+    async def claim_action_followup(self, state: WorldState, outcome: TickOutcome, *, action: Mapping[str, Any] | None, definition: Any=None) -> tuple[ShareClaim | None, str, int, str]:
+        return await subsystems_for(self).topic_pipeline.claim_action_followup(state, outcome, action=action, definition=definition)
+
+    async def finish_followup_claim(self, claim: ShareClaim | None, *, done: bool=True) -> None:
+        return await subsystems_for(self).topic_pipeline.finish_followup_claim(claim, done=done)
+
+    def topic_row(self, topic: Topic) -> dict[str, Any]:
+        return subsystems_for(self).topic_pipeline.topic_row(topic)
+
+    def share_row(self, row: Mapping[str, Any] | None) -> dict[str, Any]:
+        return subsystems_for(self).topic_pipeline.share_row(row)
+
+    async def topics_page(self, *, session_id: str, status: str='', source: str='', cursor: str='', limit: int=20) -> dict[str, Any]:
+        return await subsystems_for(self).topic_pipeline.topics_page(session_id=session_id, status=status, source=source, cursor=cursor, limit=limit)
+
+    async def topic_detail(self, *, session_id: str, topic_id: str) -> dict[str, Any]:
+        return await subsystems_for(self).topic_pipeline.topic_detail(session_id=session_id, topic_id=topic_id)
+
+    async def topic_shares(self, *, session_id: str, topic_id: str) -> list[dict[str, Any]]:
+        return await subsystems_for(self).topic_pipeline.topic_shares(session_id=session_id, topic_id=topic_id)
+
+    async def create_manual_topic(self, *, session_id: str, summary: str, details: Mapping[str, Any] | None=None, importance: float=0.0, pinned: bool=False) -> Topic:
+        return await subsystems_for(self).topic_pipeline.create_manual_topic(session_id=session_id, summary=summary, details=details, importance=importance, pinned=pinned)
+
+    async def update_topic(self, *, session_id: str, topic_id: str, version: int, summary: Any=None, details: Mapping[str, Any] | None=None, status: Any=None, pinned: Any=None, importance: Any=None) -> Topic:
+        return await subsystems_for(self).topic_pipeline.update_topic(session_id=session_id, topic_id=topic_id, version=version, summary=summary, details=details, status=status, pinned=pinned, importance=importance)
+
+    async def delete_topic(self, *, session_id: str, topic_id: str, version: int) -> Topic:
+        return await subsystems_for(self).topic_pipeline.delete_topic(session_id=session_id, topic_id=topic_id, version=version)
+
+    async def experience_detail(self, *, session_id: str, source_id: str) -> dict[str, Any]:
+        return await subsystems_for(self).topic_pipeline.experience_detail(session_id=session_id, source_id=source_id)
+
+    def _variation_relationship(self, state: WorldState, ctx: MessageContext, *, familiar_level: int | None=None) -> str:
+        return subsystems_for(self).topic_pipeline._variation_relationship(state, ctx, familiar_level=familiar_level)
+
+    def _recent_known_text(self, state: WorldState, limit: int=20) -> list[str]:
+        return subsystems_for(self).topic_pipeline._recent_known_text(state, limit)
+
+    def _variation_brief(self, state: WorldState, ctx: MessageContext, *, batch: list[dict[str, Any]], relationship: str='', magnitude: str='light') -> ResponseBrief:
+        return subsystems_for(self).topic_pipeline._variation_brief(state, ctx, batch=batch, relationship=relationship, magnitude=magnitude)
+
+    def _variation_key(self, state: WorldState) -> str:
+        return subsystems_for(self).topic_pipeline._variation_key(state)
+
+    def _variation_last_turn(self, state: WorldState) -> int | None:
+        return subsystems_for(self).topic_pipeline._variation_last_turn(state)
+
+    def _mark_variation(self, state: WorldState, turn: int) -> None:
+        return subsystems_for(self).topic_pipeline._mark_variation(state, turn)
+
+    def _variation_scene_busy(self, state: WorldState) -> bool:
+        return subsystems_for(self).topic_pipeline._variation_scene_busy(state)
+
+    def _variation_mood(self, state: WorldState) -> str:
+        return subsystems_for(self).topic_pipeline._variation_mood(state)
+
+    def _variation_turn_failed(self, state: WorldState) -> bool:
+        return subsystems_for(self).topic_pipeline._variation_turn_failed(state)
+
+    def _variation_turn_actions(self, state: WorldState) -> tuple[list[str], list[str]]:
+        return subsystems_for(self).topic_pipeline._variation_turn_actions(state)
+
+    def _variation_evidence(self, state: WorldState, ctx: MessageContext, *, batch: list[dict[str, Any]], prompt: str='') -> list[str]:
+        return subsystems_for(self).topic_pipeline._variation_evidence(state, ctx, batch=batch, prompt=prompt)
+
+    def _plan_variation(self, state: WorldState, ctx: MessageContext, *, batch: list[dict[str, Any]]) -> tuple[TeaseGate | None, ResponseBrief | None]:
+        return subsystems_for(self).topic_pipeline._plan_variation(state, ctx, batch=batch)
+
+    def _topic_steer_section(self) -> Any:
+        return subsystems_for(self).topic_pipeline._topic_steer_section()
+
+    def _topic_steer_enabled(self) -> bool:
+        return subsystems_for(self).topic_pipeline._topic_steer_enabled()
+
+    def _topic_follow_ticks(self) -> int:
+        return subsystems_for(self).topic_pipeline._topic_follow_ticks()
+
+    def _topic_drop_ticks(self) -> int:
+        return subsystems_for(self).topic_pipeline._topic_drop_ticks()
+
+    def _topic_kind_hint(self, ctx: MessageContext) -> str:
+        return subsystems_for(self).topic_pipeline._topic_kind_hint(ctx)
+
+    def _topic_turn_serious(self, state: WorldState, ctx: MessageContext) -> bool:
+        return subsystems_for(self).topic_pipeline._topic_turn_serious(state, ctx)
+
+    def _plan_topic_steer(self, state: WorldState, ctx: MessageContext, *, kind: str='') -> topic_steer.SteerPermission:
+        return subsystems_for(self).topic_pipeline._plan_topic_steer(state, ctx, kind=kind)
+
+    async def _record_topic_steer(self, state: WorldState, phase: str, row: Any, *, tick: int, outcome: Any=None, reason: str='') -> None:
+        return await subsystems_for(self).topic_pipeline._record_topic_steer(state, phase, row, tick=tick, outcome=outcome, reason=reason)
+
+    async def _apply_topic_steer(self, state: WorldState, ctx: MessageContext, parsed: Any, *, outcome: Any=None) -> None:
+        return await subsystems_for(self).topic_pipeline._apply_topic_steer(state, ctx, parsed, outcome=outcome)
+
+    async def _sweep_topic_steer(self, state: WorldState) -> None:
+        return await subsystems_for(self).topic_pipeline._sweep_topic_steer(state)
+
+    def style_for(self, state: WorldState, session_id: str, *, direct: bool=False) -> tuple[StyleCell | None, int, str]:
+        return subsystems_for(self).topic_pipeline.style_for(state, session_id, direct=direct)
+
+    @staticmethod
+    def _date_text(stamp: Any) -> str:
+        return SleepDreamSubsystem._date_text(stamp)
+
+    def _next_level_name(self, index: int) -> str:
+        return subsystems_for(self).sleep_dream._next_level_name(index)
+
+    def person_payload(self, session_id: str, user_id: str, *, include_superseded: bool=False) -> dict[str, Any] | None:
+        return subsystems_for(self).sleep_dream.person_payload(session_id, user_id, include_superseded=include_superseded)
+
+    def other_people(self, state: WorldState, session_id: str, *, exclude_user_id: str='') -> list[dict[str, Any]]:
+        return subsystems_for(self).sleep_dream.other_people(state, session_id, exclude_user_id=exclude_user_id)
+
+    def profile_block(self, state: WorldState, ctx: MessageContext | None=None) -> str:
+        return subsystems_for(self).sleep_dream.profile_block(state, ctx)
+
+    def _apply_grudge_coldness(self, state: WorldState, user_id: str, person: dict[str, Any]) -> dict[str, Any]:
+        return subsystems_for(self).sleep_dream._apply_grudge_coldness(state, user_id, person)
+
+    def consolidate_mode(self) -> str:
+        return subsystems_for(self).sleep_dream.consolidate_mode()
+
+    def _recall_focus_user(self, state: WorldState, text: str) -> str:
+        return subsystems_for(self).sleep_dream._recall_focus_user(state, text)
+
+    def take_due_reviews(self, state: WorldState, persona_id: str='') -> list[dict[str, Any]]:
+        return subsystems_for(self).sleep_dream.take_due_reviews(state, persona_id)
+
+    def review_block(self, state: WorldState, persona_id: str='') -> str:
+        return subsystems_for(self).sleep_dream.review_block(state, persona_id)
+
+    async def maybe_consolidate(self, state: WorldState) -> dict[str, Any] | None:
+        return await subsystems_for(self).sleep_dream.maybe_consolidate(state)
+
+    async def consolidate_now(self, state: WorldState, *, mode: str='full', dry_run: bool=False) -> dict[str, Any] | None:
+        return await subsystems_for(self).sleep_dream.consolidate_now(state, mode=mode, dry_run=dry_run)
+
+    def _consolidate_doc_key(self, session_id: str) -> str:
+        return subsystems_for(self).sleep_dream._consolidate_doc_key(session_id)
+
+    def _empty_consolidate_doc(self) -> dict[str, Any]:
+        return subsystems_for(self).sleep_dream._empty_consolidate_doc()
+
+    async def _load_consolidate_doc(self, session_id: str) -> dict[str, Any]:
+        return await subsystems_for(self).sleep_dream._load_consolidate_doc(session_id)
+
+    def _dump_consolidate_doc(self, doc: dict[str, Any]) -> dict[str, Any]:
+        return subsystems_for(self).sleep_dream._dump_consolidate_doc(doc)
+
+    async def _save_consolidate_doc(self, session_id: str, doc: dict[str, Any]) -> None:
+        return await subsystems_for(self).sleep_dream._save_consolidate_doc(session_id, doc)
+
+    def _prune_jobs(self, doc: dict[str, Any]) -> None:
+        return subsystems_for(self).sleep_dream._prune_jobs(doc)
+
+    async def _resume_sleep_episode(self, state: WorldState, now: float) -> tuple[float, int]:
+        return await subsystems_for(self).sleep_dream._resume_sleep_episode(state, now)
+
+    async def _settle_sleep_episode(self, session_id: str, now: float) -> None:
+        return await subsystems_for(self).sleep_dream._settle_sleep_episode(session_id, now)
+
+    async def _note_sleep_pass(self, session_id: str, passes: int) -> None:
+        return await subsystems_for(self).sleep_dream._note_sleep_pass(session_id, passes)
+
+    def _next_consolidate_job(self, session_id: str, doc: dict[str, Any], latest: int, *, mode: str, now: float) -> JobRecord | None:
+        return subsystems_for(self).sleep_dream._next_consolidate_job(session_id, doc, latest, mode=mode, now=now)
+
+    async def _incremental_consolidate(self, state: WorldState, *, mode: str='full', dry_run: bool=False) -> dict[str, Any] | None:
+        return await subsystems_for(self).sleep_dream._incremental_consolidate(state, mode=mode, dry_run=dry_run)
+
+    async def _job_material(self, state: WorldState, job: JobRecord) -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]]]:
+        return await subsystems_for(self).sleep_dream._job_material(state, job)
+
+    async def _preview_incremental(self, state: WorldState, *, mode: str='full', now: float=0.0) -> dict[str, Any]:
+        return await subsystems_for(self).sleep_dream._preview_incremental(state, mode=mode, now=now)
+
+    async def _run_consolidate_job(self, state: WorldState, doc: dict[str, Any], job: JobRecord, *, now: float) -> dict[str, Any]:
+        return await subsystems_for(self).sleep_dream._run_consolidate_job(state, doc, job, now=now)
+
+    async def _commit_dream(self, state: WorldState, doc: dict[str, Any], text: str, *, job: JobRecord, now: float) -> str:
+        return await subsystems_for(self).sleep_dream._commit_dream(state, doc, text, job=job, now=now)
+
+    async def _commit_talk(self, state: WorldState, items: Iterable[Any], *, job: JobRecord) -> int:
+        return await subsystems_for(self).sleep_dream._commit_talk(state, items, job=job)
+
+    def _consolidate_pending(self, state: WorldState) -> list[str]:
+        return subsystems_for(self).sleep_dream._consolidate_pending(state)
+
+    def _group_lively_allowed(self, session_id: str, now: float) -> bool:
+        return subsystems_for(self).sleep_dream._group_lively_allowed(session_id, now)
+
+    def _update_miss(self, state: WorldState) -> None:
+        return subsystems_for(self).sleep_dream._update_miss(state)
+
+    def _next_miss_open_at(self, now: float) -> float:
+        return subsystems_for(self).sleep_dream._next_miss_open_at(now)
+
+    def _miss_ignored(self, view: Any) -> bool:
+        return subsystems_for(self).sleep_dream._miss_ignored(view)
+
+    @staticmethod
+    def _ago_text(minutes: int) -> str:
+        return SleepDreamSubsystem._ago_text(minutes)
+
+    def _miss_idle_text(self, state: WorldState, user_id: str, profile: dict) -> str:
+        return subsystems_for(self).sleep_dream._miss_idle_text(state, user_id, profile)
+
+    def miss_overview(self, state: WorldState) -> dict[str, Any]:
+        return subsystems_for(self).sleep_dream.miss_overview(state)
+
+    def _miss_push_left(self, state: WorldState) -> int:
+        return subsystems_for(self).sleep_dream._miss_push_left(state)
+
+    def _top_miss_candidate(self, state: WorldState, *, eagerness: float=1.0) -> tuple[str, float] | None:
+        return subsystems_for(self).sleep_dream._top_miss_candidate(state, eagerness=eagerness)
+
+    def desire_push_ready(self, state: WorldState) -> bool:
+        return subsystems_for(self).sleep_dream.desire_push_ready(state)
+
+    def _desire_push_left(self, state: WorldState) -> int:
+        return subsystems_for(self).sleep_dream._desire_push_left(state)
+
+    def _cuddle_people(self, state: WorldState, session_id: str) -> list[dict[str, Any]]:
+        return subsystems_for(self).sleep_dream._cuddle_people(state, session_id)
+
+    async def _maybe_desire_push(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, session_id: str) -> bool:
+        return await subsystems_for(self).sleep_dream._maybe_desire_push(state, node, outcome, session_id)
+
+    def _self_comfort_options(self, state: WorldState) -> list[tuple[str, str]]:
+        return subsystems_for(self).sleep_dream._self_comfort_options(state)
+
+    def _cuddle_action_lines(self, state: WorldState, deny: list[str] | None=None) -> list[str]:
+        return subsystems_for(self).sleep_dream._cuddle_action_lines(state, deny)
+
+    def desire_panel(self, state: WorldState) -> dict[str, Any]:
+        return subsystems_for(self).sleep_dream.desire_panel(state)
+
+    async def _maybe_miss_push(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, session_id: str) -> bool:
+        return await subsystems_for(self).sleep_dream._maybe_miss_push(state, node, outcome, session_id)
+
+    def miss_block(self, state: WorldState) -> str:
+        return subsystems_for(self).sleep_dream.miss_block(state)
+
+    def extra_reminders(self, state: WorldState, *, autonomy: bool=False, ctx: Any=None) -> str:
+        return subsystems_for(self).sleep_dream.extra_reminders(state, autonomy=autonomy, ctx=ctx)
+
+    def _outdoor_hint(self, state: WorldState) -> str:
+        return subsystems_for(self).sleep_dream._outdoor_hint(state)
+
+    def _note_greet_candidate(self, state: WorldState, ctx: MessageContext, *, now: float) -> None:
+        return subsystems_for(self).sleep_dream._note_greet_candidate(state, ctx, now=now)
+
+    def _greet_hint(self, state: WorldState) -> str:
+        return subsystems_for(self).sleep_dream._greet_hint(state)
+
+    def _ask_about_hint(self, state: WorldState, ctx: MessageContext | None) -> str:
+        return subsystems_for(self).sleep_dream._ask_about_hint(state, ctx)
+
+    def _ask_about_block(self, state: WorldState) -> str:
+        return subsystems_for(self).sleep_dream._ask_about_block(state)
+
+    def _heart_knot_block(self, state: WorldState, ctx: Any=None, *, autonomy: bool=False) -> str:
+        return subsystems_for(self).sleep_dream._heart_knot_block(state, ctx, autonomy=autonomy)
+
+    def _user_label(self, state: WorldState, user_id: str) -> str:
+        return subsystems_for(self).sleep_dream._user_label(state, user_id)
+
+    def grudge_for(self, state: WorldState, user_id: str) -> dict[str, Any] | None:
+        return subsystems_for(self).sleep_dream.grudge_for(state, user_id)
+
+    def note_grudge(self, state: WorldState, reason: str, *, user_id: str='', user_name: str='', session_id: str='', force: bool=False) -> bool:
+        return subsystems_for(self).sleep_dream.note_grudge(state, reason, user_id=user_id, user_name=user_name, session_id=session_id, force=force)
+
+    def resolve_grudge(self, state: WorldState, *, user_id: str='') -> bool:
+        return subsystems_for(self).sleep_dream.resolve_grudge(state, user_id=user_id)
+
+    def _decay_grudges(self, state: WorldState, *, now: float) -> None:
+        return subsystems_for(self).sleep_dream._decay_grudges(state, now=now)
+
+    def _grudge_block(self, state: WorldState, ctx: Any=None, *, autonomy: bool=False) -> str:
+        return subsystems_for(self).sleep_dream._grudge_block(state, ctx, autonomy=autonomy)
+
+    def note_own_topic(self, state: WorldState, text: str, *, user_id: str='', user_name: str='', session_id: str='', expire_days: int=0) -> bool:
+        return subsystems_for(self).sleep_dream.note_own_topic(state, text, user_id=user_id, user_name=user_name, session_id=session_id, expire_days=expire_days)
+
+    def mark_own_topic_done(self, state: WorldState, *, user_id: str='') -> int:
+        return subsystems_for(self).sleep_dream.mark_own_topic_done(state, user_id=user_id)
+
+    def _decay_own_topics(self, state: WorldState, *, now: float) -> None:
+        return subsystems_for(self).sleep_dream._decay_own_topics(state, now=now)
+
+    def _own_topic_block(self, state: WorldState, ctx: Any=None, *, autonomy: bool=False) -> str:
+        return subsystems_for(self).sleep_dream._own_topic_block(state, ctx, autonomy=autonomy)
+
+    def _said_when_text(self, stamp: float) -> str:
+        return subsystems_for(self).sleep_dream._said_when_text(stamp)
+
+    def _decay_heart_knots(self, state: WorldState, *, now: float) -> None:
+        return subsystems_for(self).sleep_dream._decay_heart_knots(state, now=now)
+
+    def note_heart_knot(self, state: WorldState, text: str, about: str='') -> None:
+        return subsystems_for(self).sleep_dream.note_heart_knot(state, text, about)
+
+    def allow_webchat_target(self) -> bool:
+        return subsystems_for(self).sleep_dream.allow_webchat_target()
+
+    @staticmethod
+    def is_webchat_umo(session_id: Any) -> bool:
+        return SleepDreamSubsystem.is_webchat_umo(session_id)
+
+    def delivery_usable(self, session_id: Any) -> bool:
+        return subsystems_for(self).sleep_dream.delivery_usable(session_id)
+
+    def person_place_ids(self, state: WorldState, user_id: str) -> list[str]:
+        return subsystems_for(self).sleep_dream.person_place_ids(state, user_id)
+
+    def _person_places(self, state: WorldState, user_id: str) -> str:
+        return subsystems_for(self).sleep_dream._person_places(state, user_id)
+
+    def dm_platform_for(self, state: WorldState | None, *, prefer: Any=()) -> str:
+        return subsystems_for(self).sleep_dream.dm_platform_for(state, prefer=prefer)
+
+    def person_dm_umo(self, state: WorldState, user_id: str, *, platform: str='') -> str:
+        return subsystems_for(self).sleep_dream.person_dm_umo(state, user_id, platform=platform)
+
+    def last_speaker_id(self, state: WorldState) -> str:
+        return subsystems_for(self).sleep_dream.last_speaker_id(state)
+
+    def proactive_candidates(self, state: WorldState, person: str) -> list[tuple[str, str]]:
+        return subsystems_for(self).sleep_dream.proactive_candidates(state, person)
+
+    def plan_send_to(self, state: WorldState, plan: dict[str, Any] | None, *, here: str='') -> str:
+        return subsystems_for(self).sleep_dream.plan_send_to(state, plan, here=here)
+
+    def retarget_plan(self, plan: dict[str, Any] | None, old: str, new: str) -> None:
+        return subsystems_for(self).sleep_dream.retarget_plan(plan, old, new)
+
+    async def _note_delivery_target(self, state: WorldState, outcome: TickOutcome | None, *, path: str, chosen: str, reason: str, candidates: list[tuple[str, str]], target: str='') -> None:
+        return await subsystems_for(self).sleep_dream._note_delivery_target(state, outcome, path=path, chosen=chosen, reason=reason, candidates=candidates, target=target)
+
+    async def resolve_proactive_target(self, state: WorldState, outcome: TickOutcome | None, *, path: str, person: str='', chosen: str='', fallback: str='', allow_fallback: bool=True) -> str:
+        return await subsystems_for(self).sleep_dream.resolve_proactive_target(state, outcome, path=path, person=person, chosen=chosen, fallback=fallback, allow_fallback=allow_fallback)
+
+    async def note_delivery_skipped(self, state: WorldState, outcome: TickOutcome | None, *, path: str, person: str='', chosen: str='', fallback: str='', candidates: Any=None) -> None:
+        return await subsystems_for(self).sleep_dream.note_delivery_skipped(state, outcome, path=path, person=person, chosen=chosen, fallback=fallback, candidates=candidates)
+
+    def _note_presence(self, state: WorldState, ctx: MessageContext) -> None:
+        return subsystems_for(self).sleep_dream._note_presence(state, ctx)
+
+    @staticmethod
+    def _unattached_images(ctx: MessageContext) -> list[str]:
+        return SleepDreamSubsystem._unattached_images(ctx)
+
+    def _note_images(self, state: WorldState, urls: list[str] | None, *, origin: str='') -> None:
+        return subsystems_for(self).sleep_dream._note_images(state, urls, origin=origin)
+
+    async def take_pending_images(self, session_id: str) -> list[str]:
+        return await subsystems_for(self).sleep_dream.take_pending_images(session_id)
+
+    @staticmethod
+    def _caption_ref(url: str, key: str) -> str:
+        return SleepDreamSubsystem._caption_ref(url, key)
+
+    def uncaptioned_images(self, urls: list[str], *, key: str='') -> list[str]:
+        return subsystems_for(self).sleep_dream.uncaptioned_images(urls, key=key)
+
+    async def captioned_image_refs(self, session_id: str, *, key: str='') -> set[str]:
+        return await subsystems_for(self).sleep_dream.captioned_image_refs(session_id, key=key)
+
+    def mark_images_captioned(self, urls: list[str], *, key: str='') -> None:
+        return subsystems_for(self).sleep_dream.mark_images_captioned(urls, key=key)
+
+    async def invalidate_image_captions(self, session_id: str, *, key: str) -> None:
+        return await subsystems_for(self).sleep_dream.invalidate_image_captions(session_id, key=key)
+
+    async def attach_image_captions(self, session_id: str, captions: dict[str, str], *, key: str='') -> int:
+        return await subsystems_for(self).sleep_dream.attach_image_captions(session_id, captions, key=key)
 
     def _data_dir(self) -> str:
-        """数据目录（``plugin_data/astrbot_plugin_virtual_world``）；取不到给空串。"""
-
-        for owner in (self.store, self.db, getattr(self.db, "raw", None)):
-            value = getattr(owner, "data_dir", None)
-            if value:
-                return str(value)
-        return ""
+        return subsystems_for(self).state_vitals._data_dir()
 
     def storage_config(self) -> StorageConfig:
-        """``world.json`` 的 ``storage`` 段；缺项一律用 :class:`StorageConfig` 默认值。
-
-        故意不读 ``_conf_schema.json``：那个是宿主键，这些是插件自己的策略。
-        """
-
-        config = getattr(self.world, "storage", None)
-        return config if isinstance(config, StorageConfig) else StorageConfig()
+        return subsystems_for(self).state_vitals.storage_config()
 
     def _storage_limits(self) -> tuple[int, int, int]:
-        """``(min_free_bytes, max_data_bytes, top_files)``：配置里的 MB 换成字节。"""
+        return subsystems_for(self).state_vitals._storage_limits()
 
-        config = self.storage_config()
-        min_free = max(0, int(getattr(config, "min_free_mb", DEFAULT_MIN_FREE_BYTES // (1024 * 1024)) or 0))
-        max_data = max(0, int(getattr(config, "max_data_mb", DEFAULT_MAX_DATA_BYTES // (1024 * 1024)) or 0))
-        top_files = max(1, int(getattr(config, "top_files", STATUS_TOP_FILES) or STATUS_TOP_FILES))
-        return min_free * 1024 * 1024, max_data * 1024 * 1024, top_files
-
-    def storage_report(self, *, force: bool = False) -> StorageReport:
-        """量一次数据目录：磁盘可用 / 目录总大小 / state.db / -wal / 最大的几个文件。
-
-        只读、不抛。30 秒缓存：``/vw status`` 不该为了显示一行字去遍历几百个文件
-        （179 MB 那台机上目录里有 132 个文件，其中好几个几十 MB）。
-        """
-
-        now = self._now()
-        if (
-            not force
-            and self._storage_report is not None
-            and 0.0 <= now - self._storage_report_at < 30.0
-        ):
-            return self._storage_report
-        _min_free, _max_data, top_files = self._storage_limits()
-        report = collect_report(self._data_dir(), top_files=top_files)
-        self._storage_report = report
-        self._storage_report_at = now
-        return report
+    def storage_report(self, *, force: bool=False) -> StorageReport:
+        return subsystems_for(self).state_vitals.storage_report(force=force)
 
     def storage_status_lines(self) -> list[str]:
-        """``/vw status`` 的「存储」段：空间 + 库文件 + TOP N + 最近一次写失败 + 旧快照。
-
-        **已启用和未启用两条路都要带上它**——出事的时候，最需要确认"到底写没写进去"
-        的恰恰是"看着像没启用"的那条路径。
-        """
-
-        config = self.storage_config()
-        if not bool(getattr(config, "enabled", True)):
-            return []
-        try:
-            report = self.storage_report()
-            min_free, max_data, top_files = self._storage_limits()
-            return report.status_lines(
-                write_health=self.write_health,
-                top_files=top_files,
-                min_free_bytes=min_free,
-                max_data_bytes=max_data,
-                # 「旧快照」那一行和上面共用同一段：用户排查磁盘时看的是同一个地方。
-                snapshot_line=self.snapshot_cleanup_line(),
-                # 「库空间」：空闲页 + 上次回收结果（见 core/storage_vacuum.py）。
-                vacuum_line=self._vacuum_status_line(),
-            )
-        except Exception as exc:  # noqa: BLE001 - 自检坏了也不许把 status 弄崩
-            return [f"存储：自检失败（{type(exc).__name__}: {exc}）"]
+        return subsystems_for(self).state_vitals.storage_status_lines()
 
     def storage_warning_text(self) -> str:
-        """启动时那一行 WARN；不需要告警时返回空串（清单只给 ``/vw status``，别刷日志）。"""
-
-        config = self.storage_config()
-        if not bool(getattr(config, "enabled", True)):
-            return ""
-        try:
-            report = self.storage_report(force=True)
-            min_free, max_data, _top = self._storage_limits()
-            return report.warning_text(
-                min_free_bytes=min_free, max_data_bytes=max_data
-            )
-        except Exception:  # noqa: BLE001 - 自检失败不许挡住启动
-            return ""
-
-    # ---- 写库失败之后，让她自己说出来（2026-10-22 磁盘满事故的收口）----
-    #
-    # 事故当天写失败被 `except Exception` 吞掉，用户只看到「她突然不理人」，
-    # 排查花了几个小时。日志 / `/vw status` 都有了，但主人不会每轮去看日志：
-    # 所以在**这一轮回复之后**补一条独立系统提示（不是她说的，不进 recent_chat）。
-    #
-    # 三条不做：不改模型输出、不写进聊天上下文、这条提示自己发不出去也不重试。
-
-    WRITE_NOTICE_THROTTLE_SECONDS = 30.0 * 60.0
-    WRITE_NOTICE_ERROR_CHARS = 40
+        return subsystems_for(self).state_vitals.storage_warning_text()
 
     @staticmethod
     def _mask_user_path(text: str) -> str:
-        """绝对路径里的用户名段换成 ``~``（``C:\\Users\\lifen`` → ``C:\\Users\\~``）。"""
-
-        value = re.sub(r"([A-Za-z]:[\\/]+Users[\\/]+)[^\\/\s:]+", r"\1~", str(text or ""))
-        return re.sub(r"(/(?:home|Users)/)[^/\s:]+", r"\1~", value)
+        return StateVitalsSubsystem._mask_user_path(text)
 
     def _write_error_summary(self, error: str) -> tuple[str, str]:
-        """``(error_class, summary)``：脱敏 + 只留异常类名和前 40 字。
+        return subsystems_for(self).state_vitals._write_error_summary(error)
 
-        ``WriteFailure.error`` 长得像 ``OperationalError: database or disk is full``；
-        类名保留（主人搜得到），正文截断（提示要短），路径里的用户名脱敏（别把
-        本机账户名发到群里）。
-        """
+    async def _log_write_notice(self, session_id: str, *, sent: bool, throttled: bool, error_class: str, error: str, state: WorldState | None=None) -> None:
+        return await subsystems_for(self).state_vitals._log_write_notice(session_id, sent=sent, throttled=throttled, error_class=error_class, error=error, state=state)
 
-        text = str(error or "").strip()
-        head, sep, rest = text.partition(": ")
-        if sep and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", head or ""):
-            error_class, message = head, rest
-        else:
-            error_class, message = "", text
-        message = self._mask_user_path(message.strip())[: self.WRITE_NOTICE_ERROR_CHARS]
-        summary = f"{error_class}: {message}" if error_class else message
-        return error_class, summary.strip()
-
-    async def _log_write_notice(
-        self,
-        session_id: str,
-        *,
-        sent: bool,
-        throttled: bool,
-        error_class: str,
-        error: str,
-        state: WorldState | None = None,
-    ) -> None:
-        """把这次「补提示」记进 ``event_log``（``event_type="storage"``）；写不进去只记日志。"""
-
-        detail = {
-            "action": "write_failure_notice",
-            "sent": bool(sent),
-            "throttled": bool(throttled),
-            "error_class": error_class,
-            "error": self._mask_user_path(str(error or ""))[:200],
-        }
-        try:
-            if state is not None:
-                await self._log_event(state, "storage", detail, target=session_id)
-            else:
-                await self.log_session_event(session_id, "storage", detail)
-        except Exception as exc:  # noqa: BLE001 - 库正坏着，日志写不进去也不许抛
-            self._log("WARN", f"写库失败提示没记进事件日志（{type(exc).__name__}: {exc}）")
-
-    async def notify_write_failure(
-        self,
-        session_id: str,
-        *,
-        user_id: str = "",
-        started_at: float = 0.0,
-        state: WorldState | None = None,
-    ) -> str:
-        """本轮处理期间写库失败过 → 补一条系统提示；返回实际发出去的文案（没发为空串）。
-
-        `started_at` 是本轮开始时间（``self._now()`` 的钟）：只认**这一轮**的失败，
-        不认「历史上曾经失败过」。同一会话 30 分钟内只补一次（内存 kv，进程重启失效
-        可接受）；这一条自己发不出去就只记日志，**不重试、不递归**。
-        """
-
-        session = str(session_id or "").strip()
-        started = float(started_at or 0.0)
-        if not session or started <= 0.0:
-            # 拿不到本轮起点就不补：宁可少发一条，也不拿历史失败吓人。
-            return ""
-        try:
-            failure = self.write_health.failed_since(started)
-        except Exception:  # noqa: BLE001 - 追踪器坏了不该影响投递
-            return ""
-        if failure is None:
-            return ""
-
-        error_class, summary = self._write_error_summary(getattr(failure, "error", ""))
-        error_text = str(getattr(failure, "error", "") or "")
-        now = self._now()
-        enabled = bool(getattr(self.storage_config(), "notify_write_failure", True))
-        last = float(self._write_notice_at.get(session, 0.0) or 0.0)
-        throttled = bool(last) and 0.0 <= now - last < self.WRITE_NOTICE_THROTTLE_SECONDS
-        if not enabled or throttled:
-            # 关了开关：只记日志不发消息；节流命中：同样留一行，方便对账。
-            await self._log_write_notice(
-                session,
-                sent=False,
-                throttled=throttled,
-                error_class=error_class,
-                error=error_text,
-                state=state,
-            )
-            return ""
-
-        if str(user_id or "").strip() and self.is_owner(user_id):
-            text = (
-                f"（这边存东西失败了：{summary}。"
-                "主人方便的话看一下磁盘空间和文件权限，不然我这边会一直记不住。）"
-            )
-        else:
-            text = "（这边有点卡住，刚才那句可能没记住，等会儿再说一次。）"
-
-        # 先占坑再发：这条提示本身失败也不许重试 / 递归，30 分钟内同样不再补。
-        self._write_notice_at[session] = now
-        sent = False
-        if self.messenger is None:
-            self._log("WARN", "写库失败提示没发出去（没有 messenger）")
-        else:
-            try:
-                receipt = await self.messenger.send_text(session, [text])
-                sent = bool(receipt) and not bool(getattr(receipt, "partial", False))
-            except Exception as exc:  # noqa: BLE001 - 只记日志，绝不递归再发
-                self._log("WARN", f"写库失败提示没发出去（{type(exc).__name__}: {exc}）")
-                sent = False
-        await self._log_write_notice(
-            session,
-            sent=sent,
-            throttled=False,
-            error_class=error_class,
-            error=error_text,
-            state=state,
-        )
-        return text if sent else ""
-
-    # ---- 增量回收空闲页（删行不缩文件的根治办法，见 core/storage_vacuum.py）----
+    async def notify_write_failure(self, session_id: str, *, user_id: str='', started_at: float=0.0, state: WorldState | None=None) -> str:
+        return await subsystems_for(self).state_vitals.notify_write_failure(session_id, user_id=user_id, started_at=started_at, state=state)
 
     def vacuum_enabled(self) -> bool:
-        """自动回收到底开没开：总开关 + ``vacuum_enabled`` + 每次页数 > 0。"""
-
-        config = self.storage_config()
-        if not bool(getattr(config, "enabled", True)):
-            return False
-        if not bool(getattr(config, "vacuum_enabled", True)):
-            return False
-        return self.vacuum_pages_per_run() > 0
+        return subsystems_for(self).state_vitals.vacuum_enabled()
 
     def vacuum_pages_per_run(self) -> int:
-        """``vacuum_pages_per_run``（页）；缺项 / 脏值按默认 ``VACUUM_MAX_PAGES`` 算。"""
-
-        config = self.storage_config()
-        try:
-            return max(0, int(getattr(config, "vacuum_pages_per_run", VACUUM_MAX_PAGES) or 0))
-        except (TypeError, ValueError):
-            return VACUUM_MAX_PAGES
+        return subsystems_for(self).state_vitals.vacuum_pages_per_run()
 
     def vacuum_mode(self) -> str:
-        """库文件当前的空闲页回收档位：``none`` / ``full`` / ``incremental``。
-
-        读的是 SQLite 自己的 ``PRAGMA auto_vacuum``（0/1/2）——插件配置里没有这一项，
-        它由 :meth:`_ensure_incremental_vacuum_once` 在维护时切换。量不到返回空串。
-        """
-
-        try:
-            raw = getattr(self.db, "raw", None)
-            rows = raw._query("PRAGMA auto_vacuum") if raw is not None else []
-            value = int(rows[0][0]) if rows else -1
-        except Exception:  # noqa: BLE001 - 量不到就不显示档位，不能让接口 500
-            return ""
-        return {0: "none", 1: "full", 2: "incremental"}.get(value, "")
+        return subsystems_for(self).state_vitals.vacuum_mode()
 
     def _vacuum_status_line(self) -> str:
-        """``/vw status`` 的「库空间」一行：空闲页 + 上次回收结果（读不到就不占行）。"""
-
-        try:
-            raw = getattr(self.db, "raw", None)
-            snapshot = raw.freelist_snapshot() if raw is not None else {}
-            return vacuum_status_line(
-                freelist=int(snapshot.get("freelist") or 0),
-                page_size=int(snapshot.get("page_size") or 0),
-                last=self._vacuum_last,
-                enabled=self.vacuum_enabled(),
-            )
-        except Exception:  # noqa: BLE001 - 量不到就少一行，不能让 status 崩
-            return ""
+        return subsystems_for(self).state_vitals._vacuum_status_line()
 
     async def _log_storage_event(self, action: str, result: dict[str, Any]) -> None:
-        """把回收 / 跳过 / 失败写进 ``event_log``（``event_type="storage"``）。
-
-        用 ``session_id=""``：这是插件级维护，不属于任何会话。代价是孤儿事件清理
-        （30 天）也会把它一起带走——诊断窗口够用，也不会把日志页刷满。
-        写日志本身失败只记 debug，不许反过来影响维护。
-        """
-
-        try:
-            await self.db.call(
-                "add_event",
-                session_id="",
-                event_type="storage",
-                detail={
-                    "action": str(action),
-                    "status": str(result.get("status") or ""),
-                    "pages_before": int(result.get("before") or 0),
-                    "pages_after": int(result.get("after") or 0),
-                    "pages_freed": int(result.get("pages_freed") or 0),
-                    "seconds": round(float(result.get("seconds") or 0.0), 3),
-                    "backup": str(result.get("backup_path") or ""),
-                    "error": str(result.get("error") or ""),
-                },
-            )
-        except Exception as exc:  # noqa: BLE001 - 写日志失败不许影响维护
-            self._log("debug", f"写存储维护事件失败：{exc}")
+        return await subsystems_for(self).state_vitals._log_storage_event(action, result)
 
     async def _ensure_incremental_vacuum_once(self) -> dict[str, Any]:
-        """启动后第一次维护里试一次「切到增量回收」；之后直接返回 ``already``。
-
-        切换要做一次完整 ``VACUUM``，所以只在"启动那一次"试：失败也只 WARN，
-        库保持原样——**绝不能让插件起不来**。
-        """
-
-        if self._vacuum_convert_checked:
-            return {"status": "already"}
-        self._vacuum_convert_checked = True
-        if not self.vacuum_enabled():
-            return {"status": "disabled"}
-        try:
-            result = await self.db.call(
-                "ensure_incremental_vacuum", data_dir=self._data_dir()
-            )
-        except Exception as exc:  # noqa: BLE001 - 转换失败绝不许挡住启动
-            self._log(
-                "warning", f"切增量回收失败（保持原样）：{type(exc).__name__}: {exc}"
-            )
-            return {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
-        status = str(result.get("status") or "")
-        if status == "converted":
-            self._log(
-                "info",
-                "库已切到增量回收："
-                f"{human_bytes(int(result.get('db_bytes') or 0))}"
-                f"，备份 {result.get('backup_path') or '-'}"
-                f"，耗时 {int(float(result.get('seconds') or 0.0) * 1000)} ms",
-            )
-            await self._log_storage_event("vacuum_convert", result)
-        elif status == "skipped_low_space":
-            self._log(
-                "warning",
-                "切增量回收跳过：磁盘可用空间不足库大小的 2.2 倍"
-                f"（库 {human_bytes(int(result.get('db_bytes') or 0))}，"
-                f"可用 {human_bytes(int(result.get('free_bytes') or 0))}）",
-            )
-            await self._log_storage_event("vacuum_convert", result)
-        elif status == "failed":
-            self._log(
-                "warning",
-                "切增量回收失败（保持原样，不影响使用）："
-                f"{result.get('error') or '未知错误'}",
-            )
-            await self._log_storage_event("vacuum_convert", result)
-        return result
+        return await subsystems_for(self).state_vitals._ensure_incremental_vacuum_once()
 
     async def _run_incremental_vacuum_once(self) -> dict[str, Any]:
-        """每日维护里搬一批空闲页；没空闲页 / 关掉 / 失败都安静返回。"""
-
-        if not self.vacuum_enabled():
-            return {}
-        try:
-            result = await self.db.call(
-                "incremental_vacuum",
-                max_pages=self.vacuum_pages_per_run(),
-                deadline_seconds=VACUUM_DEADLINE_SECONDS,
-            )
-        except Exception as exc:  # noqa: BLE001 - 回收失败不许影响 tick
-            self._log_throttled(
-                "warning",
-                "storage-vacuum",
-                f"回收空闲页失败（下次再试）：{type(exc).__name__}: {exc}",
-            )
-            return {}
-        before = int(result.get("before") or 0)
-        freed = int(result.get("pages_freed") or 0)
-        if before <= 0:
-            # 没有空闲页：不写事件、不刷日志（每天一条"0 页"只会淹掉真告警）。
-            return result
-        if result.get("error"):
-            self._log_throttled(
-                "warning",
-                "storage-vacuum",
-                f"回收空闲页失败（下次再试）：{result.get('error')}",
-            )
-            await self._log_storage_event("vacuum", result)
-            return result
-        if freed > 0:
-            self._vacuum_last = {
-                "pages": freed,
-                "ms": int(float(result.get("seconds") or 0.0) * 1000),
-                # 编辑器「存储」一节要显示"上次回收是什么时候"，所以把时刻一起记下。
-                "at": self._now(),
-            }
-            page_size = int(result.get("page_size") or 0) or 4096
-            self._storage_report = None  # 库变小了，下次 status 重新量
-            self._log(
-                "info",
-                f"回收空闲页：{freed} 页（约 {human_bytes(freed * page_size)}），"
-                f"剩余 {int(result.get('after') or 0)} 页，"
-                f"耗时 {self._vacuum_last['ms']} ms",
-            )
-        await self._log_storage_event("vacuum", result)
-        return result
-
-    # ---- 旧快照清理（每类只留最近 N 份，见 core/storage_health.py）----
+        return await subsystems_for(self).state_vitals._run_incremental_vacuum_once()
 
     def _snapshot_cleanup_log(self) -> SnapshotCleanupLog:
-        """最近两次清理的留档（懒建：不往 ``__init__`` 里再加字段，少一处冲突面）。"""
-
-        log = getattr(self, "_snapshot_cleanup_runs", None)
-        if not isinstance(log, SnapshotCleanupLog):
-            log = SnapshotCleanupLog()
-            self._snapshot_cleanup_runs = log
-        return log
+        return subsystems_for(self).state_vitals._snapshot_cleanup_log()
 
     def snapshot_cleanup_keep(self) -> int:
-        """``keep_snapshots``：每类留几份（``<=0`` = 关掉自动清理）。"""
-
-        config = self.storage_config()
-        try:
-            return int(getattr(config, "keep_snapshots", KEEP_SNAPSHOTS) or 0)
-        except (TypeError, ValueError):
-            return KEEP_SNAPSHOTS
+        return subsystems_for(self).state_vitals.snapshot_cleanup_keep()
 
     def snapshot_cleanup_enabled(self) -> bool:
-        """自动清理到底开没开：总开关 + ``auto_clean_snapshots`` + 保留份数 > 0。"""
+        return subsystems_for(self).state_vitals.snapshot_cleanup_enabled()
 
-        config = self.storage_config()
-        if not bool(getattr(config, "enabled", True)):
-            return False
-        if not bool(getattr(config, "auto_clean_snapshots", True)):
-            return False
-        return self.snapshot_cleanup_keep() > 0
+    def snapshot_cleanup_plan(self, *, keep: int | None=None) -> list[CleanupItem]:
+        return subsystems_for(self).state_vitals.snapshot_cleanup_plan(keep=keep)
 
-    def snapshot_cleanup_plan(self, *, keep: int | None = None) -> list[CleanupItem]:
-        """算一份旧快照清理计划（**只看不算删**）；符号链接之类的提醒走 WARN。"""
-
-        keep_n = self.snapshot_cleanup_keep() if keep is None else int(keep)
-        warnings: list[str] = []
-        plan = plan_snapshot_cleanup(
-            self._data_dir(), keep=keep_n, warnings=warnings
-        )
-        for message in warnings:
-            self._log("warning", message)
-        return plan
-
-    def run_snapshot_cleanup(self, *, dry_run: bool = False) -> CleanupResult:
-        """清一次旧快照：每类留最近 ``keep_snapshots`` 份，其余删掉（幂等）。
-
-        - 只删白名单五类（``state.db.bak-*`` / ``state.db.broken-*`` /
-          ``.vwtest-state-broken-*.db`` / ``.vwtest_repair/*.db`` /
-          ``backups/snapshot-*/`` / ``world.json.bak-*``，各自独立算）；
-          主库及其 ``-wal``/``-shm``、``world.json``、``presets/`` / ``media/`` 一律不碰；
-        - 顺序是「先算 plan → 打一行汇总 → 再 apply」，所以日志里那行先出现；
-        - ``dry_run=True`` 只出汇总不删（排查"会删哪些"用，也可直接在 REPL 里调）；
-        - 单项失败只 WARN 继续：正被别的进程占着的文件删不掉是常态，
-          不能让一个文件把整批清理挡住；
-        - 幂等：第二次算出来没有 ``delete`` 项就立刻返回，不打日志、不重算 status。
-
-        **谁在调**：:meth:`run_storage_maintenance`（每日一次；启动那次也走它，
-        因为新引擎的 ``_storage_maintain_day`` 是空的，第一次调用必定真的跑）。
-        """
-
-        if not self.snapshot_cleanup_enabled():
-            return CleanupResult(dry_run=bool(dry_run))
-        keep_n = self.snapshot_cleanup_keep()
-        plan = self.snapshot_cleanup_plan(keep=keep_n)
-        targets = [item for item in plan if item.will_delete]
-        if not targets:
-            return CleanupResult(dry_run=bool(dry_run))
-        if dry_run:
-            result = apply_snapshot_cleanup(plan, dry_run=True)
-            self._log("info", snapshot_cleanup_summary(result, keep=keep_n))
-            return result
-        self._log("info", snapshot_cleanup_plan_summary(plan, keep=keep_n))
-        result = apply_snapshot_cleanup(plan, log=self._log)
-        self._snapshot_cleanup_log().remember(result.record(at=self._now()))
-        if result.freed_bytes:
-            self._storage_report = None  # 目录变小了，下次 status 重新量
-        return result
+    def run_snapshot_cleanup(self, *, dry_run: bool=False) -> CleanupResult:
+        return subsystems_for(self).state_vitals.run_snapshot_cleanup(dry_run=dry_run)
 
     def snapshot_cleanup_line(self) -> str:
-        """``/vw status`` 那一行「旧快照：…」；关闭时也明说，否则用户以为它没执行。"""
-
-        try:
-            return snapshot_cleanup_status_line(
-                enabled=bool(
-                    getattr(self.storage_config(), "auto_clean_snapshots", True)
-                ),
-                keep=self.snapshot_cleanup_keep(),
-                records=self._snapshot_cleanup_log().records,
-            )
-        except Exception as exc:  # noqa: BLE001 - 这一行坏了不许把 status 弄崩
-            return f"旧快照：状态读不到（{type(exc).__name__}）"
+        return subsystems_for(self).state_vitals.snapshot_cleanup_line()
 
     def _bind_write_error_sink(self) -> None:
-        """把 :meth:`_record_write_failure` 挂到 Database 的写失败回调上。
-
-        ``self.db`` 是 ``AsyncDatabase``，真正执行写的是它包着的 ``Database``（``.raw``）。
-        挂不上就安静跳过：留痕是排障增强，不许影响引擎能不能用。
-        """
-
-        raw = getattr(self.db, "raw", None)
-        if raw is None:
-            return
-        try:
-            raw.write_error_sink = self._record_write_failure
-        except Exception:  # noqa: BLE001 - 挂不上就算了，绝不能挡住构造
-            pass
+        return subsystems_for(self).state_vitals._bind_write_error_sink()
 
     def _record_write_failure(self, op: str, exc: BaseException) -> None:
-        """记一次库写失败：留痕 + WARN；连续 3 次再 WARN 一次「可能是磁盘满/只读」。
-
-        **只警告，不抛、不交回主人格**。以前这里是 ``except Exception: pass``，
-        于是磁盘满对她和用户都是隐形的——她整轮不说话，用户以为她闹脾气。
-        """
-
-        try:
-            failure = self.write_health.record(op, exc, path=self._data_dir())
-            self.last_write_error = failure
-        except Exception:  # noqa: BLE001 - 记账本身绝不许把写路径搞崩
-            return
-        self._log_throttled(
-            "warning",
-            f"write-failed:{op}",
-            f"库写失败（{failure.op}）：{failure.error}；这一轮按内存继续，不打断回复",
-            window=60.0,
-        )
-        if self.write_health.needs_escalation():
-            self.write_health.mark_escalated()
-            self._log(
-                "warning",
-                f"连续 {self.write_health.consecutive} 次库写失败，可能是磁盘满或数据目录只读："
-                f"{self._data_dir()}（/vw status 看空间与最大文件）",
-            )
-
-    ORPHAN_DECISION_REAP_INTERVAL = 60.0
-    """孤儿回收的最小间隔（秒）：tick 本身约 60 秒一拍，这里再兜一层。"""
-
-    ORPHAN_DECISION_REAP_LIMIT = 5000
-    """每批删多少行（``Database.reap_orphan_decisions`` 内部按批提交）。"""
+        return subsystems_for(self).state_vitals._record_write_failure(op, exc)
 
     async def _reap_orphan_decisions_once(self) -> int:
-        """回收一批"建了批次再没下文"的孤儿决策（T0-b），返回删掉的行数。
+        return await subsystems_for(self).state_vitals._reap_orphan_decisions_once()
 
-        为什么单独一条、而且是**每分钟**：``_tick_session`` 每拍都无条件
-        ``begin_decision``（id 形如 ``tick:{scope}:{session}:{world_time+1}``），
-        整条路径从不写终态；``_deliver`` 的两处早退与
-        ``_recompute_outbox_decision`` 对"没有 outbox_segments 的批次直接 return"
-        叠在一起，于是每天约 1.5 万行 / 5.9 MB 永久 pending。按天一次的 14 天裁剪
-        要等 14 天才动它们，追不上。
+    async def run_storage_maintenance(self, *, today: str | None=None, force: bool=False) -> dict[str, int]:
+        return await subsystems_for(self).state_vitals.run_storage_maintenance(today=today, force=force)
 
-        判定在 :meth:`core.db.Database.reap_orphan_decisions` 里（四谓词 + 1 小时
-        宽限）；这里只负责**节流**、**兜异常**（WARN 不抛）和**打一行 INFO**。
-        ``decision_batch_keep_days=0`` = 主人明确要求"别清 decision_batches"，
-        这里跟着闭嘴（沿用既有旋钮，不是新开关）。
-        """
-
-        config = self.storage_config()
-        if int(getattr(config, "decision_batch_keep_days", 14) or 0) <= 0:
-            return 0
-        now = self._now()
-        last = self._orphan_reap_at
-        if last is not None and 0.0 <= now - last < self.ORPHAN_DECISION_REAP_INTERVAL:
-            return 0
-        self._orphan_reap_at = now
-        try:
-            removed = int(
-                await self.db.call(
-                    "reap_orphan_decisions",
-                    now=now,
-                    limit=self.ORPHAN_DECISION_REAP_LIMIT,
-                )
-                or 0
-            )
-        except Exception as exc:  # noqa: BLE001 - 维护任务失败只 WARN，绝不抛给 tick
-            self._log_throttled(
-                "warning",
-                "storage-reap-orphans",
-                f"回收孤儿决策批次失败（下次再试）：{type(exc).__name__}: {exc}",
-            )
-            return 0
-        if removed > 0:
-            self._log(
-                "info",
-                f"回收孤儿决策批次：删掉 {removed} 行（非终态、超过 1 小时、"
-                f"无出站分段、无决策输入）",
-            )
-        return removed
-
-    async def run_storage_maintenance(
-        self, *, today: str | None = None, force: bool = False
-    ) -> dict[str, int]:
-        """每天一次的瘦身：``decision_batches`` 留 14 天，``state_history`` /
-        ``event_log`` 留 30 天（天数都在 ``world.json`` 的 ``storage`` 段）。
-
-        幂等：同一天只跑一次（``today`` 可由调用方给，默认本地日期）。
-        返回 ``{表: 删掉的行数}``；删了才打 info，没删就一声不吭。
-
-        ``force=True`` 跳过"同一天只跑一次"这道闸（编辑器上的「立即清理」按钮：
-        用户手动点的，必须真跑一遍，不能给他一个「今天已经做过了」的空结果）。
-        它只是不信任日期判断，各项内部节流（孤儿回收 60 秒）照旧生效。
-
-        **例外是孤儿回收**（T0-b，:meth:`_reap_orphan_decisions_once`）：它自带
-        60 秒节流，同一天里每次调用都会再跑一遍——``decision_batches`` 里 99.85%
-        是永久 pending 的孤儿，按天的 14 天裁剪追不上每天 1.5 万行的生长速度。
-        删到的行以 ``decision_orphans`` 记进同一个返回值。
-
-        每日还会把删行腾出来的空闲页真的还给文件系统
-        （:meth:`_run_incremental_vacuum_once`；分块 + 1.5 秒 deadline + 每次页数上限，
-        搬不完的下一次接着搬）。回收到的页数以 ``vacuum_pages`` 记进返回值，没回收
-        就不加这个键——这样"什么都没做"的第一天仍然返回 ``{}``。
-
-        顺手把旧快照也清一次（:meth:`run_snapshot_cleanup`）：五类快照各留最近
-        ``keep_snapshots`` 份，其余删掉。**只删插件自己产生的一次性残留**
-        （``state.db.bak-*`` / ``state.db.broken-*`` / ``.vwtest-state-broken-*`` /
-        ``.vwtest_repair/*.db`` / ``backups/snapshot-*/`` / ``world.json.bak-*``），
-        主库及其 ``-wal``/``-shm``、``world.json``、``sessions.json``、``presets/`` /
-        ``media/`` 一律不碰——白名单写死在 ``core/storage_health.py`` 里。
-
-        知识卡也在这道"每天一次"的闸门里过期（``knowledge.max_age_days``）：到期只改
-        ``status``，不再进提示词，行留着给编辑器看，过期张数以 ``knowledge_expired``
-        记进返回值。
-        """
-
-        config = self.storage_config()
-        if not bool(getattr(config, "enabled", True)):
-            return {}
-        day = str(today or time.strftime("%Y-%m-%d"))
-        if not force and day == self._storage_maintain_day:
-            # 按天的那几项今天已经做过了，但孤儿回收是**每分钟**的：它自带节流，
-            # 这里必须继续调，否则一天里新长出来的孤儿要等明天才有人管。
-            reaped = await self._reap_orphan_decisions_once()
-            return {"decision_orphans": reaped} if reaped else {}
-        self._storage_maintain_day = day
-        # 「上次维护」看的是最近一次**真跑**（含强制）的时刻，编辑器那栏要的是这个。
-        self._storage_maintain_at = self._now()
-        # 一次性：把库从 ``auto_vacuum=0`` 切到 ``INCREMENTAL``（带备份 + 磁盘余量闸门）。
-        # 只在启动后第一次维护里试，失败也只 WARN——绝不能让插件起不来。
-        await self._ensure_incremental_vacuum_once()
-        now = self._now()
-        plan = (
-            (
-                "decision_batches",
-                "trim_decision_batches",
-                int(getattr(config, "decision_batch_keep_days", 14) or 0),
-            ),
-            (
-                "state_history",
-                "trim_state_history_before",
-                int(getattr(config, "state_history_keep_days", 30) or 0),
-            ),
-            (
-                "event_log",
-                "trim_events_before",
-                int(getattr(config, "event_keep_days", 30) or 0),
-            ),
-        )
-        removed: dict[str, int] = {}
-        for label, method, keep_days in plan:
-            if keep_days <= 0:
-                continue
-            cutoff = now - keep_days * 86400.0
-            try:
-                count = int(await self.db.call(method, before=cutoff) or 0)
-            except Exception as exc:  # noqa: BLE001 - 瘦身失败不许影响 tick
-                self._record_write_failure(f"trim:{label}", exc)
-                self._log_throttled(
-                    "warning",
-                    f"storage-trim:{label}",
-                    f"清理 {label} 失败（下次 tick 再试）：{type(exc).__name__}: {exc}",
-                )
-                continue
-            removed[label] = count
-            if count > 0:
-                self._log(
-                    "info",
-                    f"清理 {label}：删掉 {count} 行（保留最近 {keep_days} 天）",
-                )
-        # T0-b：按天裁剪之后再扫一遍孤儿。第一次维护两条都跑（14 天前的孤儿仍记在
-        # ``decision_batches`` 名下，日志口径不变），之后每分钟只跑这条——它补的是
-        # 中间那 13 天里新堆出来的部分。
-        reaped = await self._reap_orphan_decisions_once()
-        if reaped:
-            removed["decision_orphans"] = reaped
-        # 删完行再把腾出来的空闲页还给文件系统（分块、有 deadline，搬不完下次接着搬）。
-        # 顺序：裁剪 / 孤儿回收之后 → 快照清理之前——同一轮删掉的页这一轮就能收走。
-        vacuumed = await self._run_incremental_vacuum_once()
-        if int(vacuumed.get("pages_freed") or 0) > 0:
-            removed["vacuum_pages"] = int(vacuumed.get("pages_freed") or 0)
-        # 旧快照也在这个"每天一次"的守卫里清：启动那次会立刻跑（新引擎的
-        # ``_storage_maintain_day`` 是空的），所以磁盘涨起来不用等到第二天才见效。
-        try:
-            cleaned = self.run_snapshot_cleanup()
-        except Exception as exc:  # noqa: BLE001 - 清理失败不许影响 tick
-            self._log_throttled(
-                "warning",
-                "storage-snapshot-cleanup",
-                f"清理旧快照失败（下次再试）：{type(exc).__name__}: {exc}",
-            )
-        else:
-            if cleaned.deleted:
-                removed["snapshots"] = cleaned.deleted
-        # 知识卡也会过期（``knowledge.max_age_days``）：到期只是"不再拿出来提"，
-        # 行还留着（编辑器里仍然看得到她查过什么）。跟上面那些裁剪共用同一道
-        # "每天一次"的闸门，不新开时钟；过期失败只 WARN。
-        knowledge_config = getattr(self.world, "knowledge", None)
-        if knowledge_config is not None and bool(getattr(knowledge_config, "enabled", True)):
-            try:
-                expired = int(await self.db.call("expire_knowledge_cards", now=now) or 0)
-            except Exception as exc:  # noqa: BLE001 - 过期处理失败不许影响 tick
-                self._log_throttled(
-                    "warning",
-                    "knowledge-expire",
-                    f"知识卡过期处理失败（明天再试）：{type(exc).__name__}: {exc}",
-                )
-            else:
-                if expired:
-                    removed["knowledge_expired"] = expired
-                    self._log("info", f"知识卡过期：{expired} 张不再提起")
-        if removed:
-            self._storage_report = None  # 库变小了，下次 status 重新量
-        return removed
-
-    async def _log_event(
-        self,
-        state: WorldState,
-        event_type: str,
-        detail: dict[str, Any] | None = None,
-        *,
-        persona_id: str = "",
-        outcome: TickOutcome | None = None,
-        silent: bool = False,
-        place: str = "",
-        target: str = "",
-        tool_call_id: str = "",
-        origin_session: str = "",
-    ) -> None:
-        """写一条事件日志（编辑器的「日志」页会渲染成人话），并顺手做数量裁剪。
-
-        传入 ``outcome`` 且开启了「把动作发到群里」时，同一行文本也会作为消息发出去。
-        ``silent=True`` 表示"这条已经并进别的行里了"：不发，但要让收尾那次批量回显跳过它。
-
-        ``target`` 是"这句话/这个动作要去的会话"：显式给了就一定记进 ``session``。
-        没显式给时，按 ``place``（这件事发生在哪个会话）、``outcome.place``、
-        ``outcome.session_id`` 的顺序推一个落点出来。
-        ``SEND_LIKE_EVENT_TYPES`` 里的类型（reply / schedule / action / help 之类，真的会发消息的）
-        即使落点就是她自己的存档会话也会记；其余类型维持旧行为，只有落在别的会话时才记。
-        记下来的 ``session`` 渲染出来就是「私聊 123456「主人」」这种，
-        这样一份日志里也能分清哪句是群里说的、哪句是私聊说的。
-
-        ``tool_call_id``（E1 加，默认空）：工具调用那几条事件用来对上
-        ``tool_receipt`` 回执的串联列，别的类型不传。
-
-        ``origin_session``（默认空）：**真实来源会话**的 umo。``session_id`` 存的是
-        状态键（同组会话共用主会话那一行，见 ``state_key()``），所以它分不出这条
-        事件是组里哪条会话触发的；来源只写这一列与 ``detail["session"]``，
-        不改 ``session_id`` 的既有语义。
-        """
-
-        payload = detail or {}
-        # 落点优先级：显式 target → 显式 place → **这一轮的说话落点**（`speech_home`，
-        # 由 `ctx.session_id` 或动作自带的 `session` 定）→ 这一轮的 place → 会话 id。
-        # 为什么把 `speech_home` 提到前面（用户口径「回显和工具跟当前走」）：群里问她一句，
-        # 回显与工具结果就该出现在群里；只有她自己发起的那一拍（tick）才回代表会话。
-        where = str(
-            target
-            or place
-            or (getattr(outcome, "speech_home", "") if outcome else "")
-            or (getattr(outcome, "place", "") if outcome else "")
-            or (getattr(outcome, "session_id", "") if outcome else "")
-            or ""
-        )
-        if where and (
-            where != str(state.session_id) or event_type in SEND_LIKE_EVENT_TYPES
-        ):
-            label = self.session_label(where, state)
-            if label:
-                payload = {**payload, "session": label}
-        enabled = self.echo_types()
-        line_added = False
-        line = ""
-        muted = event_type in DEBUG_ONLY_ECHO_TYPES and self.echo_compact_for(event_type)
-        if (
-            not silent
-            and not muted
-            and enabled
-            and _echo_payload(event_type, payload, enabled)
-        ):
-            try:
-                line = render_event(
-                    {
-                        "event_type": event_type,
-                        "detail": payload,
-                        "world_time": state.world_time,
-                    },
-                    self.world,
-                    compact=self.echo_compact_for(event_type),
-                    ext_render=self.extensions.debug_event_text,
-                )
-            except Exception:
-                line = ""
-        consumed = False
-        live = False
-        # 回显发到"这件事发生的那个会话"：她在私聊里被搭话、调了工具，
-        # 那几行回显就该出现在私聊，而不是她存档所在的那个群
-        echo_target = where or str(state.session_id)
-        if line:
-            rendered = f"{ECHO_EVENT_TYPES.get(event_type, '•')} {line}"
-            if self._echo_debounced(echo_target, event_type, payload):
-                # 同一工具的连续调用（一次检索并行查好几条）只发第一条
-                consumed = True
-            elif self.debug_sink is not None:
-                live = await self._send_debug_live(echo_target, rendered)
-            elif outcome is not None:
-                outcome.add_debug(rendered)
-                line_added = True
-
-        try:
-            new_id = await self.db.call(
-                "add_event",
-                session_id=state.session_id,
-                persona_id=persona_id,
-                world_time=state.world_time,
-                event_type=event_type,
-                detail=payload,
-                tool_call_id=tool_call_id,
-                origin_session=str(origin_session or ""),
-            )
-            if new_id:
-                self._event_ids[state.session_id] = int(new_id)
-                if outcome is not None and (line_added or silent or live or consumed):
-                    # 这一行已经在发生的当下插好了位置：收尾那次批量回显要跳过它
-                    outcome.echoed_event_ids.add(int(new_id))
-                if live or consumed:
-                    self._echoed_ids.setdefault(state.session_id, set()).add(int(new_id))
-        except Exception as exc:  # 日志写失败不能影响主流程
-            self._log("debug", f"写事件日志失败：{exc}")
-            return
-        count = self._event_writes.get(state.session_id, 0) + 1
-        self._event_writes[state.session_id] = count
-        if count % 100 == 0:
-            try:
-                await self.db.call(
-                    "prune_session_events",
-                    state.session_id,
-                    int(self.world.limits.max_log_events),
-                )
-            except Exception:
-                pass
-
-
-_ARGUMENT_ERROR_MARKERS = (
-    "required positional argument",
-    "unexpected keyword argument",
-    "missing 1 required",
-    "required argument",
-    "got an unexpected keyword",
-    "positional argument",
-    "参数",
-)
-
-
-def _looks_like_argument_error(error: Any) -> bool:
-    """这次失败像不像"参数给少了 / 给错了"。
-
-    很多第三方工具的 schema 写着参数可选，实现却必须要；调用当场报
-    ``missing 1 required positional argument``。这种错值得带回去重新补一次参数。
-    """
-
-    text = str(error or "").lower()
-    if not text:
-        return False
-    return any(marker in text for marker in _ARGUMENT_ERROR_MARKERS)
-
-
-# 「工具自己坏了」的迹象：只有这些才计入熔断——参数写错是补参的问题，不算工具坏。
-_BROKEN_TOOL_MARKERS = (
-    "没有可调用的 handler",
-    "没有可调用",
-    "not callable",
-    "no such tool",
-    "tool not found",
-    "找不到工具",
-    "无法调用",
-    "timeout",
-    "timed out",
-    "超时",
-    "connection",
-    "connect",
-    "refused",
-    "gateway",
-    "502",
-    "503",
-    "500",
-    "rate limit",
-    "quota",
-    "unauthorized",
-    "401",
-    "403",
-)
-
-
-def _looks_like_tool_broken(error: Any) -> bool:
-    """这次失败像不像"工具本身不可用"（而不是参数/意图的问题）。"""
-
-    text = str(error or "").lower()
-    if not text:
-        # 没有报错信息、也没返回内容：当成工具没给出结果，不计入熔断
-        return False
-    if _looks_like_argument_error(text):
-        return False
-    return any(marker in text for marker in _BROKEN_TOOL_MARKERS)
-
-
-_SCHEMA_RESERVED_KEYS = {
-    "type",
-    "properties",
-    "required",
-    "title",
-    "description",
-    "additionalProperties",
-    "$schema",
-    "definitions",
-    "$defs",
-}
-
-
-def normalize_param_schema(schema: Any) -> dict[str, Any]:
-    """把各家工具写的参数描述统一成 ``{"properties": {...}, "required": [...]}``。
-
-    AstrBot 里工具的参数定义至少有四种写法，真实插件里全都遇到过：
-
-    - 标准 JSON Schema：``{"type": "object", "properties": {...}, "required": [...]}``；
-    - 省掉外层、直接给键值表：``{"city": {"description": "地点"}}``；
-    - 参数列表：``[{"name": "city", "description": "地点", "required": true}]``；
-    - 属性值是字符串：``{"city": "地点，例如杭州"}``。
-
-    统一之后，"哪些参数要填、哪些是必填"就有唯一答案了。
-    """
-
-    if isinstance(schema, list):
-        properties: dict[str, Any] = {}
-        required: list[str] = []
-        for item in schema:
-            if isinstance(item, str):
-                properties[item] = {}
-                continue
-            if not isinstance(item, dict):
-                continue
-            name = str(item.get("name") or item.get("key") or "").strip()
-            if not name:
-                continue
-            properties[name] = {
-                "type": str(item.get("type") or "string"),
-                "description": str(item.get("description") or ""),
-            }
-            if item.get("required"):
-                required.append(name)
-        return {"properties": properties, "required": required}
-
-    if not isinstance(schema, dict):
-        return {"properties": {}, "required": []}
-
-    raw_properties = schema.get("properties")
-    if not isinstance(raw_properties, dict):
-        # 没有 properties 时，把顶层那些"不是 schema 关键字"的键当成参数表
-        guessed = {
-            str(key): value
-            for key, value in schema.items()
-            if key not in _SCHEMA_RESERVED_KEYS
-        }
-        raw_properties = guessed if guessed else {}
-
-    properties = {}
-    required = {str(name) for name in (schema.get("required") or []) if str(name)}
-    for name, spec in raw_properties.items():
-        key = str(name)
-        if isinstance(spec, str):
-            properties[key] = {"description": spec}
-            continue
-        if not isinstance(spec, dict):
-            properties[key] = {}
-            continue
-        properties[key] = dict(spec)
-        # 有的工具把"必填"写在属性自己身上
-        if spec.get("required") is True:
-            required.add(key)
-    return {"properties": properties, "required": sorted(required)}
-
-
-def render_param_text(schema: dict[str, Any]) -> str:
-    """把工具自带的参数 schema 渲染成一行中文说明（提示词与编辑器共用）。"""
-
-    normalized = normalize_param_schema(schema)
-    properties = normalized.get("properties") or {}
-    required = set(normalized.get("required") or [])
-    if not properties:
-        return "（这个工具不需要参数）"
-    parts: list[str] = []
-    for name, spec in properties.items():
-        if not isinstance(spec, dict):
-            spec = {}
-        desc = str(spec.get("description") or "").strip()
-        flag = "必填" if name in required else "可选"
-        text = f"{name}（{flag}"
-        if desc:
-            text += f"，{desc}"
-        text += "）"
-        parts.append(text)
-    return "、".join(parts)
-
-
-def _as_float(value: Any, default: float = 0.0) -> float:
-    """尽量转成 float，坏值退回默认值。"""
-
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return default
-    if number != number:  # NaN
-        return default
-    return number
-
-
-def _thought_text(reasoning: Any) -> str:
-    """把一轮的 ``reasoning`` 草稿压成一句"她当时在想什么"。
-
-    优先 ``inner``（模型自己写的第一人称心里话，最贴近"当时的念头"）；
-    没有就退到 ``intent``（"你打算怎么回应"）；再没有就用 ``who`` + ``mood``
-    拼一句（"他在跟我打招呼，开心"）。都空就返回空串：宁可不写，
-    也不要在聊天记录里挂一句空的转述。
-    """
-
-    data = dict(reasoning) if isinstance(reasoning, dict) else {}
-
-    def _pick(key: str) -> str:
-        return " ".join(str(data.get(key) or "").split())
-
-    inner = _pick("inner")
-    if inner:
-        return inner[:THOUGHT_KEEP_CHARS]
-    intent = _pick("intent")
-    if intent:
-        return intent[:THOUGHT_KEEP_CHARS]
-    parts = [part for part in (_pick("who"), _pick("mood")) if part]
-    return "，".join(parts)[:THOUGHT_KEEP_CHARS]
-
-
-def _summarize_batch(items: list[dict[str, Any]], *, limit: int = 240) -> str:
-    """把一批群聊压成一条概览：「小明：123；你：来了来了」。
-
-    她回应过的那批不再原样重复给模型，但也不能凭空消失——这一行就是下一轮的背景。
-    """
-
-    parts: list[str] = []
-    for item in items or []:
-        # 先切掉「［这条消息 @ 了：…］」：短消息（「蓝蓝你在吗」）按 40 字截断时
-        # 会把整段注解带进来，再被 240 字砍成半个括号
-        text = strip_mention_note(item.get("text") or "")
-        if not text:
-            continue
-        who = "你" if item.get("is_self") else str(
-            item.get("name") or item.get("user_id") or "有人"
-        )
-        parts.append(f"{who}：{text[:40]}")
-    text = "；".join(parts)
-    return text if len(text) <= limit else text[:limit] + "…"
-
-
-# 落点句中"单独的号码"（"私聊 2692047521"）：号码要与别人分开成词才算，别把
-# 长号码当子串去撞上另一个人的号（用户 m10819 实机）。
-_MENTION_NUMBER_RE = re.compile(r"\d{4,}")
-# 明说要私聊的说法。命中它却没认出人时不能再往群成员兜底（用户 m10819 实机）。
-_PRIVATE_INTENT_RE = re.compile(r"(私聊|私信|悄悄|偷偷|单独|私下|小窗|偷偷说)")
-
-
-def _squash_name(value: Any) -> str:
-    """把昵称压成只剩字母数字与汉字（容忍空格、标点、装饰符号）。
-
-    2026-10-20 实机：她拿「ʚYukiɞ」去对通讯录里的「yuki」，按字面永远对不上，
-    于是把话发到了群里。名字匹配只看"像不像"就够了，装饰符号不该参与比对。
-    """
-
-    text = str(value or "")
-    return "".join(ch for ch in text.lower() if ch.isalnum())
-
-
-def _signed(value: float) -> str:
-    """把数值写成带正负号的增量（效果表里 "+0.08" / "-0.05" 才是"加减"）。"""
-
-    return f"{float(value or 0.0):+.4f}"
-
-
-def _one_line_glued(value: Any) -> str:
-    """折行先按中文规则粘回去，再压成一行（用户 m00001 的 M1/M3）。
-
-    以前这类地方一律 ``" ".join(str(value).split())``：模型输出里"按显示宽度折行"的
-    换行被压成半角空格，中文词中间就多出一个空格（``在海\\n滨步道`` → ``在海 滨步道``，
-    写进记忆就是脏数据）。英文 / 数字两侧照旧保留**一个**空格（``say\\nhello`` →
-    ``say hello``），折行规则只有 :func:`glue_cjk_wraps` 那一条（内部就是
-    ``join_wrapped``：任一侧是中文就直粘）。
-    """
-
-    return " ".join(glue_cjk_wraps(str(value or "")).split())
-
-
-def _clip_text(value: Any, limit: int = 200) -> str:
-    """把任意值压成单行短文本，用于事件日志。"""
-
-    if value is None:
-        return ""
-    text = str(value).strip().replace("\n", " ")
-    return text if len(text) <= limit else text[:limit] + "…"
-
-
-def _clip_log(value: Any, limit: int = 1200) -> str:
-    """写进日志页的正文：留长一些，并且**标明是被截断的**（免得以为工具只返回了这么点）。"""
-
-    if value is None:
-        return ""
-    text = str(value).strip()
-    if len(text) <= limit:
-        return text
-    return text[:limit] + f"…（完整 {len(text)} 字，日志里只留存前 {limit} 字）"
-
-
-def _to_int_or_default(value: Any, default: int = 0) -> int:
-    """能转成整数就用它（0 也算有效值），转不出来才用默认值。"""
-
-    if value is None or value == "":
-        return default
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def _row_image_refs(item: dict[str, Any]) -> list[tuple[str, str]]:
-    """一条聊天留档里的 ``（图片地址, 媒体 id）`` 对（阶段 B3）。
-
-    ``media_ids`` 与 ``images`` **一一对应**，收不进来的那格是空串；地址因为太长
-    （base64）没进留档时，这一对就是 ``("", 媒体 id)``——那张图靠 id 才找得回来。
-    """
-
-    refs = [str(value or "") for value in (item.get("images") or [])]
-    ids = [str(value or "") for value in (item.get("media_ids") or [])]
-    pairs: list[tuple[str, str]] = []
-    for index, ref in enumerate(refs):
-        media_id = ids[index] if index < len(ids) else ""
-        if ref or media_id:
-            pairs.append((ref, media_id))
-    for media_id in ids[len(refs) :]:
-        if media_id:
-            pairs.append(("", media_id))
-    return pairs
-
-
-def _share_content_hash(lines: list[str]) -> str:
-    """一条 share 的正文指纹（空行不算）。
-
-    只用来给分享登记做稳定标识，**不是**事件身份：计划 §5(A1) 明确禁止拿正文
-    hash 当 ``event_id``，这里的用途是"同一段话"的事后查询与去重核对。
-    """
-
-    body = "\n".join(
-        str(line).strip() for line in lines if str(line).strip()
-    )
-    if not body:
-        return ""
-    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:32]
-
-
-def _same_text(left: str, right: str) -> bool:
-    """两段文本算不算"同一条消息"：忽略空白标点，也容忍一方被管线改写。"""
-
-    def squeeze(text: str) -> str:
-        return "".join(ch for ch in str(text or "").lower() if ch.isalnum())
-
-    a = squeeze(left)
-    b = squeeze(right)
-    if not a or not b:
-        return False
-    if a == b:
-        return True
-    return len(min(a, b, key=len)) >= 4 and (a in b or b in a)
+    async def _log_event(self, state: WorldState, event_type: str, detail: dict[str, Any] | None=None, *, persona_id: str='', outcome: TickOutcome | None=None, silent: bool=False, place: str='', target: str='', tool_call_id: str='', origin_session: str='') -> None:
+        return await subsystems_for(self).state_vitals._log_event(state, event_type, detail, persona_id=persona_id, outcome=outcome, silent=silent, place=place, target=target, tool_call_id=tool_call_id, origin_session=origin_session)
