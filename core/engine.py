@@ -8974,7 +8974,7 @@ class VirtualWorldEngine:
                         engagement_hint=self.engagement.hint(state),
                         max_messages=say_limit,
                         recent_chat=list(recent_chat),
-                        reasoning=bool(self.world.reasoning_enabled),
+                        reasoning=True,
                         style_block=style_text,
                         session_directory=self.session_directory(state),
                         current_session=session_id,
@@ -18435,7 +18435,7 @@ class VirtualWorldEngine:
                     other_context=ctx.other_context,
                     extra_notes=extra_notes,
                     max_messages=say_limit,
-                    reasoning=bool(self.world.reasoning_enabled),
+                    reasoning=True,
                     style_block=style_text,
                     hidden_actions=blocked_actions,
                     session_directory=self.session_directory(
@@ -30585,7 +30585,7 @@ class VirtualWorldEngine:
             # 的额度取（目标会话的话被挤进"别处听到的"），她续说时聊的根本不是
             # 自己刚在说话的那个地方，已回应过的历史也补不齐。
             recent_chat=self.chat_window(state, home),
-            reasoning=bool(self.world.reasoning_enabled),
+            reasoning=True,
             style_block=style_text,
             hidden_actions=blocked_actions,
             session_directory=self.session_directory(state),
@@ -32645,7 +32645,7 @@ class VirtualWorldEngine:
             # 别照抄这条到定向入口上（那些地方必须传目标会话，见 chat_window 的说明）。
             recent_chat=self.chat_window(state),
             mode="plan",
-            reasoning=bool(self.world.reasoning_enabled),
+            reasoning=True,
             style_block=style_text,
             hidden_actions=blocked_actions,
             session_directory=self.session_directory(state),
@@ -41392,7 +41392,7 @@ class VirtualWorldEngine:
             recent_chat=self._chat_rows_for(
                 state, current, only_here=only_here
             ),
-            reasoning=bool(self.world.reasoning_enabled),
+            reasoning=True,
             style_block=style_text,
             profile_text=self.profile_block(state),
             extra_notes=[
@@ -48407,7 +48407,7 @@ class VirtualWorldEngine:
             max_messages=say_limit,
             # 预览和实跑必须同源：窗口也用 session_id 这个目标会话取
             recent_chat=self.chat_window(state, session_id),
-            reasoning=bool(self.world.reasoning_enabled),
+            reasoning=True,
             style_block=style_text,
             # 预览要和实跑一致：自主提示词里也要有"你能说话的地方"
             session_directory=self.session_directory(state),

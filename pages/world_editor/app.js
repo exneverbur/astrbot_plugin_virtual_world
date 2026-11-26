@@ -7374,8 +7374,20 @@ function genreEditor(world) {
   const list = el("div", "genre-list");
   const paint = () => {
     list.innerHTML = "";
-    (world.events.genres || []).forEach((item, index) => {
-      const row = el("div", "genre-row");
+    const genres = world.events.genres || [];
+    const anyTier = genres.some((item) => item && item.weights && typeof item.weights === "object");
+    if (genres.length) {
+      const head = el("div", anyTier ? "genre-row genre-head has-tiers" : "genre-row genre-head");
+      const cols = anyTier
+        ? ["题材名", "小事件", "微事件", "大事件", "例子（用 | 分隔）", ""]
+        : ["题材名", "权重", "例子（用 | 分隔）", ""];
+      cols.forEach((label) => head.appendChild(el("span", "", label)));
+      list.appendChild(head);
+    }
+    genres.forEach((item, index) => {
+      const tierWeights =
+        item.weights && typeof item.weights === "object" ? item.weights : null;
+      const row = el("div", tierWeights ? "genre-row has-tiers" : "genre-row");
       const name = document.createElement("input");
       name.type = "text";
       name.value = item.name || "";
@@ -7384,8 +7396,6 @@ function genreEditor(world) {
         item.name = name.value.trim();
         markDirty();
       });
-      const tierWeights =
-        item.weights && typeof item.weights === "object" ? item.weights : null;
       const weight = document.createElement("input");
       weight.type = "number";
       weight.min = "0";
@@ -13717,7 +13727,6 @@ const SETTINGS_TABS = [
     hint: "多久开口、说什么、怎么分句",
     sections: [
       "性格与习惯",
-      "自主决策",
       "孤独感与插话",
       "无人回应时的处理",
       "说话频率与预算",
@@ -13725,30 +13734,25 @@ const SETTINGS_TABS = [
       "追问",
       "私聊",
       "表达变奏",
-      "回复格式（精简/完整）",
       "接龙与复读",
       "热冷路径记账",
       "谈资",
       // 语义检索（向量索引）属于"怎么翻旧事"，归这一档；以前它不在任何分类里，
       // 于是被兜底到「基础」页（复核报告 P2-5）。
       "语义检索（向量索引）",
-      "action_selection",
       "boredom_online",
     ],
   },
   {
     key: "world",
     label: "世界与生活",
-    hint: "世界规则、初始状态、事件、动作与地点、工具、天气",
+    hint: "世界规则、初始状态、事件、工具、天气",
     sections: [
       "世界与生活",
       "她的初始状态",
       "事件",
-      "contributions",
       "作息与夜晚",
-      "她自己的账",
       "干涉与线索",
-      "动作与地点",
       "工具",
       "天气",
       // 表情包总开关与自动收图（用户 m00001）：以前素材页那几块面板保存后会跳到
@@ -14816,16 +14820,6 @@ function renderSettings() {
     }),
   );
   worldBase._fields.appendChild(
-    checkboxField(
-      "要求先写推理草稿（reasoning）",
-      world.reasoning_enabled !== false,
-      (value) => (world.reasoning_enabled = value),
-      {
-        hint: "输出动作前先写「在哪 / 状态 / 心情 / 和谁说话 / 下一步计划」。草稿不进群、不占动作数，能减少答错对象。",
-      },
-    ),
-  );
-  worldBase._fields.appendChild(
     inputField("时区", world.timezone || "Asia/Shanghai", (value) => (world.timezone = value), {
       hint: "日程按这个时区判断几点。系统缺少时区数据时自动退回本机时间。",
     }),
@@ -15801,33 +15795,6 @@ function renderSettings() {
       },
     ),
   );
-  style._fields.appendChild(
-    inputField(
-      "触发错字的最短字数",
-      num(world.reply_style.typo_min_message_length, 6),
-      (value) => (world.reply_style.typo_min_message_length = num(value, 6)),
-      {
-        hint: "只有不少于该字数的消息才会抽样打错字（默认 6 字）。",
-        type: "number",
-        min: 2,
-        step: "1",
-      },
-    ),
-  );
-  style._fields.appendChild(
-    inputField(
-      "单轮最多触发错字次数",
-      num(world.reply_style.typo_max_per_conversation, 1),
-      (value) => (world.reply_style.typo_max_per_conversation = num(value, 1)),
-      {
-        hint: "单次回复最多触发几次打错字自纠（默认 1 次）。",
-        type: "number",
-        min: 0,
-        max: 3,
-        step: "1",
-      },
-    ),
-  );
   form.appendChild(style);
 
   /* --- 追问 --- */
@@ -15963,18 +15930,6 @@ function renderSettings() {
     ),
   );
   variation._fields.appendChild(
-    inputField(
-      "两次变奏至少隔几轮",
-      num(world.variation.min_gap_turns, 3),
-      (value) => (world.variation.min_gap_turns = num(value, 3)),
-      {
-        hint: "刚换过说法的这几轮先不换（默认 3 轮），避免连着俏皮。",
-        type: "number",
-        min: 0,
-      },
-    ),
-  );
-  variation._fields.appendChild(
     pillsField(
       "变奏力度上限",
       world.variation.magnitude || "strong",
@@ -15998,9 +15953,7 @@ function renderSettings() {
   const topicSteer = settingsSection(
     "拐话头",
     "闲聊时她可能不顺着你说，而是把话拐到自己正在做的事、自己的打算、还没回的人身上。",
-    "默认开着。开着时，只有闲聊/分享这类回合她才可能拐走（求助、急事、你在难受时一律照旧接话），" +
-      "而且拐走之后那件事实在要接下去：到点还没接着说，下一轮会提醒她一次；再过一个窗口仍没提，就记成明确放弃，" +
-      "不会只丢一句就没下文。",
+    "默认开着。开着时，只有闲聊/分享这类回合她才可能拐走（求助、急事、你在难受时一律照旧接话）。",
   );
   topicSteer._fields.appendChild(
     checkboxField(
@@ -16010,61 +15963,14 @@ function renderSettings() {
       { hint: "关掉之后她一律接你的话，不会再拐到自己身上。" },
     ),
   );
-  topicSteer._fields.appendChild(
-    inputField(
-      "两次拐话头至少隔几轮",
-      num(world.topic_steer.cooldown_turns, 5),
-      (value) => (world.topic_steer.cooldown_turns = num(value, 5)),
-      {
-        hint: "刚拐过这几轮先不拐（默认 5 轮），避免她每句话都在说自己的事。",
-        type: "number",
-        min: 0,
-      },
-    ),
-  );
-  topicSteer._fields.appendChild(
-    inputField(
-      "每天最多拐几次",
-      num(world.topic_steer.daily_cap, 2),
-      (value) => (world.topic_steer.daily_cap = num(value, 2)),
-      {
-        hint: "按人算，同一个人一天最多被拐走几次（默认 2 次）。",
-        type: "number",
-        min: 0,
-      },
-    ),
-  );
   form.appendChild(topicSteer);
-
-  /* --- 回复格式（精简/完整） --- */
-  // 用户 2026-10-26：回话轮的 JSON 被新字段撑复杂了，性格被压平——精简只要求 request。
-  // 这里只是那一个开关，读写的仍然是 world.reply_schema.legacy（老存档没有这一段就是 true）。
-  world.reply_schema = world.reply_schema || {};
-  const replySchema = settingsSection(
-    "回复格式（精简/完整）",
-    "精简：只要求她填 request，回复更短更自然；完整：额外要求 share/tease/topic/intent/check，信息更多但更长",
-    "默认精简。字段越多她越像在填表：回复变长，人也跟着变平。精简只要求 request{kind, expect}，" +
-      "同一份世界配置渲染出来的格式约束能少一千来字，回话更短、更像她自己。" +
-      "旧输出里带着那些字段也照样解析、不会报警；想换回 2026-10-26 那版完整格式，把这个开关关掉就行。",
-  );
-  replySchema._fields.appendChild(
-    checkboxField(
-      "只要求她填 request（精简）",
-      world.reply_schema.legacy !== false,
-      (value) => (world.reply_schema.legacy = value),
-      {
-        hint: "精简：只要求 request，回话更短更自然；完整：多要五项，信息更多但更长",
-      },
-    ),
-  );
-  form.appendChild(replySchema);
 
   /* --- 接龙与复读 --- */
   world.echo_reply = world.echo_reply || {};
   const echoReply = settingsSection(
     "接龙与复读",
     "群聊连续刷屏或斗图时，由辅助/裁判模型结合人设与当前状态快速决定跟着接、打断队形或潜水。",
-    "支持文字复读和图片接龙检测，可独立调节冷却时间与连续参与次数上限，防止机械刷屏。",
+    "支持文字复读和图片接龙检测，可调节触发条数与接龙冷却时间。",
     "接龙与复读",
   );
   echoReply._fields.appendChild(
@@ -16101,42 +16007,10 @@ function renderSettings() {
   );
   echoReply._fields.appendChild(
     inputField(
-      "至少几人参与复读",
-      num(world.echo_reply.min_senders, 2),
-      (value) => (world.echo_reply.min_senders = num(value, 2)),
-      { hint: "需要多少个不同发言人才算集体复读（默认 2 人）。", type: "number", min: 1, max: 10, step: "1" },
-    ),
-  );
-  echoReply._fields.appendChild(
-    inputField(
-      "复读判定时间窗（秒）",
-      num(world.echo_reply.window_seconds, 120),
-      (value) => (world.echo_reply.window_seconds = num(value, 120)),
-      { hint: "连续复读必须在多少秒窗口内完成（默认 120 秒）。", type: "number", min: 10, max: 3600, step: "10" },
-    ),
-  );
-  echoReply._fields.appendChild(
-    inputField(
       "接龙冷却时间（秒）",
       num(world.echo_reply.join_cooldown_seconds, 180),
       (value) => (world.echo_reply.join_cooldown_seconds = num(value, 180)),
       { hint: "跟着接一句后的最小冷却秒数（默认 180 秒）。", type: "number", min: 0, max: 86400, step: "10" },
-    ),
-  );
-  echoReply._fields.appendChild(
-    inputField(
-      "最多连续接龙次数",
-      num(world.echo_reply.max_consecutive_joins, 2),
-      (value) => (world.echo_reply.max_consecutive_joins = num(value, 2)),
-      { hint: "最多连续跟着复读几次，超出则潜水或打断（默认 2）。", type: "number", min: 0, max: 10, step: "1" },
-    ),
-  );
-  echoReply._fields.appendChild(
-    inputField(
-      "打断队形冷却（秒）",
-      num(world.echo_reply.break_cooldown_seconds, 300),
-      (value) => (world.echo_reply.break_cooldown_seconds = num(value, 300)),
-      { hint: "吐槽或打断队形后的最小冷却秒数（默认 300 秒）。", type: "number", min: 0, max: 86400, step: "10" },
     ),
   );
   form.appendChild(echoReply);
@@ -16145,8 +16019,8 @@ function renderSettings() {
   world.cold_accounting = world.cold_accounting || {};
   const coldAccounting = settingsSection(
     "热冷路径记账",
-    "热路径只保留说话与动作意图，记忆/好感/话题等事后记账在回复发出后异步交给辅助模型完成。",
-    "减少主回复提示词体积与 JSON 负担，提升响应速度；情绪精修写入前会校验乐观锁版本。",
+    "热路径只保留说话与动作意图，记忆/好感/话题等事后记账在回复发出后异步交给打杂模型完成。",
+    "需配置独立打杂模型；未配置时自动保留热路径记账。",
     "热冷路径记账",
   );
   coldAccounting._fields.appendChild(
@@ -16154,23 +16028,7 @@ function renderSettings() {
       "启用热冷路径拆分",
       world.cold_accounting.enabled !== false,
       (value) => (world.cold_accounting.enabled = value),
-      { hint: "开启后主回复跳过事后记账字段，发言后由辅助模型异步结算。" },
-    ),
-  );
-  coldAccounting._fields.appendChild(
-    checkboxField(
-      "冷路径情绪精修（带乐观锁）",
-      world.cold_accounting.mood_refine_enabled !== false,
-      (value) => (world.cold_accounting.mood_refine_enabled = value),
-      { hint: "辅助模型可微调效价，期间有新消息产生冲突则自动丢弃。" },
-    ),
-  );
-  coldAccounting._fields.appendChild(
-    checkboxField(
-      "无打杂模型时借主模型拆冷路径",
-      Boolean(world.cold_accounting.allow_shared_llm),
-      (value) => (world.cold_accounting.allow_shared_llm = value),
-      { hint: "未配打杂模型时默认保留热路径记账；开启则仍拆给主模型异步补记。" },
+      { hint: "开启后主回复跳过事后记账字段，发言后由打杂模型异步结算。" },
     ),
   );
   form.appendChild(coldAccounting);
@@ -16926,85 +16784,6 @@ function renderSettings() {
     return lines.join("\n");
   }
 
-  /* --- 自主决策 --- */
-  world.decider = world.decider || {};
-  const decideCard = settingsSection(
-    "自主决策",
-    "每隔一段时间会评估一次「她现在想不想做点什么」，这里的概率决定要不要把这次决定交给大模型。",
-    "规则决策（困了回卧室、孤独了找人、无聊了换地方、好奇了去查东西）不看这个概率，命中就会执行；" +
-      "它只影响「要不要额外问一次大模型来安排更丰富的计划」。没被抽中、规则又给不出计划时，她这一轮就自己待着。",
-  );
-  decideCard._fields.appendChild(
-    inputField(
-      "问大模型的概率下限",
-      num(world.decider.llm_rate_min, 0.05),
-      (value) => (world.decider.llm_rate_min = num(value, 0.05)),
-      {
-        hint: "决策意愿接近 0（平静、不无聊、刚被冷落）时的触发概率，0.05 = 5%。调大则更常交大模型安排。",
-        type: "number",
-        min: 0,
-        max: 1,
-        step: "0.01",
-      },
-    ),
-  );
-  decideCard._fields.appendChild(
-    inputField(
-      "问大模型的概率上限",
-      num(world.decider.llm_rate_max, 0.4),
-      (value) => (world.decider.llm_rate_max = num(value, 0.4)),
-      {
-        hint: "决策意愿接近 1（孤独、无聊、心潮高）时的触发概率，0.4 = 40%；中间按意愿线性插值。",
-        type: "number",
-        min: 0,
-        max: 1,
-        step: "0.01",
-      },
-    ),
-  );
-  decideCard._fields.appendChild(
-    el(
-      "p",
-      "hint",
-      "评估间隔由「插件配置 → decider_interval」控制（默认 300 秒）；" +
-        "每小时最多自主行动几次在下面的「说话频率与预算」里。",
-    ),
-  );
-  form.appendChild(decideCard);
-  /* --- 分层候选 --- */
-  world.action_selection = world.action_selection || {};
-  const selectionCard = settingsSection(
-    "分层候选",
-    "她一时能做的事常常不止一件（开口说话、走过去、拿起一样东西、查点东西）。" +
-      "这一项管的是：从这一堆候选里怎么挑出真正要做的那件。",
-    "默认开着。开着时先按硬规矩把不能做的剔掉，再按当下的目的把剩下的分成几层，" +
-      "在合适的那层里带种子加权抽一件，最后复核一次；抽不出合适的就退回原来的顺序，" +
-      "所以开着不会挡住该做的事。关掉就完全按老办法：在固定顺序里挑第一个能做的。",
-    "action_selection",
-  );
-  selectionCard._fields.appendChild(
-    checkboxField(
-      "按目的挑一件要做的事",
-      world.action_selection.enabled === true,
-      (value) => (world.action_selection.enabled = value),
-      { hint: "关掉就退回按固定顺序挑第一个能做的。" },
-    ),
-  );
-  selectionCard._fields.appendChild(
-    inputField(
-      "指挥型动作的冷却（分钟）",
-      world.action_selection.command_quiet_minutes ?? 30,
-      (value) => (world.action_selection.command_quiet_minutes = num(value, 30)),
-      {
-        type: "number",
-        min: 0,
-        step: 5,
-        hint: "拍照、拍腿、自拍算同一类：刚做过一次，这段时间内不再抽这一类。写 0 = 不冷却。",
-      },
-    ),
-  );
-  form.appendChild(selectionCard);
-
   /* --- 无聊上网池 --- */
   world.boredom_online = world.boredom_online || {};
   const idleCard = settingsSection(
@@ -17082,14 +16861,6 @@ function renderSettings() {
       world.events.remind_when_ignored !== false,
       (value) => (world.events.remind_when_ignored = value),
       { hint: "这一句由模型按人设现写（写不出来就不说）。关掉 = 她求助完就安静等，到点自己拿主意。" },
-    ),
-  );
-  engagement._fields.appendChild(
-    checkboxField(
-      "冷却结束后计数减半",
-      world.engagement.halve_on_cooldown_end !== false,
-      (value) => (world.engagement.halve_on_cooldown_end = value),
-      { hint: "开启后冷却结束会更容易重新尝试说话。" },
     ),
   );
   form.appendChild(engagement);
@@ -17216,50 +16987,6 @@ function renderSettings() {
     ),
   );
   sleep._fields.appendChild(
-    inputField(
-      "同一条回复的最短间隔（分钟）",
-      num(world.sleep.reply_cooldown_minutes, 5),
-      (value) => (world.sleep.reply_cooldown_minutes = num(value, 5)),
-      {
-        hint:
-          "这段时间内再被 @ 就保持安静，免得她被连着 @ 时刷一屏 zzz。填 0 表示每次都回。",
-        type: "number",
-      },
-    ),
-  );
-  sleep._fields.appendChild(
-    inputField(
-      "叫醒后多久内不再自己睡（分钟）",
-      num(world.sleep.wake_grace_minutes, 12),
-      (value) => (world.sleep.wake_grace_minutes = num(value, 12)),
-      {
-        hint:
-          "刚被叫醒时精力往往还很低，没有这段保护期的话，规则几分钟内又会把她送回床上。",
-        type: "number",
-      },
-    ),
-  );
-  sleep._fields.appendChild(
-    checkboxField(
-      "小睡（打个盹）也按睡觉处理",
-      world.sleep.applies_to_nap !== false,
-      (value) => (world.sleep.applies_to_nap = value),
-      { hint: "关掉后只有「睡觉」的状态会被拦，小睡时照旧正常聊天。" },
-    ),
-  );
-  sleep._fields.appendChild(
-    checkboxField(
-      "叫醒时清空排队的计划",
-      world.sleep.clear_plan_on_wake !== false,
-      (value) => (world.sleep.clear_plan_on_wake = value),
-      {
-        hint:
-          "她被打断时手头可能还排着没做完的动作（比如几小时前想说的那句），" +
-          "一起清掉就不会在睡醒后突然补发。",
-      },
-    ),
-  );
-  sleep._fields.appendChild(
     checkboxField(
       "睡着时连其他插件一起挡下（方案 A）",
       world.sleep.block_plugins !== false,
@@ -17291,31 +17018,6 @@ function renderSettings() {
       (value) => (world.sleep.drowsy = value),
       {
         hint: "开启后：到点不立刻躺下，先进入困倦的临睡期（说话断断续续），安静下来才真的睡。",
-      },
-    ),
-  );
-  sleep._fields.appendChild(
-    inputField(
-      "临睡期安静几分钟才睡",
-      num(world.sleep.drowsy_minutes, 5),
-      (value) => (world.sleep.drowsy_minutes = Math.max(1, Math.round(num(value, 5)))),
-      {
-        hint: "这段时间没人跟她说话就睡；中间有人来找，计时重新开始。",
-        type: "number",
-        step: "1",
-      },
-    ),
-  );
-  sleep._fields.appendChild(
-    inputField(
-      "临睡期最多拖多久（分钟）",
-      num(world.sleep.drowsy_max_minutes, 30),
-      (value) =>
-        (world.sleep.drowsy_max_minutes = Math.max(1, Math.round(num(value, 30)))),
-      {
-        hint: "到点无论如何都睡：不然临睡前又聊起来，容易熬到天亮。",
-        type: "number",
-        step: "5",
       },
     ),
   );
@@ -17445,85 +17147,6 @@ function renderSettings() {
       },
     ),
   );
-  memoryBudget._fields.appendChild(
-    inputField(
-      "同一动作多久内合并成一条（分钟）",
-      positiveNum(world.memory.action_merge_minutes, 30),
-      (value) => (world.memory.action_merge_minutes = positiveNum(value, 30)),
-      {
-        hint: "同一地点重复做同一个动作，这段时间内只刷新时间与次数，不再新增一条。",
-        type: "number",
-        min: 1,
-        step: 1,
-      },
-    ),
-  );
-  memoryBudget._fields.appendChild(
-    inputField(
-      "刚用过的记忆保护期（天）",
-      positiveNum(world.memory.evict_protect_days, 7),
-      (value) => (world.memory.evict_protect_days = positiveNum(value, 7)),
-      {
-        hint: "这段时间内被想起过的记忆，容量到顶也不淘汰。默认 7 天。",
-        type: "number",
-        min: 1,
-        step: 1,
-      },
-    ),
-  );
-  memoryBudget._fields.appendChild(
-    inputField(
-      "多久没想起才开始变淡（天）",
-      positiveNum(world.memory.decay_idle_days, 30),
-      (value) => (world.memory.decay_idle_days = positiveNum(value, 30)),
-      {
-        hint: "这段时间内权重一动不动；超过之后才按半衰期慢慢变淡，只降不删。",
-        type: "number",
-        min: 1,
-        step: 1,
-      },
-    ),
-  );
-  memoryBudget._fields.appendChild(
-    inputField(
-      "权重减半的周期（天）",
-      positiveNum(world.memory.decay_half_life_days, 30),
-      (value) => (world.memory.decay_half_life_days = positiveNum(value, 30)),
-      {
-        hint: "开始变淡后，每过这么多天权重减一半，最低停在衰减下限。",
-        type: "number",
-        min: 1,
-        step: 1,
-      },
-    ),
-  );
-  memoryBudget._fields.appendChild(
-    inputField(
-      "衰减下限（0 到 1 之间）",
-      positiveNum(world.memory.decay_floor, 0.1),
-      (value) => (world.memory.decay_floor = positiveNum(value, 0.1)),
-      {
-        hint: "权重再低也停在这个值，记录不会被删掉。默认 0.1。",
-        type: "number",
-        min: 0.01,
-        max: 1,
-        step: 0.01,
-      },
-    ),
-  );
-  memoryBudget._fields.appendChild(
-    inputField(
-      "整理时看最近多少条旧记忆",
-      positiveNum(world.memory.consolidate_memory_window, 240),
-      (value) => (world.memory.consolidate_memory_window = positiveNum(value, 240)),
-      {
-        hint: "整理记忆时从这个窗口里挑能合并的旧条目，太小会看不见早先的记忆。",
-        type: "number",
-        min: 10,
-        step: 10,
-      },
-    ),
-  );
   form.appendChild(memoryBudget);
   form.appendChild(knowledgeCard());
   /* --- 做梦 --- */
@@ -17582,46 +17205,7 @@ function renderSettings() {
       },
     ),
   );
-  toolsSection._fields.appendChild(
-    checkboxField(
-      "按地点裁剪 AstrBot 工具集",
-      world.tool_filter_enabled !== false,
-      (value) => (world.tool_filter_enabled = value),
-      {
-        hint: "主人格可用工具 = 这里的通用工具 + 当前地点动作绑定的工具，避免在卧室里上网搜索。",
-      },
-    ),
-  );
-  toolsSection._fields.appendChild(
-    checkboxField(
-      "工具结果交回大模型说一句",
-      world.tool_result_reply !== false,
-      (value) => (world.tool_result_reply = value),
-      {
-        hint: "工具调用完成后把结果交回主模型，由她用自己的话说出来。关闭则结果只进日志、结束后不额外说话。",
-      },
-    ),
-  );
   form.appendChild(toolsSection);
-
-  /* --- 动作与地点 --- */
-  const placeSection = settingsSection(
-    "动作与地点",
-    "她做一件事时，如果得先走到别的地方，怎么处理。",
-    "动作可以限定「只在某个地点可用」（例如上网搜索只属于书房）。" +
-      "她主动提到要做这类事时，提示词会让她先写一步移动；万一她只说不做，下面这个开关让插件替她走。",
-  );
-  placeSection._fields.appendChild(
-    checkboxField(
-      "她想去别处做某事时，自动带她过去",
-      world.remote_action_travel !== false,
-      (value) => (world.remote_action_travel = value),
-      {
-        hint: "开启后，她答应做某件事却漏写移动时，插件补一步移动再执行，日志标注「已自动前往」。",
-      },
-    ),
-  );
-  form.appendChild(placeSection);
 
   /* --- 事件 --- */
   world.events = world.events || {};
@@ -17659,14 +17243,6 @@ function renderSettings() {
     );
   });
   eventSection._fields.appendChild(
-    inputField(
-      "在一个地方待够多久才算「在这儿生活」（分钟）",
-      num(world.events.dwell_minutes, 5),
-      (value) => (world.events.dwell_minutes = num(value, 5)),
-      { hint: "刚走到一个地方就出事会很假；待够这么久才有机会遇上什么。默认 5 分钟。", type: "number", min: "0", max: "240", step: "1" },
-    ),
-  );
-  eventSection._fields.appendChild(
     checkboxField(
       "做持续动作时也能出事",
       world.events.while_busy !== false,
@@ -17680,22 +17256,6 @@ function renderSettings() {
       world.events.in_sleep === true,
       (value) => (world.events.in_sleep = value),
       { hint: "默认关闭：睡着还出事很出戏。" },
-    ),
-  );
-  eventSection._fields.appendChild(
-    inputField(
-      "大事件最少演几幕",
-      num(world.events.big_min_steps, 2),
-      (value) => (world.events.big_min_steps = num(value, 2)),
-      { hint: "大事件一步就收尾会显得潦草。到下限之前，模型没留伏笔也会被补上一步。默认 2。", type: "number", min: "1", max: "6", step: "1" },
-    ),
-  );
-  eventSection._fields.appendChild(
-    inputField(
-      "大事件两步之间至少隔多久（分钟）",
-      num(world.events.big_step_gap_minutes, 15),
-      (value) => (world.events.big_step_gap_minutes = num(value, 15)),
-      { hint: "大事件要演两幕以上，不拉开间隔就会连着刷屏。默认 15 分钟。", type: "number", min: "0", max: "1440", step: "5" },
     ),
   );
   // 可选值只有三个（后端 events.share_* 的枚举），用下拉而不是文本框：
@@ -17732,86 +17292,10 @@ function renderSettings() {
   );
   eventSection._fields.appendChild(
     inputField(
-      "「最近发生在我身上的事」最多带几条",
-      num(world.events.event_digest_lines, 12),
-      (value) => (world.events.event_digest_lines = num(value, 12)),
-      { hint: "续说时顺口带一句用的那份清单。默认 12 条。", type: "number", min: "1", max: "40", step: "1" },
-    ),
-  );
-  eventSection._fields.appendChild(
-    inputField(
       "谁能用 /vw event 投递事件",
       world.events.event_actor || "admin",
       (value) => (world.events.event_actor = value === "all" ? "all" : "admin"),
       { hint: "admin = 只有管理员（默认）；all = 群里所有人都可以给她安排事情。", placeholder: "admin / all" },
-    ),
-  );
-  eventSection._fields.appendChild(
-    inputField(
-      "一条线索最多几步",
-      num(world.events.max_steps, 6),
-      (value) => (world.events.max_steps = num(value, 6)),
-      { hint: "一件事最多连着演几步，到顶必须收尾，默认 6。", type: "number", min: "1", max: "20", step: "1" },
-    ),
-  );
-  eventSection._fields.appendChild(
-    inputField(
-      "一条线索最长多久（分钟）",
-      num(world.events.max_minutes, 120),
-      (value) => (world.events.max_minutes = num(value, 120)),
-      { hint: "超过这么久这件事就告一段落，默认 120 分钟。", type: "number", min: "5", max: "2880", step: "5" },
-    ),
-  );
-  eventSection._fields.appendChild(
-    inputField(
-      "事件里她一次最多说几句",
-      num(world.events.max_say_lines, 4),
-      (value) => (world.events.max_say_lines = num(value, 4)),
-      {
-        hint: "求助分几条发，所以比平时（群聊 2 句）宽松，默认 4 条；结果那几句仍最多 2 条。",
-        type: "number",
-        min: "1",
-        max: "20",
-        step: "1",
-      },
-    ),
-  );
-  eventSection._fields.appendChild(
-    inputField(
-      "事件发言的硬顶",
-      num(world.events.max_say_lines_hard, 6),
-      (value) => (world.events.max_say_lines_hard = num(value, 6)),
-      { hint: "不管上面配多大，都不会超过这个数（防刷屏）。默认 6。", type: "number", min: "1", max: "20", step: "1" },
-    ),
-  );
-  eventSection._fields.appendChild(
-    inputField(
-      "两件事之间至少隔多久（分钟）",
-      num(world.events.min_gap_minutes, 30),
-      (value) => (world.events.min_gap_minutes = num(value, 30)),
-      {
-        hint: "自动掷骰的两件事之间至少隔这么久，免得刚收尾又来一件。默认 30；填 0 = 不限制。",
-        type: "number",
-        min: "0",
-        max: "1440",
-        step: "5",
-      },
-    ),
-  );
-  eventSection._fields.appendChild(
-    inputField(
-      "一条线索里最多调用几次动作",
-      num(world.events.event_action_calls, 2),
-      (value) => (world.events.event_action_calls = num(value, 2)),
-      {
-        hint:
-          "她可以为了这件事先去做点什么（查资料、做点准备），动作结果交回给她再判断。" +
-          "默认 2 次；填 0 = 事件里不给动作。",
-        type: "number",
-        min: "0",
-        max: "10",
-        step: "1",
-      },
     ),
   );
   eventSection._fields.appendChild(
@@ -17887,14 +17371,6 @@ function renderSettings() {
   );
   eventSection._fields.appendChild(scaleFull);
   eventSection._fields.appendChild(
-    inputField(
-      "最近几件用过的题材先不重复",
-      num(world.events.genre_recency, 2),
-      (value) => (world.events.genre_recency = num(value, 2)),
-      { hint: "默认 2：接着两次不会撞同一个题材（不然会连着好几次都是「日常小事」）。", type: "number", min: "0", max: "7", step: "1" },
-    ),
-  );
-  eventSection._fields.appendChild(
     checkboxField(
       "日程到点先问她一下（日程闸门）",
       world.events.schedule_gate !== false,
@@ -17904,59 +17380,8 @@ function renderSettings() {
       },
     ),
   );
-  eventSection._fields.appendChild(
-    inputField(
-      "推迟一次隔多久再检查（分钟）",
-      num(world.events.schedule_delay_minutes, 30),
-      (value) => (world.events.schedule_delay_minutes = num(value, 30)),
-      { hint: "默认 30 分钟。", type: "number", min: "5", max: "600", step: "5" },
-    ),
-  );
-  eventSection._fields.appendChild(
-    inputField(
-      "同一条日程一天最多推迟几次",
-      num(world.events.schedule_delay_limit_times, 2),
-      (value) => (world.events.schedule_delay_limit_times = num(value, 2)),
-      { hint: "到上限就必须执行——睡觉这件事没有商量余地。默认 2 次。", type: "number", min: "0", max: "20", step: "1" },
-    ),
-  );
-  eventSection._fields.appendChild(
-    inputField(
-      "同一条日程一天最多推迟多久（分钟）",
-      num(world.events.schedule_delay_limit_minutes, 180),
-      (value) => (world.events.schedule_delay_limit_minutes = num(value, 180)),
-      { hint: "和次数谁先到算谁。默认 180 分钟（3 小时）。", type: "number", min: "0", max: "1440", step: "10" },
-    ),
-  );
   form.appendChild(eventSection);
   form.appendChild(memeSettingsCard(world));
-  /* --- 群友的回应 --- */
-  world.contributions = world.contributions || {};
-  const helpCard = settingsSection(
-    "群友的回应",
-    "她在群里求助时，群友会接话。这一项管的是：群里连着说的几句话，怎么算「这一轮的建议」。",
-    "默认攒 120 秒：头一句有用的话之后先等两分钟，群里接话、补充、改口都算进同一轮，" +
-      "免得一句话就让她重拿一次主意。写 0 就是收到就立刻处理。" +
-      "追问上限管的是「一轮里最多追问几轮」，免得她揪着同一件事没完没了。",
-    "contributions",
-  );
-  helpCard._fields.appendChild(
-    inputField(
-      "收话的短窗（秒）",
-      num(world.contributions.window_seconds, 120),
-      (value) => (world.contributions.window_seconds = num(value, 120)),
-      { hint: "默认 120 秒。写 0 = 收到就立刻处理。", type: "number", min: 0 },
-    ),
-  );
-  helpCard._fields.appendChild(
-    inputField(
-      "一轮里最多追问几轮",
-      num(world.contributions.max_rounds, 3),
-      (value) => (world.contributions.max_rounds = num(value, 3)),
-      { hint: "默认 3：问不出结果就不再追着问。", type: "number", min: 0 },
-    ),
-  );
-  form.appendChild(helpCard);
 
   /* --- 作息与夜晚 --- */
   world.night = world.night || {};
@@ -18023,68 +17448,6 @@ function renderSettings() {
   );
   form.appendChild(nightSection);
 
-  /* --- 她自己的账 --- */
-  const journalSection = settingsSection(
-    "她自己的账",
-    "她记着自己的经历和还没了结的事，这几段会跟着提示词一起交给主模型。",
-    "时间一律写成人话（今天 / 昨天 / 前天），她自己会换算；这里只决定「往回看多久、留几条」。",
-  );
-  journalSection._fields.appendChild(
-    inputField(
-      "往前看多久（小时）",
-      num(world.events.recent_window_hours, 24),
-      (value) => (world.events.recent_window_hours = num(value, 24)),
-      { hint: "「最近发生在我身上的事」只写这段时间内的。默认 24 小时。", type: "number", min: "1", max: "168", step: "1" },
-    ),
-  );
-  journalSection._fields.appendChild(
-    inputField(
-      "最近经历最多记几条",
-      num(world.events.recent_max_lines, 8),
-      (value) => (world.events.recent_max_lines = num(value, 8)),
-      { hint: "超了先顶掉微事件（最旧的），再顶最旧的。默认 8 条。", type: "number", min: "1", max: "30", step: "1" },
-    ),
-  );
-  journalSection._fields.appendChild(
-    inputField(
-      "下一步要等多久算「挂起」（分钟）",
-      num(world.events.suspend_after_minutes, 30),
-      (value) => (world.events.suspend_after_minutes = num(value, 30)),
-      {
-        hint:
-          "某件事下一步要等到超过这么久以后，就不算「我正在经历」——中间她照常做饭看书，" +
-          "那件事只留一行轻提示。默认 30 分钟。",
-        type: "number",
-        min: "0",
-        max: "1440",
-        step: "5",
-      },
-    ),
-  );
-  journalSection._fields.appendChild(
-    checkboxField(
-      "挂起的事留一行「我心里还挂着」",
-      world.events.open_thread_hint !== false,
-      (value) => (world.events.open_thread_hint = value),
-      { hint: "关掉 = 挂起的事完全不进提示词（她仍然记得，只是不会主动提起）。" },
-    ),
-  );
-  journalSection._fields.appendChild(
-    inputField(
-      "一件旧事最多隔多久还能接着演（小时）",
-      num(world.events.thread_resume_max_hours, 24),
-      (value) => (world.events.thread_resume_max_hours = num(value, 24)),
-      {
-        hint: "超过这个时间直接收尾，并写一条「那件事后来没再提」。默认 24 小时。",
-        type: "number",
-        min: "1",
-        max: "336",
-        step: "1",
-      },
-    ),
-  );
-  form.appendChild(journalSection);
-
   /* --- 干涉与线索 --- */
   const interveneSection = settingsSection(
     "干涉与线索",
@@ -18100,43 +17463,11 @@ function renderSettings() {
     ),
   );
   interveneSection._fields.appendChild(
-    inputField(
-      "活跃等待（秒）",
-      num(world.events.active_seconds, 180),
-      (value) => (world.events.active_seconds = num(value, 180)),
-      { hint: "刚求助完这段时间她注意力在这件事上：有人回就优先处理。默认 180 秒。", type: "number", min: "30", max: "1800", step: "10" },
-    ),
-  );
-  interveneSection._fields.appendChild(
-    inputField(
-      "总超时（分钟）",
-      num(world.events.idle_minutes, 60),
-      (value) => (world.events.idle_minutes = num(value, 60)),
-      { hint: "活跃等待结束后降为「轻等待」：不主动提，事情仍在；到总超时收尾。默认 60 分钟。", type: "number", min: "1", max: "1440", step: "1" },
-    ),
-  );
-  interveneSection._fields.appendChild(
-    inputField(
-      "宽限期（秒）",
-      num(world.events.grace_seconds, 30),
-      (value) => (world.events.grace_seconds = num(value, 30)),
-      { hint: "她已经决定不等了之后，这几十秒内到的建议还算数。默认 30 秒。", type: "number", min: "0", max: "600", step: "5" },
-    ),
-  );
-  interveneSection._fields.appendChild(
     checkboxField(
       "群友的建议影响判定",
       world.events.suggest_tools !== false,
       (value) => (world.events.suggest_tools = value),
       { hint: "关掉 = 群友的回应只当普通聊天，不改概率也不改她的选择。" },
-    ),
-  );
-  interveneSection._fields.appendChild(
-    inputField(
-      "线索里两步之间的间隔（秒）",
-      num(world.events.step_gap_seconds, 60),
-      (value) => (world.events.step_gap_seconds = num(value, 60)),
-      { hint: "同一件事的下一步至少隔这么久，免得一口气连演三幕。默认 60 秒。", type: "number", min: "0", max: "3600", step: "10" },
     ),
   );
   const redLineFull = el("div", "full");
@@ -18282,40 +17613,6 @@ function renderSettings() {
     ),
   );
   contextSection._fields.appendChild(
-    checkboxField(
-      "过滤宿主无关提示词",
-      world.context.filter_host_context !== false,
-      (value) => (world.context.filter_host_context = value === true),
-      {
-        hint: "摘掉 AstrBot 自带的技能清单、Linux 运行环境说明这类跟她无关的话（调试页能看到原文）。",
-      },
-    ),
-  );
-  contextSection._fields.appendChild(
-    inputField(
-      "没回过的那批每条最多多少字",
-      num(world.context.chat_line_chars, 500),
-      (value) => (world.context.chat_line_chars = num(value, 500)),
-      {
-        hint: "还没回过她的消息要给足（那是她真正要读、要回的内容）；超了会截断并标明还剩多少字。",
-        type: "number",
-        min: 40,
-      },
-    ),
-  );
-  contextSection._fields.appendChild(
-    inputField(
-      "已经回过的那批每条最多多少字",
-      num(world.context.chat_answered_line_chars, 200),
-      (value) => (world.context.chat_answered_line_chars = num(value, 200)),
-      {
-        hint: "已经回过话的那批、以及别处同时听到的：只当背景，短一点省 token。",
-        type: "number",
-        min: 20,
-      },
-    ),
-  );
-  contextSection._fields.appendChild(
     inputField(
       "聊天记录总字数上限",
       num(world.context.chat_total_chars, 16000),
@@ -18336,18 +17633,6 @@ function renderSettings() {
       },
       {
         hint: "她上一轮写的那句话题背景最多挂多久，超时就不带了；0 = 不限。",
-        type: "number",
-        min: 0,
-      },
-    ),
-  );
-  contextSection._fields.appendChild(
-    inputField(
-      "引用旧消息最多写多少字",
-      num(world.context.quote_chars, 1000),
-      (value) => (world.context.quote_chars = num(value, 1000)),
-      {
-        hint: "他引用的那条已经不在聊天记录里时，把原文写进提示词的上限（0 = 不写）。",
         type: "number",
         min: 0,
       },
@@ -18376,32 +17661,6 @@ function renderSettings() {
       {},
     ),
   );
-  if ((world.context.chat_overflow || "discard") === "compress") {
-    contextSection._fields.appendChild(
-      inputField(
-        "攒到多少条开始压缩",
-        num(world.context.chat_compress_threshold, 200),
-        (value) => (world.context.chat_compress_threshold = num(value, 200)),
-        { hint: "留档达到这个条数才会触发一次压缩。", type: "number", min: 10 },
-      ),
-    );
-    contextSection._fields.appendChild(
-      inputField(
-        "压缩后保留多少条原文",
-        num(world.context.chat_keep_after_compress, 30),
-        (value) => (world.context.chat_keep_after_compress = num(value, 30)),
-        { hint: "被压掉的是比这更早的那些。", type: "number", min: 1 },
-      ),
-    );
-    contextSection._fields.appendChild(
-      inputField(
-        "两次压缩至少间隔（分钟）",
-        num(world.context.summary_refresh_minutes, 10),
-        (value) => (world.context.summary_refresh_minutes = num(value, 10)),
-        { hint: "避免攒够一次就压一次，模型调用会太频繁。", type: "number", min: 1 },
-      ),
-    );
-  }
   contextSection._fields.appendChild(
     inputField(
       "一次最多带几张图（没配转述模型时）",
@@ -18813,33 +18072,7 @@ function renderSettings() {
   );
   // 看图提示词用内置默认，编辑器不提供修改入口（升级后识别效果才稳定）
   visionSection._fields.appendChild(
-    el("p", "hint", "看图使用内置提示词，编辑器不提供修改。"),
-  );
-  visionSection._fields.appendChild(
-    checkboxField(
-      "同一张图只识别一次（推荐）",
-      world.vision.cache_enabled !== false,
-      (value) => (world.vision.cache_enabled = value),
-      {
-        hint: "按图片内容缓存转述结果：表情包、梗图第二次起复用缓存，缓存持久，多图合并成一次调用。",
-      },
-    ),
-  );
-  visionSection._fields.appendChild(
-    inputField(
-      "最多记住多少张图",
-      num(world.vision.cache_max, 500),
-      (value) => (world.vision.cache_max = num(value, 500)),
-      { hint: "超出后按最近使用时间淘汰。", type: "number", min: 20 },
-    ),
-  );
-  visionSection._fields.appendChild(
-    inputField(
-      "缓存保留多少天",
-      num(world.vision.cache_days, 30),
-      (value) => (world.vision.cache_days = num(value, 30)),
-      { hint: "过期后重新识别一次。填 0 表示不过期。", type: "number", min: 0 },
-    ),
+    el("p", "hint", "看图使用内置提示词并自动按图片内容去重缓存。"),
   );
   const cacheStats = (ui.config && ui.config.vision_cache) || {};
   visionSection._fields.appendChild(
@@ -18938,27 +18171,12 @@ function renderSettings() {
       world.vision.forward_summary !== false,
       (value) => {
         world.vision.forward_summary = value;
-        renderSettings();
       },
       {
         hint: "把转发的聊天记录（含里面的图）交给看图模型读一遍，压成一段摘要替换进聊天记录；关掉则只落一句「这是一条转发的聊天记录」。",
       },
     ),
   );
-  if (world.vision.forward_summary !== false) {
-    visionSection._fields.appendChild(
-      inputField(
-        "摘要最多多少字",
-        num(world.vision.forward_max_chars, 300),
-        (value) =>
-          (world.vision.forward_max_chars = Math.max(
-            80,
-            Math.round(num(value, 300)),
-          )),
-        { hint: "超出的部分截断，摘要太短会丢掉细节。", type: "number", min: 80 },
-      ),
-    );
-  }
   form.appendChild(visionSection);
 
   /* --- 简易人设（给打杂模型） --- */
@@ -19115,16 +18333,6 @@ function renderSettings() {
         hint: "默认 24 小时；超过这个时长的天气不写进提示词，横幅仍显示并标注时间。",
         type: "number",
         min: 0,
-      },
-    ),
-  );
-  weather._fields.appendChild(
-    checkboxField(
-      "把结果整理成一行",
-      world.weather.normalize !== false,
-      (value) => (world.weather.normalize = value),
-      {
-        hint: "查询结果先压成「城市｜温度｜天气｜湿度｜风力｜预报」，横幅和提示词都用这一行；关闭则存原文。",
       },
     ),
   );

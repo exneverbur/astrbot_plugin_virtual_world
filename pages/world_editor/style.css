@@ -2279,6 +2279,21 @@ button.pill:hover:not(.on) {
   align-items: center;
 }
 
+.genre-row.has-tiers {
+  grid-template-columns: 132px 64px 64px 64px minmax(0, 1fr) 30px;
+}
+
+.genre-head {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 0 2px;
+}
+
+.genre-row input[type="text"] {
+  width: 100%;
+  min-width: 0;
+}
+
 .genre-row input[type="number"] {
   width: 64px;
 }
