@@ -229,6 +229,7 @@ BUILD_STAMP_DIRS = (
     ("core", (".py",)),
     ("protocol", (".py",)),
     ("adapters", (".py",)),
+    ("web", (".py",)),
     ("pages", ()),
 )
 # 明确排除：缓存、版本库、运行时数据、测试与文档、工具、本机测试残留、
@@ -594,92 +595,8 @@ from .adapters import (
 # ======================================================================
 
 
-class EditorAuth:
-    """独立访问密码：密码哈希存 sqlite，token 只在内存里，含失败锁定。"""
+from .web import EditorAuth, WebControllers, _register_web_apis as _bind_web_apis, web_for
 
-    def __init__(self, plugin: "VirtualWorldPlugin", config_password: str = "") -> None:
-        self.plugin = plugin
-        self.config_password = (config_password or "").strip()
-        self.tokens: dict[str, float] = {}
-        self.failures: list[float] = []
-        self.lock_until = 0.0
-
-    # ---------------- 密码 ----------------
-
-    def stored_hash(self) -> dict[str, str]:
-        return self.plugin.db.raw.kv_get("editor_password", {}) or {}
-
-    def has_password(self) -> bool:
-        return bool(self.config_password or self.stored_hash().get("hash"))
-
-    def set_password(self, raw: str) -> None:
-        raw = (raw or "").strip()
-        if not raw:
-            self.plugin.db.raw.kv_delete("editor_password")
-            return
-        salt = secrets.token_hex(16)
-        digest = hashlib.pbkdf2_hmac("sha256", raw.encode("utf-8"), salt.encode("utf-8"), 100_000)
-        self.plugin.db.raw.kv_set(
-            "editor_password", {"salt": salt, "hash": digest.hex()}
-        )
-
-    def verify(self, raw: str) -> bool:
-        raw = (raw or "").strip()
-        if not raw:
-            return False
-        stored = self.stored_hash()
-        if stored.get("hash"):
-            digest = hashlib.pbkdf2_hmac(
-                "sha256",
-                raw.encode("utf-8"),
-                str(stored.get("salt", "")).encode("utf-8"),
-                100_000,
-            ).hex()
-            if hmac.compare_digest(digest, str(stored["hash"])):
-                return True
-        if self.config_password:
-            return hmac.compare_digest(raw, self.config_password)
-        return False
-
-    # ---------------- 锁定与 token ----------------
-
-    def locked(self) -> int:
-        if self.lock_until and time.time() < self.lock_until:
-            return int(self.lock_until - time.time())
-        return 0
-
-    def note_failure(self) -> None:
-        now = time.time()
-        self.failures = [ts for ts in self.failures if now - ts < LOCKOUT_SECONDS]
-        self.failures.append(now)
-        if len(self.failures) >= MAX_FAILED_ATTEMPTS:
-            self.lock_until = now + LOCKOUT_SECONDS
-            self.failures.clear()
-
-    def issue_token(self) -> str:
-        token = secrets.token_urlsafe(24)
-        self.tokens[token] = time.time() + TOKEN_TTL_SECONDS
-        self._prune()
-        return token
-
-    def revoke(self, token: str) -> None:
-        self.tokens.pop(token, None)
-
-    def check(self, token: str) -> bool:
-        if not self.has_password():
-            return True
-        if not token:
-            return False
-        expires = self.tokens.get(token)
-        if not expires or expires < time.time():
-            self.tokens.pop(token, None)
-            return False
-        return True
-
-    def _prune(self) -> None:
-        now = time.time()
-        for token in [t for t, exp in self.tokens.items() if exp < now]:
-            self.tokens.pop(token, None)
 
 
 # ======================================================================
@@ -953,12 +870,6 @@ class VirtualWorldPlugin(Star):
                 "或在 WebUI 的SOLIS世界编辑器里添加会话。"
             )
 
-    # 世界配置里 agent 段的**五个开关**，以及它们在老插件配置里的同名键（多了 agent_ 前缀）。
-    # 顺序与 core/models.py 的 AgentConfig 一致；一次性种子迁移与只读视图共用这张表。
-    # **provider_id 不在这张表里**：用户裁定「agent 用哪个模型」属于插件配置
-    # （``_conf_schema.json`` 的 ``agent_provider_id``），它是正主；世界配置里那个老值
-    # 只在插件配置留空时静默回退（见 :meth:`_configured_agent_provider_id`）——
-    # 既不搬进世界配置，也不被清掉，用户这一轮在编辑器里选过的模型不会丢。
     AGENT_SWITCH_WORLD_KEYS = (
         ("enabled", "agent_enabled"),
         ("history_lookup_enabled", "agent_history_lookup_enabled"),
@@ -1095,8 +1006,6 @@ class VirtualWorldPlugin(Star):
             self.logger.warning(f"[virtual_world] agent 配置迁移后热加载失败：{exc}")
         self._clear_legacy_agent_config(reason="agent 设置已经搬进世界配置")
 
-    # ================= 生命周期 =================
-
     async def initialize(self) -> None:
         if not self.enabled:
             self.logger.info("[virtual_world] 插件已禁用（enabled=false）")
@@ -1204,6 +1113,7 @@ class VirtualWorldPlugin(Star):
         return bool(getattr(self, "_retired", False))
 
     ORPHAN_EVENT_KEEP_DAYS = 30
+
     """无会话事件行的保留天数（页面级操作的失败记录留这么久够排查了）。"""
 
     async def _prune_orphan_events_once(self, *, now: float | None = None) -> int:
@@ -1273,8 +1183,6 @@ class VirtualWorldPlugin(Star):
                 raise
             except Exception as exc:
                 self.logger.warning(f"[virtual_world] 世界时钟出错：{exc}")
-
-    # ================= 事件记录 =================
 
     def last_event(self, session_id: str) -> AstrMessageEvent | None:
         return self._last_events.get(session_id)
@@ -1371,8 +1279,6 @@ class VirtualWorldPlugin(Star):
         listed = {str(item).strip() for item in (self.engine.world.admin_ids or [])}
         sender = str(getattr(event, "get_sender_id", lambda: "")() or "").strip()
         return bool(sender) and sender in listed
-
-    # ================= 给其他插件用的只读接口 =================
 
     async def get_routing_context(self, session_id: str, *, exclude_event_ids=(), max_messages: int = 20, max_chars: int = 8000) -> dict[str, Any] | None:
         """Exact-session read-only context; disabled sessions have no snapshot."""
@@ -2475,7 +2381,6 @@ class VirtualWorldPlugin(Star):
             item["label"] = f"图{index}"
         return final, kept
 
-
     def _caption_refs(self, urls: list[str]) -> dict[str, str]:
         """把图片地址换成"内容身份"引用，供"这张看过了"记账用。
 
@@ -3151,8 +3056,6 @@ class VirtualWorldPlugin(Star):
                 self._reply_session.pop(key, None)
                 lock.release()
 
-    # ---- 被打断之后的补偿重试（用户 m19948 第③条） ----
-
     def _schedule_interrupt_retry(self, session_id: str) -> None:
         """被打断、且一条都没发出去：过几秒替这一批再生成一次。
 
@@ -3263,8 +3166,6 @@ class VirtualWorldPlugin(Star):
         self.logger.info(
             f"[virtual_world] 被打断的那一批补回了 {len(lines)} 句 session={session_id}"
         )
-
-    # ================= 回复路径（接管） =================
 
     def _reply_history(self, req: Any) -> list[dict[str, Any]]:
         """这一轮要不要把她自己留档之外、**宿主的会话历史**也交给她。
@@ -4562,8 +4463,6 @@ class VirtualWorldPlugin(Star):
                 pass
         return response_cls(role="assistant", completion_text=text)
 
-    # ---------------- 把接管的流程补进 AstrBot 的钩子链 ----------------
-
     @staticmethod
     def _hook_type(name: str) -> Any:
         """按名字取 AstrBot 的钩子类型（老版本没有的钩子就跳过）。"""
@@ -4696,10 +4595,6 @@ class VirtualWorldPlugin(Star):
             self.logger.debug(f"[virtual_world] 投递失败事件没记上：{exc}")
         return note
 
-    # ================= 单条消息的时间线 =================
-    # 「@ 了她好几分钟才回」这种问题，光看她说了什么查不出来：得把这一条消息
-    # 从到达、到宿主把请求交到模型钩子、到排队、到真的调模型、到发出去，摊开看。
-
     def _timeline_note_arrival(self, event: Any, session_id: str) -> None:
         """消息到达：记下这一刻（会话上也留一份，见 `_timeline_note_hook`）。"""
 
@@ -4800,8 +4695,6 @@ class VirtualWorldPlugin(Star):
                 )
         except Exception as exc:  # noqa: BLE001
             self.logger.debug(f"[virtual_world] 写时间线日志失败：{exc}")
-
-    # ================= 旁观记录（不产生 LLM 调用） =================
 
     @filter.event_message_type(
         filter.EventMessageType.ALL, priority=SLEEP_GUARD_PRIORITY
@@ -5280,8 +5173,6 @@ class VirtualWorldPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             self.logger.debug(f"[virtual_world] 看图接话登记失败：{exc}")
 
-    # ================= 用户 / 管理员命令 =================
-
     @filter.command("vw", alias={"世界", "virtualworld"})
     async def cmd_vw(self, event: AstrMessageEvent):
         if self.retired:
@@ -5631,8 +5522,6 @@ class VirtualWorldPlugin(Star):
                 lines.append(f"   → 还有下一步：{item.get('pending_followup')}")
         return "\n".join(lines)
 
-    # ---------------- 给主人格 / 别的插件用的日程工具 ----------------
-
     @filter.llm_tool(name="vw_schedule_list")
     async def tool_schedule_list(self, event: AstrMessageEvent) -> str:
         """查看虚拟世界里 Bot 自己的日程表（什么时候会自动做什么）。
@@ -5762,8 +5651,6 @@ class VirtualWorldPlugin(Star):
                 return "已恢复原名并解锁。"
         return "用法：/vw nickname status|lock|unlock|set <文本>|reset"
 
-    # agent 能力的五个子开关：调试输出与注入回调共用的固定顺序与中文名（B0/WP8b）
-    # 「开启Agent功能」是与编辑器同一套叫法（用户 m20632 第 2 条：不要叫「总闸」）
     AGENT_SWITCH_LABELS = (
         ("agent_enabled", "开启Agent功能"),
         ("agent_history_lookup_enabled", "历史查询"),
@@ -5899,8 +5786,6 @@ class VirtualWorldPlugin(Star):
             "（memories 默认只看当前人格那个桶，加 all 看整张表；"
             "agent 会列出最近调用了哪些工具；ledger 是今日经历账；index 是动作说明整理与能力索引）"
         )
-
-    # ---------------- 调试：最近工具调用 / 经历账 / 索引与整理 ----------------
 
     async def _debug_recent_runs(self, session_id: str, limit: int = 5) -> list[dict[str, Any]]:
         """最近几次工具调用（**只读**，倒序）；读不出来回空列表、绝不抛。
@@ -6056,8 +5941,6 @@ class VirtualWorldPlugin(Star):
             except Exception as exc:
                 lines.append(f"  向量条数读不出来（{exc}）")
         return "\n".join(lines)
-
-    # ---------------- B0/WP8b：agent 能力观测（只读调试输出） ----------------
 
     def _agent_status_for_engine(self) -> dict[str, Any]:
         """注入引擎 ``agent_status`` 的同步回调：只读、永不抛异常。
@@ -6587,8 +6470,6 @@ class VirtualWorldPlugin(Star):
             return ("已更新。" if ok else "没找到这个会话。")
         return "用法：/vw session list|add [ID]|remove <ID>|enable|disable <ID>"
 
-    # ================= Web API =================
-
     def sampling_params(self) -> dict[str, float]:
         """给适配器用的采样参数（关着就返回空字典＝不覆盖 Provider 自己的设置）。"""
 
@@ -6604,3203 +6485,297 @@ class VirtualWorldPlugin(Star):
             result[key] = number
         return result
 
-    def _register_web_apis(self) -> None:
-        register = self.context.register_web_api
-        p = PLUGIN_NAME
-        register(f"/{p}/auth/status", self.api_auth_status, ["GET"], "编辑器鉴权状态")
-        register(f"/{p}/auth/login", self.api_auth_login, ["POST"], "编辑器登录")
-        register(f"/{p}/auth/logout", self.api_auth_logout, ["POST"], "退出登录")
-        register(f"/{p}/auth/password", self.api_auth_password, ["POST"], "修改访问密码")
-        register(f"/{p}/config", self.api_get_config, ["GET"], "读取全部配置")
-        register(f"/{p}/config/world", self.api_put_world, ["POST"], "保存世界配置")
-        # T17：内容迁移先出清单，用户勾过才写盘（apply 里 save_world + reload_config）
-        register(
-            f"/{p}/migrations", self.api_get_migrations, ["GET"], "列出可升级的旧配置"
-        )
-        register(
-            f"/{p}/migrations/apply",
-            self.api_apply_migrations,
-            ["POST"],
-            "应用勾中的旧配置升级",
-        )
-        register(
-            f"/{p}/migrations/skip",
-            self.api_skip_migrations,
-            ["POST"],
-            "这些项别再问",
-        )
-        register(
-            f"/{p}/config/reset",
-            self.api_reset_config,
-            ["POST"],
-            "把选中的几块配置恢复成这一版的默认值",
-        )
-        # A5：动作简述（派生信息）的三个运维入口——看缺什么、批量重整理、预览会动哪些
-        register(
-            f"/{p}/actions/discovery", self.api_action_discovery_status, ["GET"],
-            "动作简述整理状态",
-        )
-        register(
-            f"/{p}/actions/discovery/rebuild", self.api_action_discovery_rebuild, ["POST"],
-            "批量重整理动作简述",
-        )
-        register(
-            f"/{p}/actions/discovery/preview", self.api_action_discovery_preview, ["POST"],
-            "预览要整理哪些动作",
-        )
-        register(
-            f"/{p}/actions/discovery/tidy", self.api_action_discovery_tidy, ["POST"],
-            "现在扫一次并排进整理队列",
-        )
-        register(f"/{p}/config/schedules", self.api_put_schedules, ["POST"], "保存日程")
-        register(f"/{p}/schedule/repeat/preview", self.api_schedule_repeat_preview, ["POST"], "把日程频率翻译成 cron 与下一次触发时间")
-        register(f"/{p}/config/sessions", self.api_put_sessions, ["POST"], "保存会话白名单")
-        # 临时会话（用户 m00001 需求 12）：列表 + 归档/恢复
-        register(
-            f"/{p}/temp_sessions",
-            self.api_temp_sessions,
-            ["GET"],
-            "临时会话列表（活跃 / 已结束 / 已归档）",
-        )
-        register(
-            f"/{p}/temp_sessions/archive",
-            self.api_temp_session_archive,
-            ["POST"],
-            "归档 / 恢复一条临时会话",
-        )
-        register(
-            f"/{p}/temp_sessions/release",
-            self.api_temp_session_release,
-            ["POST"],
-            "解除接管（消息回到宿主默认路由）",
-        )
-        register(f"/{p}/tools", self.api_tools, ["GET"], "可用工具列表")
-        register(f"/{p}/generate/actions", self.api_generate_actions, ["POST"], "按区域生成动作")
-        register(f"/{p}/generate/nodes", self.api_generate_nodes, ["POST"], "按区域生成地点")
-        register(f"/{p}/reload", self.api_reload, ["POST"], "热加载配置")
-        register(f"/{p}/restore-default", self.api_restore, ["POST"], "恢复默认配置")
-        register(f"/{p}/state", self.api_state, ["GET"], "实时状态")
-        register(f"/{p}/states", self.api_states, ["GET"], "所有会话的简要状态")
-        register(f"/{p}/state/action", self.api_state_action, ["POST"], "手动触发动作")
-        register(f"/{p}/logs", self.api_logs, ["GET"], "事件日志")
-        register(f"/{p}/logs/export", self.api_logs_export, ["GET"], "导出事件日志")
-        register(f"/{p}/export", self.api_export, ["GET"], "一键导出：现状/对话/计划/记忆")
-        register(f"/{p}/memories", self.api_memories, ["GET"], "记忆列表")
-        register(f"/{p}/memories/create", self.api_memory_create, ["POST"], "新增记忆")
-        register(f"/{p}/memories/update", self.api_memory_update, ["POST"], "修改记忆")
-        register(f"/{p}/memories/delete", self.api_memory_delete, ["POST"], "删除记忆")
-        register(f"/{p}/memories/delete-batch", self.api_memory_delete_batch, ["POST"], "批量删除记忆")
-        register(f"/{p}/memories/clear", self.api_memory_clear, ["POST"], "清空记忆")
-        register(f"/{p}/memories/tidy", self.api_memory_tidy, ["POST"], "整理重复记忆")
-        register(f"/{p}/summaries/save", self.api_summary_save, ["POST"], "改会话摘要")
-        register(f"/{p}/logs/delete-batch", self.api_logs_delete_batch, ["POST"], "批量删除日志")
-        register(f"/{p}/logs/clear", self.api_logs_clear, ["POST"], "清空日志")
-        register(f"/{p}/memories/stats", self.api_memory_stats, ["GET"], "记忆统计")
-        register(f"/{p}/memories/export", self.api_memory_export, ["GET"], "导出记忆")
-        register(f"/{p}/memories/import", self.api_memory_import, ["POST"], "导入记忆")
-        register(f"/{p}/prompt", self.api_prompt, ["GET"], "预览提示词")
-        register(f"/{p}/growth/assets", self.api_growth_assets, ["GET"], "成长资产与所有权")
-        register(f"/{p}/skills", self.api_skills, ["GET"], "Skill 清单（内置 + 提炼的）")
-        register(f"/{p}/learning", self.api_learning, ["GET"], "她学到了什么（学习状态）")
-        register(
-            f"/{p}/skills/status",
-            self.api_skill_status,
-            ["POST"],
-            "发布 / 撤销一个 skill",
-        )
-        register(
-            f"/{p}/skills/create",
-            self.api_skill_create,
-            ["POST"],
-            "手动新增一条流程",
-        )
-        register(
-            f"/{p}/skills/delete",
-            self.api_skill_delete,
-            ["POST"],
-            "删掉一条自己加的流程",
-        )
-        register(
-            f"/{p}/skills/files",
-            self.api_skill_files,
-            ["GET"],
-            "内置流程的文件（可直接改）",
-        )
-        register(
-            f"/{p}/skills/files/save",
-            self.api_skill_file_save,
-            ["POST"],
-            "保存一份内置流程",
-        )
-        register(
-            f"/{p}/skills/files/reset",
-            self.api_skill_file_reset,
-            ["POST"],
-            "把内置流程还原成默认",
-        )
-        register(f"/{p}/skills/folder", self.api_skill_folder, ["POST"], "打开内置流程文件夹")
-        register(
-            f"/{p}/knowledge/tidy",
-            self.api_knowledge_tidy,
-            ["POST"],
-            "现在把今天学到的整理一遍",
-        )
-        # 知识卡（她查过的事）在编辑器里"看得见"：以前只有 tidy，卡片永远不可见。
-        register(f"/{p}/knowledge/cards", self.api_knowledge_cards, ["GET"], "知识卡列表（可搜索 / 分页）")
-        register(
-            f"/{p}/knowledge/cards/delete",
-            self.api_knowledge_card_delete,
-            ["POST"],
-            "删掉若干张知识卡",
-        )
-        register(f"/{p}/manual", self.api_manual, ["GET"], "她自己的说明书（可编辑）")
-        register(
-            f"/{p}/manual/save",
-            self.api_manual_save,
-            ["POST"],
-            "保存说明书",
-        )
-        register(f"/{p}/plugin-drafts", self.api_plugin_drafts, ["GET"], "她写的插件草稿")
-        register(
-            f"/{p}/plugin-drafts/detail",
-            self.api_plugin_draft_detail,
-            ["GET", "POST"],
-            "看一份草稿的全文",
-        )
-        register(
-            f"/{p}/plugin-drafts/install",
-            self.api_plugin_draft_install,
-            ["POST"],
-            "把一份草稿装进 AstrBot（人来按）",
-        )
-        register(
-            f"/{p}/plugin-drafts/delete",
-            self.api_plugin_draft_delete,
-            ["POST"],
-            "删掉一份草稿",
-        )
-        register(f"/{p}/world/change/preview", self.api_world_change_preview, ["POST"], "预览世界扩建")
-        register(f"/{p}/world/change/apply", self.api_world_change_apply, ["POST"], "应用世界扩建")
-        register(f"/{p}/growth/backup", self.api_growth_backup, ["POST"], "备份数据库与成长资产")
-        register(f"/{p}/growth/verify", self.api_growth_verify, ["GET"], "恢复演练：校验快照")
-        # 注意：配置改动历史占用了 /history（还有 /history/item 等子路径），
-        # 数值历史必须另起一条路径，否则两条会互相顶掉。
-        register(f"/{p}/state/history", self.api_state_history, ["GET"], "数值历史")
-        register(f"/{p}/defaults", self.api_defaults, ["GET"], "内置默认文案")
-        register(f"/{p}/backup", self.api_backup, ["POST"], "备份配置")
-        register(f"/{p}/presets", self.api_presets, ["GET"], "预设列表")
-        register(f"/{p}/presets/save", self.api_preset_save, ["POST"], "把当前配置存成预设")
-        register(f"/{p}/presets/new-default", self.api_preset_new_default, ["POST"], "用内置默认世界新建预设")
-        register(f"/{p}/presets/apply", self.api_preset_apply, ["POST"], "应用预设")
-        register(f"/{p}/presets/delete", self.api_preset_delete, ["POST"], "删除预设")
-        register(f"/{p}/presets/rename", self.api_preset_rename, ["POST"], "重命名预设")
-        register(f"/{p}/presets/json", self.api_preset_json, ["GET", "POST"], "读写预设 JSON")
-        register(f"/{p}/history", self.api_history, ["GET"], "配置改动历史")
-        register(f"/{p}/history/item", self.api_history_item, ["GET"], "看一条历史")
-        register(f"/{p}/history/restore", self.api_history_restore, ["POST"], "恢复到这个版本")
-        register(f"/{p}/history/delete", self.api_history_delete, ["POST"], "删除一条历史")
-        register(f"/{p}/history/clear", self.api_history_clear, ["POST"], "清空历史")
-        register(f"/{p}/events", self.api_events, ["GET"], "事件线索与能力值")
-        register(f"/{p}/persona-brief", self.api_persona_brief, ["GET", "POST"], "简易人设")
-        register(f"/{p}/voice-samples", self.api_voice_samples, ["GET"], "声音样例")
-        register(
-            f"/{p}/voice-samples/generate",
-            self.api_voice_samples_generate,
-            ["POST"],
-            "生成声音样例候选",
-        )
-        register(
-            f"/{p}/voice-samples/from-chat",
-            self.api_voice_samples_from_chat,
-            ["POST"],
-            "从近期聊天里挑样例候选",
-        )
-        register(
-            f"/{p}/voice-samples/save",
-            self.api_voice_samples_save,
-            ["POST"],
-            "保存挑中的声音样例",
-        )
-        register(f"/{p}/persona/review", self.api_persona_review, ["POST"], "体检人设")
-        register(
-            f"/{p}/persona/apply", self.api_persona_apply, ["POST"], "应用挑中的改动"
-        )
-        register(
-            f"/{p}/eval-script", self.api_eval_script, ["POST"], "生成测评剧本"
-        )
-        register(f"/{p}/eval-run", self.api_eval_run, ["POST"], "跑测评（并发）")
-        register(f"/{p}/persona-source", self.api_persona_source, ["GET"], "读 AstrBot 当前给这个会话的人设")
-        register(f"/{p}/profile/people", self.api_profile_people, ["GET"], "通讯录：认识的人")
-        register(f"/{p}/avatars", self.api_avatars, ["POST"], "QQ 头像（通讯录用）")
-        register(f"/{p}/profile/person", self.api_profile_person, ["GET", "POST"], "通讯录：一个人的画像")
-        register(f"/{p}/profile/fact", self.api_profile_fact, ["POST"], "通讯录：改事实")
-        register(f"/{p}/profile/bond", self.api_profile_bond, ["POST"], "通讯录：改关系")
-        register(f"/{p}/profile/affinity", self.api_profile_affinity, ["POST"], "通讯录：改好感度")
-        register(
-            f"/{p}/profile/grudge",
-            self.api_profile_grudge,
-            ["POST"],
-            "通讯录：她记着的一笔账",
-        )
-        register(f"/{p}/profile/forget", self.api_profile_forget, ["POST"], "通讯录：忘掉一个人")
-        register(
-            f"/{p}/profile/forget-all",
-            self.api_profile_forget_all,
-            ["POST"],
-            "通讯录：清空（忘掉全部）",
-        )
-        register(f"/{p}/profile/consolidate", self.api_profile_consolidate, ["POST"], "立刻整理一次（记忆 + 画像）")
-        register(f"/{p}/extensions", self.api_extensions, ["GET", "POST"], "扩展包：设置与数据")
-        register(f"/{p}/topics", self.api_topics, ["GET"], "谈资列表")
-        register(f"/{p}/topics/item", self.api_topic_detail, ["GET"], "一条谈资")
-        register(f"/{p}/topics/create", self.api_topic_create, ["POST"], "手工加一条谈资")
-        register(f"/{p}/topics/update", self.api_topic_update, ["POST"], "改一条谈资")
-        register(f"/{p}/topics/delete", self.api_topic_delete, ["POST"], "删一条谈资（软删）")
-        register(f"/{p}/topics/shares", self.api_topic_shares, ["GET"], "这条谈资说过没有")
-        register(f"/{p}/topics/recall", self.api_topic_recall, ["GET"], "最近几次谈资召回")
-        register(f"/{p}/experience", self.api_experience, ["GET"], "一条来源事件的原始记录")
-        register(f"/{p}/media", self.api_media, ["GET"], "本机图片资产库存")
-        register(f"/{p}/media/gc", self.api_media_gc, ["POST"], "清理图片资产（可先预览）")
-        # 存储自检（用户 2026-10-24）：后端一直有 storage_health，但页面上看不到磁盘。
-        register(f"/{p}/storage", self.api_storage, ["GET"], "存储自检：磁盘 / 库文件 / 快照 / 回收")
-        register(
-            f"/{p}/storage/maintenance",
-            self.api_storage_maintenance,
-            ["POST"],
-            "立刻跑一次存储维护（不吃每日节流）",
-        )
-        # M1 包：表情包收藏的管理页（读多写少；写总开关不在这里，走 /config/world）
-        register(f"/{p}/meme/list", self.api_meme_list, ["GET"], "表情包收藏列表")
-        register(f"/{p}/meme/detail", self.api_meme_detail, ["GET"], "一条表情包收藏的详情")
-        register(f"/{p}/meme/preview", self.api_meme_preview, ["GET"], "表情包缩略图（首帧）")
-        register(f"/{p}/meme/edit", self.api_meme_edit, ["POST"], "改一条收藏的语义与备注")
-        register(f"/{p}/meme/describe", self.api_meme_describe, ["POST"], "给没写描述的收藏批量补一句")
-        register(f"/{p}/meme/toggle", self.api_meme_toggle, ["POST"], "禁用 / 启用一条收藏")
-        register(f"/{p}/meme/delete", self.api_meme_delete, ["POST"], "删收藏记录（可只删记录）")
-        register(f"/{p}/meme/cleanup", self.api_meme_cleanup, ["POST"], "清理过期展示记录与孤儿资产")
-        register(f"/{p}/meme/backfill", self.api_meme_backfill, ["POST"], "补齐图片的宽高与帧数（默认预览）")
-        register(f"/{p}/meme/upload", self.api_meme_upload, ["POST"], "用户主动上传一张表情包")
-        register(f"/{p}/meme/import", self.api_meme_import, ["POST"], "把一个目录里的图片整批收进收藏")
-        register(f"/{p}/meme/export", self.api_meme_export, ["GET"], "把选中的表情包导出成压缩包")
-        register(f"/{p}/meme/import-pack", self.api_meme_import_pack, ["POST"], "把导出的压缩包导回来")
-        register(f"/{p}/meme/export/packs", self.api_meme_export_packs, ["GET"], "列出 data/exports 里现成的压缩包")
-        register(f"/{p}/meme/import-pack/file", self.api_meme_import_pack_file, ["POST"], "从 data/exports 里直接导一个压缩包")
-        # Agent 页：她调用过哪些工具的只读账（只认 tool_receipt），不写库、不新增表
-        register(f"/{p}/agent/runs", self.api_agent_runs, ["GET"], "她调用过哪些工具")
-        # B0/WP4：embedding 只读状态（只有 GET，没有任何写操作，也不回密钥）
-        register(f"/{p}/embedding/providers", self.api_embedding_providers, ["GET"], "可选的向量模型")
-        register(
-            f"/{p}/embedding/provider",
-            self.api_embedding_select,
-            ["POST"],
-            "选一个向量模型（写插件配置并立即重新装配）",
-        )
-        register(f"/{p}/embedding/status", self.api_embedding_status, ["GET"], "语义检索与索引状态")
-        # B1/WP4：两个写操作——清索引、重建索引。前者只清索引队列 + 该 scope 的向量行，
-        # 后者把"缺向量"的老谈资重新入队；两个都绝不动谈资本体与来源事件。
-        register(
-            f"/{p}/embedding/index/clear",
-            self.api_embedding_index_clear,
-            ["POST"],
-            "清空语义索引（不动谈资本体）",
-        )
-        register(
-            f"/{p}/embedding/index/rescan",
-            self.api_embedding_index_rescan,
-            ["POST"],
-            "重建语义索引（把缺向量的老谈资渐进入队）",
-        )
-        register(
-            f"/{p}/embedding/memory/rebuild",
-            self.api_embedding_memory_rebuild,
-            ["POST"],
-            "重建记忆向量缓存（清掉旧空间的向量，并起一次预热）",
-        )
-        register(
-            f"/{p}/embedding/memory/warm",
-            self.api_embedding_memory_warm,
-            ["GET"],
-            "记忆向量预热进度",
-        )
-
-    # ---------------- 谈资（阶段C 页面接口）----------------
+    _register_web_apis = _bind_web_apis
 
     def _topic_error(self, exc: Exception) -> Any:
-        """把谈资层的异常翻成 HTTP：冲突 409、找不到 404、其它 400。"""
-
-        if isinstance(exc, TopicVersionConflict):
-            return error_response(str(exc), status_code=409)
-        if isinstance(exc, TopicNotFound):
-            return error_response(str(exc), status_code=404)
-        if isinstance(exc, ExperienceError):
-            return error_response(str(exc), status_code=400)
-        return error_response(f"谈资操作失败：{exc}")
+        return web_for(self).topics._topic_error(exc)
 
     async def api_topics(self):
-        query = request.query
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = self._scope(query.get("session", ""))
-        limit = _positive_int(query.get("limit"), 20)
-        try:
-            payload = await self.engine.topics_page(
-                session_id=session_id,
-                status=str(query.get("status", "") or ""),
-                source=str(query.get("source", "") or ""),
-                cursor=str(query.get("cursor", "") or ""),
-                limit=limit,
-            )
-        except ExperienceError as exc:
-            return self._topic_error(exc)
-        payload["session"] = session_id
-        return json_response(payload)
+        return await web_for(self).topics.api_topics()
 
     async def api_topic_recall(self):
-        """最近几次谈资召回的轨迹（只读）：编辑器「最近召回」拿它给管理员看。
-
-        读不到、功能关着、还没记录都不算错，一律 ``ok=False`` + HTTP 200，绝不 500。
-        """
-
-        query = request.query
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = self._scope(query.get("session", ""))
-        limit = max(1, min(20, _positive_int(query.get("limit"), 5)))
-        try:
-            if not self.engine.topics_enabled():
-                return json_response({"ok": False, "reason": "谈资功能没开", "session": session_id})
-            if not session_id:
-                return json_response({"ok": False, "reason": "要指定是哪个会话", "session": session_id})
-            stored = await self.db.call("kv_get", f"topic-recall:{session_id}")
-            records = stored.get("records") if isinstance(stored, dict) else None
-            rows = [row for row in records if isinstance(row, dict)][:limit] if isinstance(records, list) else []
-            if not rows:
-                return json_response({"ok": False, "reason": "还没有召回记录", "session": session_id})
-            return json_response({"ok": True, "session": session_id, "records": rows, "count": len(rows)})
-        except Exception as exc:
-            return json_response({"ok": False, "reason": f"读不到召回记录：{exc}", "session": session_id})
+        return await web_for(self).topics.api_topic_recall()
 
     async def api_topic_detail(self):
-        query = request.query
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = self._scope(query.get("session", ""))
-        topic_id = str(query.get("topic", "") or "")
-        if not topic_id:
-            return error_response("要指定是哪一条谈资", status_code=400)
-        try:
-            payload = await self.engine.topic_detail(
-                session_id=session_id, topic_id=topic_id
-            )
-        except (ExperienceError, TopicNotFound, TopicVersionConflict) as exc:
-            return self._topic_error(exc)
-        payload["session"] = session_id
-        return json_response(payload)
+        return await web_for(self).topics.api_topic_detail()
 
     async def api_topic_create(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._scope(payload.get("session", ""))
-        summary = str(payload.get("summary", "") or "").strip()
-        if not summary:
-            return error_response("写点什么再存", status_code=400)
-        details = payload.get("details") if isinstance(payload.get("details"), dict) else {}
-        try:
-            topic = await self.engine.create_manual_topic(
-                session_id=session_id,
-                summary=summary,
-                details=details,
-                importance=_positive_float(payload.get("importance"), 0.0),
-                pinned=bool(payload.get("pinned")),
-            )
-        except (ExperienceError, TopicNotFound, TopicVersionConflict) as exc:
-            return self._topic_error(exc)
-        return json_response({"ok": True, "topic": self.engine.topic_row(topic)})
+        return await web_for(self).topics.api_topic_create()
 
     async def api_topic_update(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._scope(payload.get("session", ""))
-        topic_id = str(payload.get("topic", "") or "")
-        if not topic_id:
-            return error_response("要指定是哪一条谈资", status_code=400)
-        version = _positive_int(payload.get("version"), 0)
-        if version <= 0:
-            # 计划 §7 C6：改/删必须带 version，否则"覆盖别人刚改过的版本"没法防
-            return error_response("要带上这条谈资的版本号（version）", status_code=400)
-        fields: dict[str, Any] = {}
-        if "summary" in payload:
-            fields["summary"] = str(payload.get("summary", "") or "")
-        if isinstance(payload.get("details"), dict):
-            fields["details"] = dict(payload["details"])
-        if "status" in payload:
-            fields["status"] = str(payload.get("status", "") or "")
-        if "pinned" in payload:
-            fields["pinned"] = bool(payload.get("pinned"))
-        if "importance" in payload:
-            fields["importance"] = _positive_float(payload.get("importance"), 0.0)
-        try:
-            topic = await self.engine.update_topic(
-                session_id=session_id,
-                topic_id=topic_id,
-                version=version,
-                **fields,
-            )
-        except (ExperienceError, TopicNotFound, TopicVersionConflict) as exc:
-            return self._topic_error(exc)
-        return json_response({"ok": True, "topic": self.engine.topic_row(topic)})
+        return await web_for(self).topics.api_topic_update()
 
     async def api_topic_delete(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._scope(payload.get("session", ""))
-        topic_id = str(payload.get("topic", "") or "")
-        if not topic_id:
-            return error_response("要指定是哪一条谈资", status_code=400)
-        version = _positive_int(payload.get("version"), 0)
-        if version <= 0:
-            return error_response("要带上这条谈资的版本号（version）", status_code=400)
-        try:
-            topic = await self.engine.delete_topic(
-                session_id=session_id,
-                topic_id=topic_id,
-                version=version,
-            )
-        except (ExperienceError, TopicNotFound, TopicVersionConflict) as exc:
-            return self._topic_error(exc)
-        return json_response({"ok": True, "topic": self.engine.topic_row(topic)})
+        return await web_for(self).topics.api_topic_delete()
 
     async def api_topic_shares(self):
-        query = request.query
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = self._scope(query.get("session", ""))
-        topic_id = str(query.get("topic", "") or "")
-        if not topic_id:
-            return error_response("要指定是哪一条谈资", status_code=400)
-        try:
-            shares = await self.engine.topic_shares(
-                session_id=session_id, topic_id=topic_id
-            )
-        except (ExperienceError, TopicNotFound, TopicVersionConflict) as exc:
-            return self._topic_error(exc)
-        return json_response({"shares": shares})
+        return await web_for(self).topics.api_topic_shares()
 
     async def api_experience(self):
-        query = request.query
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = self._scope(query.get("session", ""))
-        source_id = str(query.get("id", "") or "")
-        if not source_id:
-            return error_response("要指定是哪一条来源", status_code=400)
-        try:
-            payload = await self.engine.experience_detail(
-                session_id=session_id, source_id=source_id
-            )
-        except (ExperienceError, TopicNotFound, TopicVersionConflict) as exc:
-            return self._topic_error(exc)
-        payload["session"] = session_id
-        return json_response(payload)
-
-    # ---------------- 本机图片资产库（阶段B4）----------------
+        return await web_for(self).topics.api_experience()
 
     async def api_media(self):
-        """资产库现状：多少件、占多少、预算多少（编辑器「媒体」一节用）。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        return json_response(self.engine.media_stats())
+        return await web_for(self).state_logs.api_media()
 
     async def api_media_gc(self):
-        """清理资产。默认先给"会删掉什么"（dry_run），带 ``confirm`` 才真删。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        body = await request.json(default={}) or {}
-        if not isinstance(body, dict):
-            body = {}
-        report = self.engine.media_gc(dry_run=not bool(body.get("confirm")))
-        report["ok"] = True
-        return json_response(report)
-
-    # ---------------- 存储自检（用户 2026-10-24：「磁盘到底还剩多少」）----------------
-    #
-    # 后端这一套（core/storage_health.py + engine.storage_report / run_storage_maintenance）
-    # 早就写好了，但只有 `/vw status` 能看到，编辑器里完全没有入口。这两个接口只做
-    # "把它摊开成 JSON"：**口径与 `/vw status` 完全一致**（同一个 storage_report、同一套
-    # 阈值），不在这里另算一份，否则两处数字对不上又没人说得清哪个对。
-    #
-    # 一律 HTTP 200：失败用 ``{"ok": False, "error": "中文原因"}``，前端不用看状态码。
+        return await web_for(self).state_logs.api_media_gc()
 
     _STORAGE_MIB = 1024 * 1024
 
     def _storage_payload(self) -> dict[str, Any]:
-        """跑一次自检并压成前端能直接用的 JSON（读不到的部分给 ``null``，不抛）。"""
-
-        engine = self.engine
-        report = engine.storage_report(force=True)
-        min_free, max_data, _top_files = engine._storage_limits()
-        free_bytes = report.free_bytes
-        data_bytes = int(report.total_bytes or 0)
-        failure = getattr(engine, "last_write_error", None)
-
-        try:
-            raw = getattr(self.db, "raw", None)
-            freelist = raw.freelist_snapshot() if raw is not None else {}
-            freelist_pages = int(freelist.get("freelist") or 0)
-        except Exception:  # noqa: BLE001 - 量不到就给 0，不能让整份报告失败
-            freelist_pages = 0
-        try:
-            vacuum_last = dict(getattr(engine, "_vacuum_last", None) or {})
-        except (TypeError, ValueError):
-            vacuum_last = {}
-
-        records = list(engine._snapshot_cleanup_log().records)
-        latest = records[0] if records else None
-        maintained_at = float(getattr(engine, "_storage_maintain_at", 0.0) or 0.0)
-        vacuum_at = float(vacuum_last.get("at") or 0.0)
-
-        return {
-            "ok": True,
-            "free_bytes": free_bytes,
-            "free_mb": None if free_bytes is None else round(free_bytes / self._STORAGE_MIB, 1),
-            "data_bytes": data_bytes,
-            "data_mb": round(data_bytes / self._STORAGE_MIB, 1),
-            "db_bytes": int(report.db_bytes or 0),
-            "wal_bytes": int(report.wal_bytes or 0),
-            "shm_bytes": int(report.shm_bytes or 0),
-            "top_files": [
-                {"name": os.path.basename(str(item.path)), "bytes": int(item.size or 0)}
-                for item in report.top_files
-            ],
-            "last_write_error": None if failure is None else str(getattr(failure, "error", "") or ""),
-            "last_write_error_at": (
-                None if failure is None else float(getattr(failure, "at", 0.0) or 0.0)
-            ),
-            "last_maintenance_at": maintained_at or None,
-            "snapshot": {
-                "deleted": int(getattr(latest, "deleted", 0) or 0),
-                "freed_bytes": int(getattr(latest, "freed_bytes", 0) or 0),
-                "keep": int(engine.snapshot_cleanup_keep()),
-                "last_at": None if latest is None else float(getattr(latest, "at", 0.0) or 0.0),
-            },
-            "low_space": bool(
-                report.low_space(min_free_bytes=min_free, max_data_bytes=max_data)
-            ),
-            "over_limit": bool(max_data > 0 and data_bytes > max_data),
-            "vacuum": {
-                "enabled": bool(engine.vacuum_enabled()),
-                "mode": engine.vacuum_mode(),
-                "freelist_pages": freelist_pages,
-                "last_run_at": vacuum_at or None,
-            },
-            "report_lines": [str(line) for line in engine.storage_status_lines()],
-        }
+        return web_for(self).state_logs._storage_payload()
 
     async def api_storage(self):
-        """存储自检（只读）：磁盘可用 / 数据目录 / 库文件 / TOP N / 旧快照 / 空闲页。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        try:
-            payload = await asyncio.to_thread(self._storage_payload)
-        except Exception as exc:  # noqa: BLE001 - 自检坏了也必须 200，前端好处理
-            return json_response({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-        return json_response(payload)
+        return await web_for(self).state_logs.api_storage()
 
     async def api_storage_maintenance(self):
-        """立刻跑一次存储维护（``force``：用户手动点的，同一天也要真跑）。"""
-
-        body = await request.json(default={}) or {}
-        if not isinstance(body, dict):
-            body = {}
-        guard = self._guard(body)
-        if guard is not None:
-            return guard
-        try:
-            removed = await self.engine.run_storage_maintenance(force=True)
-        except Exception as exc:  # noqa: BLE001 - 维护失败是"这次没清"，不是 500
-            return json_response({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-        try:
-            payload = await asyncio.to_thread(self._storage_payload)
-        except Exception as exc:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-        payload["removed"] = {
-            str(key): int(value or 0) for key, value in (removed or {}).items()
-        }
-        return json_response(payload)
-
-    # ---------------- 表情包收藏的管理页（阶段M1）----------------
-    #
-    # 这一节只做"看"与"整理"：总开关（``world.meme.enabled``）的写入走已有的
-    # ``/config/world``，不在这里再开一个开关接口。所有接口一律 HTTP 200，
-    # 失败用 ``{"ok": False, "reason": "中文原因"}``，绝不 500。
+        return await web_for(self).state_logs.api_storage_maintenance()
 
     def _meme_store(self) -> Any:
-        """收藏记录层（懒建；世界配置换了就换一份快照）。
-
-        这里交出去的是**同步库** ``self.db.raw``：``MemeStore`` 的接口是同步的
-        （它同时被 M2 的回复路径复用，不适合改成 async），而运行时 ``self.db``
-        是 ``AsyncDatabase`` —— 那上面只有 ``call/run/transaction/raw``，把它
-        直接交过去，``entry_views`` 这类调用在真机上一律 ``AttributeError``
-        （单元测试里手工构造的是同步 ``Database``，所以看不出这个错）。
-        处理器里每一次碰库都统一用 ``asyncio.to_thread`` 挪出事件循环。
-        """
-
-        store = getattr(self, "_meme_store_cache", None)
-        world = getattr(self.engine, "world", None)
-        if store is None or getattr(self, "_meme_store_world", None) is not world:
-            store = MemeStore(
-                self.db.raw, world=world, media_store=self.engine.media_store()
-            )
-            self._meme_store_cache = store
-            self._meme_store_world = world
-        return store
+        return web_for(self).meme._meme_store()
 
     def _meme_thumb_cache(self) -> Any:
-        """缩略图缓存（``{(media_id, 像素): (bytes, mime)}``，LRU，按实例存一份）。"""
-
-        cache = getattr(self, "_meme_thumbs", None)
-        if cache is None:
-            from collections import OrderedDict  # noqa: PLC0415
-
-            cache = OrderedDict()
-            self._meme_thumbs = cache
-        return cache
+        return web_for(self).meme._meme_thumb_cache()
 
     def _meme_error(self, exc: BaseException, what: str = "表情包操作失败") -> Any:
-        return json_response({"ok": False, "reason": f"{what}：{exc}"})
+        return web_for(self).meme._meme_error(exc, what)
 
     @staticmethod
     def _meme_size_text(value: Any) -> str:
-        """字节数 → 人话（页面提示用；后端没有现成的，这里只写一份）。"""
-
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            number = 0.0
-        for unit in ("B", "KB", "MB", "GB"):
-            if number < 1024 or unit == "GB":
-                if unit == "B":
-                    return f"{int(number)} B"
-                return f"{number:.1f} {unit}"
-            number /= 1024.0
-        return f"{number:.1f} GB"
+        return web_for(None).meme._meme_size_text(value)
 
     @staticmethod
     def _meme_edit_fields(body: Any) -> tuple[dict[str, Any], Any]:
-        """挑出允许编辑的字段（白名单，不认 ``__class__`` 这类花招）。"""
-
-        from .core.db import MEME_ENTRY_EDITABLE_COLUMNS
-
-        allowed = set(MEME_ENTRY_EDITABLE_COLUMNS)
-        fields: dict[str, Any] = {}
-        for key, value in (body or {}).items():
-            name = str(key)
-            if name not in allowed:
-                continue
-            if name == "pinned":
-                fields[name] = bool(value)
-            elif name == "preference":
-                try:
-                    fields[name] = max(0.0, min(100.0, float(value)))
-                except (TypeError, ValueError):
-                    return {}, error_response("偏好得是数字", status_code=400)
-            else:
-                fields[name] = str(value if value is not None else "")
-        if not fields:
-            return {}, error_response("没有要修改的字段", status_code=400)
-        return fields, None
+        return web_for(None).meme._meme_edit_fields(body)
 
     def _meme_export_dir(self) -> Path:
-        """导出目录：``<插件数据目录>/exports``（没有就顺手建上）。"""
-
-        root = Path(str(self.store.data_dir)) / _meme_pack.EXPORTS_DIR
-        root.mkdir(parents=True, exist_ok=True)
-        return root
+        return web_for(self).meme._meme_export_dir()
 
     async def _meme_export_payload(self, wanted: set[str]) -> dict[str, Any]:
-        """把选中的收藏打成压缩包，返回给页面的载荷（不含 Response）。
-
-        包落在 ``<插件数据目录>/exports/`` 下（用户 m07533：与其搬几十 MB 的
-        base64 过页面桥，不如让用户直接去宿主里取）。这里只回文件名、大小与路径，
-        外加一句"写到哪儿了"，页面照抄给用户。
-        """
-
-        # 以前只取最近 500 条：收藏多了以后"全部导出"其实只导了最近 500 张
-        # （用户 m19069 问上限）。现在一页页翻到底（最多 5000 条兜底内存）。
-        views: list[dict[str, Any]] = []
-        offset = 0
-        while offset < MEME_EXPORT_SCAN_CAP:
-            page = await asyncio.to_thread(
-                self._meme_store().entry_views,
-                limit=MEME_DESCRIBE_SCAN_PAGE,
-                offset=offset,
-                include_deleted=False,
-            )
-            if not page:
-                break
-            views.extend(page)
-            if len(page) < MEME_DESCRIBE_SCAN_PAGE:
-                break
-            offset += MEME_DESCRIBE_SCAN_PAGE
-        if wanted:
-            matched = [
-                item for item in views if str(item.get("entry_id") or "") in wanted
-            ]
-            # 选中的 id 一条都不在库里：页面上的勾选集过期了（删掉的那条还留着）。
-            # 这跟"图不在本机"是两回事，得分开说，不然用户去翻资产库白找一趟。
-            if not matched:
-                return {"ok": False, "reason": "选中的这几条已经不在库里了"}
-            views = matched
-        rows: list[dict[str, Any]] = []
-        for view in views:
-            if str(view.get("state") or "") != STATE_ENABLED:
-                continue
-            media_id = str(view.get("media_id") or "")
-            source = self.engine.media_file_source(media_id) if media_id else ""
-            if not source or not os.path.isfile(source):
-                continue
-            try:
-                with open(source, "rb") as handle:
-                    data = handle.read()
-            except OSError:
-                continue
-            if data:
-                rows.append({**dict(view), "data": data})
-        if not rows:
-            # 「一条都没收藏」和「有收藏但文件都不在盘」要分开说。原先两种情况共用
-            # 一句"图都不在本机了"，真机上库里明明有图、文件也在盘时也这么提示，
-            # 用户只能一头雾水（这条就是被那个提示带偏的）。
-            if views:
-                return {"ok": False, "reason": "表情包的文件都不在本机了"}
-            return {"ok": False, "reason": "还没有收藏过表情包"}
-        filename, blob, count = await asyncio.to_thread(_meme_pack.pack, rows)
-        target = await asyncio.to_thread(
-            _meme_pack.write_pack, self._meme_export_dir(), blob, filename
-        )
-        return {
-            "ok": True,
-            "filename": target.name,
-            "count": count,
-            "size": len(blob),
-            # 相对插件数据目录的路径（页面直接显示这个，用户在宿主里找得到）
-            "relative": f"{_meme_pack.EXPORTS_DIR}/{target.name}",
-            "path": str(target),
-        }
+        return await web_for(self).meme._meme_export_payload(wanted)
 
     async def api_meme_export(self):
-        """把选中的收藏（没选就是全部）打成一个压缩包：图片 + 描述 json。
-
-        用户 m14731：想选几张导出来分享给别人，别人能直接导回去。压缩包里
-        ``manifest.json`` 带名字/描述/用法/校验和，图片按内容哈希命名，不会互相覆盖。
-        返回 base64（而不是二进制流）：前端下载和"存到工作区再传给别人"共用一份 JSON。
-        用户 m07533：包直接写到 ``<插件数据目录>/exports/`` 下，页面只回路径，
-        不再把 base64 搬过桥（几十 MB 的响应会把那条桥弄断）。
-        """
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        wanted = {
-            item.strip()
-            for item in str(request.query.get("ids", "") or "").split(",")
-            if item.strip()
-        }
-        try:
-            payload = await self._meme_export_payload(wanted)
-        except Exception as exc:  # noqa: BLE001
-            # 以前这里直接冒泡成 500，页面只拿到一句「Internal Server Error」，
-            # 用户看到的永远是"导出失败"而不知道为什么。现在把原因带回去。
-            return json_response(
-                {"ok": False, "reason": f"导出失败：{type(exc).__name__}: {exc}"}
-            )
-        return json_response(payload)
+        return await web_for(self).meme.api_meme_export()
 
     def _meme_exports_dir(self) -> "Path":
-        """``<data>/exports/``：导出的压缩包落在这里，导入也先从这儿找。"""
-
-        return Path(self.store.data_dir) / _meme_pack.EXPORTS_DIR
+        return web_for(self).meme._meme_exports_dir()
 
     async def api_meme_export_packs(self):
-        """列出 ``data/exports/`` 里现成的压缩包（用户 m07774：导入别再走页面桥）。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        try:
-            root = self._meme_exports_dir()
-            packs = await asyncio.to_thread(_meme_pack.list_packs, root)
-        except Exception as exc:  # noqa: BLE001
-            return self._meme_error(exc, "读不出导出目录")
-        return json_response(
-            {
-                "ok": True,
-                "relative": _meme_pack.EXPORTS_DIR,
-                "packs": packs,
-            }
-        )
+        return await web_for(self).meme.api_meme_export_packs()
 
     async def api_meme_import_pack_file(self):
-        """从 ``data/exports/`` 里直接读一个压缩包导进来。
-
-        客户端只传文件名：几十 MB 的包不再是 base64 过页面桥，读盘最稳。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        if not isinstance(payload, dict):
-            payload = {}
-        name = str(payload.get("name") or "").strip()
-        on_conflict = "skip" if str(payload.get("on_conflict") or "") == "skip" else "rename"
-        try:
-            path = _meme_pack.resolve_pack(self._meme_exports_dir(), name)
-        except ValueError as exc:
-            return json_response({"ok": False, "reason": str(exc)})
-        try:
-            blob = await asyncio.to_thread(path.read_bytes)
-        except OSError as exc:
-            return self._meme_error(exc, "读不出这个压缩包")
-        return await self._meme_import_blob(blob, on_conflict)
+        return await web_for(self).meme.api_meme_import_pack_file()
 
     async def _meme_import_blob(self, blob: bytes, on_conflict: str):
-        """导入一个压缩包的字节（文件选择与导出目录列表共用这一条路）。"""
+        return await web_for(self).meme._meme_import_blob(blob, on_conflict)
 
-        try:
-            manifest, files = await asyncio.to_thread(_meme_pack.unpack, blob)
-        except Exception as exc:  # noqa: BLE001
-            text = str(exc or "")
-            # 截断的包最常见：浏览器下载/页面桥半路断了，zip 的目录就读不出来
-            if "BadZipFile" in type(exc).__name__ or "not a zip" in text.lower() or "central directory" in text.lower():
-                return json_response(
-                    {
-                        "ok": False,
-                        "reason": "压缩包不完整（多半是下载或传输时被截断了）：重新导出一次，"
-                        "或者把 data/exports 里的那个包直接拿过来导",
-                    }
-                )
-            return json_response({"ok": False, "reason": f"这个压缩包不认识：{exc}"})
-        return await self._meme_import_entries(manifest, files, on_conflict)
-
-    async def _meme_import_entries(
-        self, manifest: dict, files: dict, on_conflict: str = "rename"
-    ):
-        """把解出来的清单一条条收进收藏（用户 m08043：导入成功必须给出结果）。
-
-        之前这条成功路径**整个漏了**——函数在 `try` 之后直接结束，正常包会返回
-        `None`，页面拿到的就是 `data is null`（用户反复看到的
-        `can't access property "ok", data is null`），只有坏包才有 JSON。
-        """
-
-        rows = [item for item in (manifest or {}).get("entries") or [] if isinstance(item, dict)]
-        if not rows:
-            return json_response({"ok": False, "reason": "这个包里没有收藏记录（manifest 是空的）"})
-        store = self._meme_store()
-        media = self.engine.media_store()
-        now = time.time()
-        imported = 0
-        duplicates = 0
-        missing: list[str] = []
-        failed: list[str] = []
-        for index, row in enumerate(rows):
-            path = str(row.get("file") or "").strip()
-            blob = files.get(path)
-            if not blob:
-                missing.append(path or f"第 {index + 1} 条")
-                continue
-            name = " ".join(str(row.get("name") or "").split())[:40] or "导入的表情"
-            try:
-                encoded = base64.b64encode(blob).decode("ascii")
-                media_id = await self.engine.cache_media(f"base64://{encoded}")
-                if not media_id:
-                    failed.append(name)
-                    continue
-                result = await asyncio.to_thread(
-                    store.collect_image,
-                    media_id=media_id,
-                    scope_id="*",
-                    name=name,
-                    meaning=str(row.get("meaning") or ""),
-                    use_when=str(row.get("use_when") or ""),
-                    avoid_when=str(row.get("avoid_when") or ""),
-                    personal_note=str(row.get("note") or ""),
-                    source={
-                        "origin": "pack",
-                        "origin_kind": "import",
-                        "occurred_at": now,
-                    },
-                    asset=asset_facts(media, media_id),
-                    now=now,
-                )
-            except Exception:  # noqa: BLE001 - 单条坏了不该让整包失败
-                failed.append(name)
-                continue
-            if result.get("created"):
-                imported += 1
-            elif result.get("ok"):
-                duplicates += 1
-            else:
-                failed.append(name)
-        data: dict[str, Any] = {
-            "ok": True,
-            "imported": imported,
-            "duplicates": duplicates,
-            "missing": missing[:20],
-            "failed": failed[:20],
-            "total": len(rows),
-        }
-        parts = [f"导入 {imported} 张"]
-        if duplicates:
-            parts.append(f"{duplicates} 张之前就有")
-        if missing:
-            parts.append(f"{len(missing)} 张包内缺图")
-        if failed:
-            parts.append(f"{len(failed)} 张没导进来")
-        data["note"] = "，".join(parts)
-        return json_response(data)
+    async def _meme_import_entries(self, manifest: dict, files: dict, on_conflict: str = "rename"):
+        return await web_for(self).meme._meme_import_entries(manifest, files, on_conflict)
 
     async def api_meme_import_pack(self):
-        """把导出的压缩包收回来（用户 m14731：要考虑同名和冲突）。
-
-        冲突处理：同一张图（内容哈希一样）已在库里 → 跳过；名字撞了 → 改成
-        「名字（2）」，除非 ``on_conflict`` 写 ``skip``。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        if not isinstance(payload, dict):
-            payload = {}
-        data = str(payload.get("data") or "").strip()
-        if not data:
-            return error_response("要选一个导出的压缩包", status_code=400)
-        on_conflict = "skip" if str(payload.get("on_conflict") or "") == "skip" else "rename"
-        try:
-            blob = base64.b64decode(data.split(",")[-1])
-        except Exception:  # noqa: BLE001
-            return error_response("压缩包读不出来（不是有效的 base64）", status_code=400)
-        return await self._meme_import_blob(blob, on_conflict)
+        return await web_for(self).meme.api_meme_import_pack()
 
     async def api_meme_list(self):
-        """收藏列表 + 顶部统计（总开关关着也照常给，页面要能看与清理）。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        query = request.query
-        status = str(query.get("status", "") or "").strip()
-        scope_id = str(query.get("scope", "") or "").strip()
-        try:
-            store = self._meme_store()
-            # 一页 30 条（用户 m18846/m18961）：页面上「加载更多」翻下一页，
-            # 不再一次把 200 条塞给浏览器。上限仍按 200 兜住。
-            limit = min(200, _positive_int(query.get("limit"), 30))
-            # 翻页的 offset 允许是 0（``_positive_int`` 会把 0 当垃圾），所以单独收。
-            try:
-                offset = max(0, int(str(query.get("offset") or "0").strip() or "0"))
-            except (TypeError, ValueError):
-                offset = 0
-            # 排序（用户 m21273）：按收藏时间 / 已用次数，正序倒序都能切；默认收藏时间倒序。
-            order = str(query.get("order", "") or "").strip().lower()
-            if order not in ("collected", "used", "updated"):
-                order = "collected"
-            desc_raw = str(query.get("desc", "") or "").strip().lower()
-            desc = desc_raw not in ("0", "false", "asc", "no")
-            rows = await asyncio.to_thread(
-                store.entry_views,
-                scope_id=scope_id or None,
-                status=status or None,
-                include_deleted=True,
-                limit=limit,
-                offset=offset,
-                order=order,
-                desc=desc,
-            )
-            summary = await asyncio.to_thread(store.summary, scope_id=scope_id or None)
-        except Exception as exc:  # noqa: BLE001 - 统一翻成中文原因
-            return self._meme_error(exc, "读不到表情包收藏")
-        try:
-            total = int((summary or {}).get("count") or 0)
-        except (TypeError, ValueError):
-            total = 0
-        payload = {
-            "ok": True,
-            "enabled": bool(store.settings.enabled),
-            "global_reason": (
-                "总开关关着，聊天里不会出现表情包动作。"
-                if not store.settings.enabled
-                else "总开关开着，表情包动作可用。"
-            ),
-            "count": len(rows),
-            # 分页信息（用户 m18961）：页面按 offset+limit 一页一页往上翻
-            "limit": limit,
-            "offset": offset,
-            "order": order,
-            "desc": desc,
-            "total": total or len(rows),
-            "has_more": bool(total and offset + len(rows) < total),
-            "entries": rows,
-            "summary": summary,
-            "settings": store.settings.values,
-            "settings_sources": dict(store.settings.sources),
-        }
-        return json_response(payload)
+        return await web_for(self).meme.api_meme_list()
 
     async def api_meme_detail(self):
-        """一条收藏的完整样子（语义、来源、变体、最近用法、可用状态）。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        entry_id = str(request.query.get("id", "") or "").strip()
-        if not entry_id:
-            return json_response({"ok": False, "reason": "要给一个收藏编号"})
-        try:
-            store = self._meme_store()
-            view = await asyncio.to_thread(store.entry_view, entry_id)
-            if view is None:
-                return json_response(
-                    {"ok": False, "reason": f"没有这个收藏：{entry_id}", "id": entry_id}
-                )
-            view["ok"] = True
-            view["id"] = entry_id
-            # 编号用行里存的那个（``format_meme_id`` 收的是序号，不是编号字符串）。
-            view["display_id"] = str(
-                (view.get("entry") or {}).get("entry_id") or entry_id
-            )
-        except Exception as exc:  # noqa: BLE001
-            return self._meme_error(exc, "读不到这条收藏")
-        return json_response(view)
+        return await web_for(self).meme.api_meme_detail()
 
     async def api_meme_preview(self):
-        """缩略图：给管理页卡片直接显示用。
-
-        用户裁定（m20「图片不要我点击查看了才能显示」）：卡片要**一进来就有图**。
-        所以这里优先用 Pillow（AstrBot 自带，见 requirements.txt）把图缩到
-        :data:`MEME_THUMB_MAX_PX` 以内再给 data URL —— 一张 1.7MB 的截图缩完只剩
-        几十 KB，一次列二十几张也不卡。GIF 取第一帧（帧动画是 M5 的事）。
-
-        Pillow 不在 / 图片解不开（少见格式、坏文件）时退回老口径：原图字节 +
-        ``max_candidate_preview_bytes`` 上限；超限就明确说"太大不显示"，不编内容。
-        """
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        media_id = str(request.query.get("media", "") or "").strip()
-        if not looks_like_media_id(media_id):
-            return json_response({"ok": False, "reason": "图片身份不合法"})
-        try:
-            store = self._meme_store()
-            media = self.engine.media_store()
-            data = await asyncio.to_thread(media.open_bytes, media_id)
-            if not data:
-                return json_response(
-                    {"ok": False, "reason": "底层图片文件不见了", "missing": True}
-                )
-            raw = len(data)
-            mime = "image/png"
-            asset = await asyncio.to_thread(media.asset, media_id)
-            if asset is not None and getattr(asset, "mime", ""):
-                mime = str(asset.mime)
-            # ① 先试缩略图（同样的 media_id 只缩一次，缓存在内存里）
-            thumb = await asyncio.to_thread(
-                self._meme_thumb_bytes, media_id, data, int(self._meme_thumb_px())
-            )
-            if thumb is not None:
-                thumb_data, thumb_mime = thumb
-                return json_response(
-                    {
-                        "ok": True,
-                        "media_id": media_id,
-                        "mime": thumb_mime,
-                        "size_bytes": raw,
-                        "bytes": len(thumb_data),
-                        "first_frame_only": mime == "image/gif",
-                        "thumbnail": True,
-                        "data_url": f"data:{thumb_mime};base64,{base64.b64encode(thumb_data).decode('ascii')}",
-                    }
-                )
-            # ② 缩不了就按老口径：原图字节（受 preview 上限约束）
-            cap = int(store.settings.max_candidate_preview_bytes or 0)
-            if cap > 0 and raw > cap:
-                return json_response(
-                    {
-                        "ok": False,
-                        "reason": (
-                            "这张图太大，页面里先不显示"
-                            f"（{self._meme_size_text(raw)}）"
-                        ),
-                        "too_large": True,
-                        "size_bytes": raw,
-                    }
-                )
-            first_frame = False
-            if mime == "image/gif":
-                cut = _gif_first_frame(data)
-                if cut is not None:
-                    data = cut
-                    first_frame = True
-            return json_response(
-                {
-                    "ok": True,
-                    "media_id": media_id,
-                    "mime": mime,
-                    "size_bytes": raw,
-                    "bytes": len(data),
-                    "first_frame_only": first_frame,
-                    "thumbnail": False,
-                    "data_url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}",
-                }
-            )
-        except Exception as exc:  # noqa: BLE001
-            return self._meme_error(exc, "取不到这张图")
+        return await web_for(self).meme.api_meme_preview()
 
     def _meme_thumb_px(self) -> int:
-        """缩略图长边像素上限（常量，不给用户配：配错了卡片就糊或白占流量）。"""
-
-        return MEME_THUMB_MAX_PX
+        return web_for(self).meme._meme_thumb_px()
 
     def _meme_thumb_bytes(self, media_id: str, data: bytes, max_px: int) -> Any:
-        """把原图缩成长边 ``max_px`` 的缩略图（内存缓存；缩不了返回 ``None``）。
-
-        Pillow 是 AstrBot 自带依赖（本插件 requirements.txt 明说不额外装包），
-        但**仍按可选处理**：import 不到、或者是 Pillow 解不开的格式，就返回 ``None``
-        让调用方退回"原图字节"那条路，绝不让管理页因为一张怪图整页报错。
-        """
-
-        key = (str(media_id), int(max_px))
-        cache = self._meme_thumb_cache()
-        hit = cache.get(key)
-        if hit is not None:
-            cache.move_to_end(key)
-            return hit
-        try:
-            from io import BytesIO  # noqa: PLC0415
-
-            from PIL import Image  # noqa: PLC0415
-        except Exception:
-            return None
-        try:
-            with Image.open(BytesIO(data)) as image:
-                image.seek(0)  # GIF 只取第一帧
-                frame = image.convert("RGBA" if image.mode in ("P", "LA") else "RGB")
-                frame.thumbnail((int(max_px), int(max_px)))
-                buffer = BytesIO()
-                if frame.mode == "RGBA":
-                    frame.save(buffer, format="PNG", optimize=True)
-                    out_mime = "image/png"
-                else:
-                    frame.save(buffer, format="JPEG", quality=82, optimize=True)
-                    out_mime = "image/jpeg"
-        except Exception:
-            return None
-        result = (buffer.getvalue(), out_mime)
-        cache[key] = result
-        # 缓存别无限长：管理页一次最多也就看几十张
-        while len(cache) > MEME_THUMB_CACHE:
-            cache.popitem(last=False)
-        return result
+        return web_for(self).meme._meme_thumb_bytes(media_id, data, max_px)
 
     async def api_meme_describe(self):
-        """给缺「含义 / 什么时候用 / 什么时候不用」的收藏补上（多模态模型看图写）。
-
-        上传接口只写文件名，``meaning``/``use_when``/``avoid_when`` 都是空的；而关键词
-        检索、语义索引全靠这几个字段——没描述的表情包等于占了库位却检索不到（用户
-        m01267 第 1 条：不可能手工挨个填）。点一下按钮，把这几条按批交给图片转述模型，
-        一次写三栏（用户 m18616：只写含义、两栏用途是空的）。
-
-        ``confirm`` 为真才真的调模型（先给一份预览，避免一次点了八十张）。
-        看图走 :meth:`AstrBotVision.describe_meme_fields`：它跟聊天转述**不是**同一条
-        管道——那条会把结果压成单行 200 字，三栏到那儿就被揉成一团了。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        if not isinstance(payload, dict):
-            payload = {}
-        # 批量补描述是后台任务：页面只轮询进度/停一次（用户 m18541：一百多张不能一次只跑 12 张）。
-        if payload.get("status") is True:
-            return json_response(
-                {"ok": True, "job": self._meme_describe_job_view(self._meme_describe_job())}
-            )
-        if payload.get("stop") is True:
-            job = self._meme_describe_job()
-            if job is not None and job.get("status") == "running":
-                job["status"] = "cancelling"
-            return json_response(
-                {"ok": True, "job": self._meme_describe_job_view(job)}
-            )
-        raw_ids = payload.get("ids") or []
-        ids = [str(item).strip() for item in raw_ids if str(item or "").strip()]
-        try:
-            limit = max(1, min(12, int(payload.get("limit") or 6)))
-        except (TypeError, ValueError):
-            limit = 6
-        force = payload.get("force") is True
-        try:
-            store = self._meme_store()
-            # 以前只读最近 200 条：收藏过了 200 张以后，更早的那些永远补不到
-            # （用户 m19069 问"表情包是不是有上限 200"）。现在按页往回翻，
-            # 凑够这一批要的量就停；真正到底了（返回不满一页）才停。
-            views: list = []
-            blanks: list = []
-            want = max(limit * 4, 60)
-            offset = 0
-            while offset < MEME_DESCRIBE_SCAN_CAP:
-                page_rows = await asyncio.to_thread(
-                    store.entry_views, limit=MEME_DESCRIBE_SCAN_PAGE, offset=offset
-                )
-                if not page_rows:
-                    break
-                views.extend(page_rows)
-                blanks = _meme_describe_targets(views, ids=ids, force=force)
-                if len(blanks) >= want or len(page_rows) < MEME_DESCRIBE_SCAN_PAGE:
-                    break
-                offset += MEME_DESCRIBE_SCAN_PAGE
-        except Exception as exc:  # noqa: BLE001
-            return self._meme_error(exc, "读不出表情包收藏")
-        blanks = _meme_describe_targets(views, ids=ids, force=force)
-        targets = (
-            blanks if not force else _meme_describe_targets(views, ids=ids, force=True)
-        )[:limit]
-        if not targets:
-            # 「都有描述了」要能被核对（用户 m18371：导入的纯图只有名字，两个按钮却说没东西可补）。
-            # 这里把「扫了多少条、其中多少条还没写齐」回给页面，不再只回一句结论。
-            # 扫描上限 MEME_DESCRIBE_SCAN_CAP 条，按创建时间倒序：扫满上限说明更早的没看。
-            if force:
-                reason = f"选中的 {len(ids)} 条里没有能补的（可能文件不在了）"
-            elif not views:
-                reason = "库里一条收藏都没读到"
-            elif blanks:
-                reason = f"有 {len(blanks)} 条还没写含义或用法，但都缺本地文件，补不了"
-            else:
-                reason = f"看了 {len(views)} 条收藏，含义和用法都是齐的"
-            return json_response(
-                {
-                    "ok": True,
-                    "total": 0,
-                    "updated": 0,
-                    "failed": [],
-                    "scanned": len(views),
-                    "blank": len(blanks),
-                    "force": force,
-                    "reason": reason,
-                }
-            )
-        if not self.vision.enabled:
-            return error_response(
-                "先在插件配置里选「图片转述模型」，不然没法看图", status_code=400
-            )
-        if payload.get("all") is True:
-            # 一次补完剩下的（页面上百张时走这条），并发看图、后台跑、可停。
-            pool = _meme_describe_targets(
-                views, ids=ids, force=payload.get("force") is True
-            )
-            return json_response(
-                {"ok": True, "job": self._meme_describe_batch_start(payload, pool)}
-            )
-        if payload.get("confirm") is not True:
-            return json_response(
-                {
-                    "ok": True,
-                    "preview": True,
-                    "total": len(targets),
-                    "targets": targets,
-                    "scanned": len(views),
-                    "blank": len(blanks),
-                    "force": force,
-                }
-            )
-        updated = 0
-        failed: list[dict[str, str]] = []
-        for item in targets:
-            entry_id = str(item.get("id") or "")
-            source = self.engine.media_file_source(item.get("media_id")) if item.get("media_id") else ""
-            if not source:
-                failed.append({"id": entry_id, "reason": "找不到这张图的本地副本"})
-                continue
-            fields = await self.vision.describe_meme_fields(source)
-            if not fields.get("meaning"):
-                failed.append({"id": entry_id, "reason": "模型没给出可用的描述"})
-                continue
-            try:
-                result = await self.db.call(
-                    "update_meme_entry",
-                    entry_id,
-                    meaning=fields.get("meaning") or "",
-                    use_when=fields.get("use_when") or "",
-                    avoid_when=fields.get("avoid_when") or "",
-                )
-            except Exception as exc:  # noqa: BLE001
-                failed.append({"id": entry_id, "reason": f"写不回去：{exc}"[:80]})
-                continue
-            if isinstance(result, dict) and result.get("ok"):
-                updated += 1
-            else:
-                failed.append(
-                    {
-                        "id": entry_id,
-                        "reason": str((result or {}).get("reason") or "写不回去")[:80],
-                    }
-                )
-        return json_response(
-            {
-                "ok": True,
-                "total": len(targets),
-                "updated": updated,
-                "failed": failed,
-                "reason": "" if updated else "一条都没写成",
-            }
-        )
+        return await web_for(self).meme.api_meme_describe()
 
     def _meme_describe_job(self) -> dict[str, Any] | None:
-        """当前这轮「批量补描述」任务（一次只允许一个，重复点是"接着看进度"）。"""
-
-        return getattr(self, "_meme_describe_current", None)
+        return web_for(self).meme._meme_describe_job()
 
     def _meme_describe_job_view(self, job: dict[str, Any] | None) -> dict[str, Any]:
-        """交给页面的那份进度快照（不含 Task、只回最近几条失败原因）。"""
+        return web_for(self).meme._meme_describe_job_view(job)
 
-        if not job:
-            return {}
-        failed = job.get("failed") or []
-        return {
-            "id": str(job.get("id") or ""),
-            "status": str(job.get("status") or ""),
-            "total": int(job.get("total") or 0),
-            "done": int(job.get("done") or 0),
-            "updated": int(job.get("updated") or 0),
-            "failed": len(failed),
-            "failures": list(failed)[:5],
-            "workers": int(job.get("workers") or 0),
-            "started_at": float(job.get("started_at") or 0),
-            "finished_at": float(job.get("finished_at") or 0),
-            "error": str(job.get("error") or ""),
-        }
+    def _meme_describe_batch_start(self, payload: dict[str, Any], targets: list[dict[str, str]]) -> dict[str, Any]:
+        return web_for(self).meme._meme_describe_batch_start(payload, targets)
 
-    def _meme_describe_batch_start(
-        self, payload: dict[str, Any], targets: list[dict[str, str]]
-    ) -> dict[str, Any]:
-        """把一批「没写含义」的收藏丢进后台任务，返回进度快照。
-
-        一百多张不能靠页面点十几次「一次 12 张」（用户 m18541）：这里并发跑图，
-        页面只轮询进度。一次最多 500 张，``workers`` 1~6（默 3）——转述模型是外部
-        服务，并发再高只是排队，反而更容易撞限流。
-        """
-
-        running = self._meme_describe_job()
-        if running is not None and str(running.get("status") or "") in {
-            "running",
-            "cancelling",
-        }:
-            return self._meme_describe_job_view(running)
-        queue = list(targets or ())[:500]
-        try:
-            workers = int(payload.get("workers") or 3)
-        except (TypeError, ValueError):
-            workers = 3
-        workers = max(1, min(6, workers))
-        job: dict[str, Any] = {
-            "id": uuid.uuid4().hex[:12],
-            "status": "running",
-            "total": len(queue),
-            "done": 0,
-            "updated": 0,
-            "failed": [],
-            "workers": workers,
-            "started_at": time.time(),
-            "finished_at": 0.0,
-            "error": "",
-        }
-        self._meme_describe_current = job
-        if not queue:
-            job["status"] = "done"
-            job["finished_at"] = time.time()
-            return self._meme_describe_job_view(job)
-        task = asyncio.create_task(self._meme_describe_batch_run(job, queue))
-        job["task"] = task
-        task.add_done_callback(lambda _task: job.pop("task", None))
-        return self._meme_describe_job_view(job)
-
-    async def _meme_describe_batch_run(
-        self, job: dict[str, Any], targets: list[dict[str, str]]
-    ) -> None:
-        """并发看图写描述；每完成一张就更新进度，停止时让在飞的那几张跑完。"""
-
-        workers = int(job.get("workers") or 3)
-        sem = asyncio.Semaphore(max(1, workers))
-        lock = asyncio.Lock()
-
-        async def one(item: dict[str, str]) -> None:
-            async with sem:
-                if str(job.get("status") or "") != "running":
-                    return
-                entry_id = str(item.get("id") or "")
-                media_id = str(item.get("media_id") or "")
-                caption = ""
-                reason = ""
-                source = ""
-                try:
-                    source = self.engine.media_file_source(media_id) if media_id else ""
-                except Exception as exc:  # noqa: BLE001
-                    reason = f"找不到本地文件：{exc}"[:80]
-                if not source and not reason:
-                    reason = "找不到这张图的本地副本"
-                fields: dict[str, str] = {}
-                if source:
-                    try:
-                        fields = await self.vision.describe_meme_fields(source)
-                    except Exception as exc:  # noqa: BLE001
-                        reason = f"看图失败：{exc}"[:80]
-                    if not fields.get("meaning") and not reason:
-                        reason = "模型没给出可用的描述"
-                if fields.get("meaning"):
-                    try:
-                        result = await self.db.call(
-                            "update_meme_entry",
-                            entry_id,
-                            meaning=fields.get("meaning") or "",
-                            use_when=fields.get("use_when") or "",
-                            avoid_when=fields.get("avoid_when") or "",
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        result = {"ok": False, "reason": f"写不回去：{exc}"}
-                    if isinstance(result, dict) and result.get("ok"):
-                        caption = fields.get("meaning") or ""
-                    else:
-                        reason = str((result or {}).get("reason") or "写不回去")[:80]
-                async with lock:
-                    job["done"] = int(job.get("done") or 0) + 1
-                    if caption:
-                        job["updated"] = int(job.get("updated") or 0) + 1
-                    else:
-                        job.setdefault("failed", []).append(
-                            {
-                                "id": entry_id,
-                                "name": str(item.get("name") or ""),
-                                "reason": reason or "没补成",
-                            }
-                        )
-
-        try:
-            await asyncio.gather(*(one(item) for item in targets))
-            job["status"] = (
-                "cancelled" if str(job.get("status") or "") == "cancelling" else "done"
-            )
-        except Exception as exc:  # noqa: BLE001
-            job["status"] = "error"
-            job["error"] = f"{exc}"[:200]
-        finally:
-            job["finished_at"] = time.time()
+    async def _meme_describe_batch_run(self, job: dict[str, Any], targets: list[dict[str, str]]) -> None:
+        return await web_for(self).meme._meme_describe_batch_run(job, targets)
 
     async def api_meme_edit(self):
-        """改语义与备注（乐观锁：页面带着 ``revision`` 来，撞了就报冲突）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        if not isinstance(payload, dict):
-            payload = {}
-        entry_id = str(payload.get("id", "") or "").strip()
-        if not entry_id:
-            return error_response("要给一个收藏编号", status_code=400)
-        fields, problem = self._meme_edit_fields(payload.get("fields") or {})
-        if problem is not None:
-            return problem
-        try:
-            expected = int(payload.get("revision") or 0)
-        except (TypeError, ValueError):
-            expected = 0
-        try:
-            result = await self.db.call(
-                "update_meme_entry",
-                entry_id,
-                expected_revision=expected or None,
-                **fields,
-            )
-        except Exception as exc:  # noqa: BLE001
-            return self._meme_error(exc, "改不动这条收藏")
-        if not result.get("ok"):
-            reason = str(result.get("reason") or "")
-            if reason == "not_found":
-                return json_response(
-                    {"ok": False, "reason": f"没有这个收藏：{entry_id}", "id": entry_id}
-                )
-            if reason == "version_conflict":
-                return json_response(
-                    {
-                        "ok": False,
-                        "reason": "这条收藏刚在别处改过，刷新一下再改",
-                        "id": entry_id,
-                        "revision": result.get("revision"),
-                    }
-                )
-            return json_response({"ok": False, "reason": f"改不动：{reason}", "id": entry_id})
-        return json_response(
-            {
-                "ok": True,
-                "id": entry_id,
-                "revision": result.get("revision"),
-                "changed": bool(result.get("changed")),
-                "entry": result.get("entry"),
-            }
-        )
+        return await web_for(self).meme.api_meme_edit()
 
     async def api_meme_toggle(self):
-        """禁用 / 启用一条收藏（只动收藏记录，不碰底层文件）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        if not isinstance(payload, dict):
-            payload = {}
-        entry_id = str(payload.get("id", "") or "").strip()
-        if not entry_id:
-            return error_response("要给一个收藏编号", status_code=400)
-        enabled = payload.get("enabled")
-        if enabled is None:
-            return error_response("要说清是禁用还是启用", status_code=400)
-        status = "enabled" if bool(enabled) else "disabled"
-        try:
-            result = await self.db.call("set_meme_entry_status", entry_id, status)
-        except Exception as exc:  # noqa: BLE001
-            return self._meme_error(exc, "改不动这条收藏")
-        if not result:
-            return json_response(
-                {"ok": False, "reason": f"没有这个收藏：{entry_id}", "id": entry_id}
-            )
-        return json_response(
-            {
-                "ok": True,
-                "id": entry_id,
-                "enabled": status == "enabled",
-                "file_present": await asyncio.to_thread(
-                    self._meme_store().file_present, (result or {}).get("media_id")
-                ),
-            }
-        )
+        return await web_for(self).meme.api_meme_toggle()
 
     def _spawn_meme_media_discard(self, media_ids: Any) -> None:
-        """把"删图片文件"丢到后台线程（用户 m21273：删除不该把页面卡住）。
-
-        用线程而不是 ``asyncio.create_task``：这个动作不碰事件循环，而且页面请求
-        返回之后任务还得继续跑完（用 task 的话，某些宿主在请求结束就回收循环）。
-        """
-
-        wanted = [str(item).strip() for item in list(media_ids or ()) if str(item or "").strip()]
-        if not wanted:
-            return
-        threads = getattr(self, "_meme_discard_threads", None)
-        if threads is None:
-            threads = self._meme_discard_threads = []
-        thread = threading.Thread(
-            target=self._meme_media_discard,
-            args=(wanted,),
-            name="vw-meme-discard",
-            daemon=True,
-        )
-        threads.append(thread)
-        thread.start()
+        return web_for(self).meme._spawn_meme_media_discard(media_ids)
 
     def _meme_media_discard(self, media_ids: Any) -> int:
-        """后台删图：一张一张来，失败只记日志（记录已经删掉了，文件不是关键路径）。"""
-
-        removed = 0
-        try:
-            store = self._meme_store()
-        except Exception as exc:  # noqa: BLE001
-            self.logger.debug(f"[virtual_world] 后台删图跳过：{exc}")
-            return 0
-        for media_id in list(media_ids or ()):
-            try:
-                if store.discard_media(media_id):
-                    removed += 1
-            except Exception as exc:  # noqa: BLE001
-                self.logger.debug(f"[virtual_world] 后台删图失败 {media_id}：{exc}")
-        return removed
+        return web_for(self).meme._meme_media_discard(media_ids)
 
     def flush_meme_deletions(self, timeout: float = 10.0) -> int:
-        """等后台删图线程跑完（测试与脚本用；页面路径不调它）。"""
-
-        threads = list(getattr(self, "_meme_discard_threads", ()) or ())
-        for thread in threads:
-            thread.join(timeout)
-        self._meme_discard_threads = [item for item in threads if item.is_alive()]
-        return len(threads)
+        return web_for(self).meme.flush_meme_deletions(timeout)
 
     async def api_meme_delete(self):
-        """**彻底删除**收藏：记录、来源、变体、用法，以及底层图片文件。
-
-        用户 2026-10-29 的口径：删就是删，不要"删了记录但文件还在"；
-        只是不想让她用就点「停用」（``meme/toggle``），那条路不删任何东西。
-
-        ``ids`` 一批就走批量；``id`` 单条照旧（老前端与脚本不动）。
-        文件只在确实没人再用时才删：同一份内容还挂在别的收藏上、或被 pin 住
-        （正在发送 / 任务里在用）都留着，返回里的 ``file_removed`` 说明删没删。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        if not isinstance(payload, dict):
-            payload = {}
-        store = self._meme_store()
-        entry_id = str(payload.get("id", "") or "").strip()
-        raw_ids = payload.get("ids") or []
-        batch: list[str] = []
-        if not entry_id and isinstance(raw_ids, (list, tuple)):
-            batch = [str(item).strip() for item in raw_ids if str(item or "").strip()]
-            if not batch:
-                return error_response("要选几条收藏再删", status_code=400)
-        elif entry_id:
-            batch = [entry_id]
-        else:
-            return error_response("要给一个收藏编号", status_code=400)
-        done: list[str] = []
-        missed: list[str] = []
-        pending: list[str] = []
-        try:
-            for item_id in batch[:200]:
-                # 用户 m21273：「删除好卡，你后台异步删就可以了，把删除记录结果返回就行」。
-                # 记录走同步（毫秒级），图片文件丢后台删（删文件才是慢的那一步）。
-                outcome = await asyncio.to_thread(store.forget, item_id)
-                if outcome.get("ok"):
-                    done.append(item_id)
-                    media_id = str(outcome.get("media_id") or "")
-                    if outcome.get("file_pending") and media_id:
-                        pending.append(media_id)
-                else:
-                    missed.append(item_id)
-        except Exception as exc:  # noqa: BLE001
-            return self._meme_error(exc, "删不掉这条收藏")
-        if pending:
-            self._spawn_meme_media_discard(pending)
-        files = 0
-        note = f"删掉 {len(done)} 条收藏"
-        if pending:
-            note += f"，{len(pending)} 张图在后台清理"
-        if missed:
-            note += f"，{len(missed)} 条没找到"
-        result: dict[str, Any] = {
-            "ok": bool(done),
-            "ids": done,
-            "missing": missed,
-            "files_removed": files,
-            "files_pending": len(pending),
-            "note": note,
-            "message": note,
-        }
-        if entry_id:
-            result["id"] = entry_id
-            result["hard"] = True
-            result["file_kept"] = False
-        if not done:
-            result["ok"] = False
-            result["reason"] = f"没有这个收藏：{entry_id or ','.join(batch[:3])}"
-        return json_response(result)
+        return await web_for(self).meme.api_meme_delete()
 
     async def api_meme_backfill(self):
-        """M5：把已收图的**资产事实**（宽高 / 帧数）补齐。默认只预览。
-
-        以前只存了 mime 与字节数，宽高和帧数一直是 0（卡片上就只剩个"动图"），
-        所以给一个能重复跑、只补空字段、且**默认不写**的入口：``confirm=true`` 才落盘。
-        探不出来的（坏图 / 超大 / 没装 Pillow）如实计数，绝不编尺寸。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        if not isinstance(payload, dict):
-            payload = {}
-        confirm = bool(payload.get("confirm"))
-        try:
-            limit = int(payload.get("limit") or 200)
-        except (TypeError, ValueError):
-            limit = 200
-        store = self._meme_store()
-        try:
-            result = await asyncio.to_thread(
-                store.backfill_asset_facts,
-                media_store=self.engine.media_store(),
-                limit=max(1, min(1000, limit)),
-                dry_run=not confirm,
-                only_missing=True,
-                now=self.engine._now(),
-            )
-        except Exception as exc:  # noqa: BLE001
-            return self._meme_error(exc, "补齐图片信息失败")
-        if not isinstance(result, dict):
-            return json_response({"ok": False, "reason": "补齐没有返回结果"})
-        payload_out = dict(result)
-        payload_out["dry_run"] = not confirm
-        if not confirm:
-            payload_out["note"] = "这是预览：确认之后再点一次才会写进去。"
-        return json_response(payload_out)
+        return await web_for(self).meme.api_meme_backfill()
 
     async def api_meme_cleanup(self):
-        """整理：清过期的展示记录与没人引用的资产元数据。默认只预览。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        if not isinstance(payload, dict):
-            payload = {}
-        store = self._meme_store()
-        try:
-            keep_days = int(store.settings.exposure_keep_days or 30)
-            plan = {
-                "exposure_keep_days": keep_days,
-                "exposures": await self.db.call(
-                    "count_exposures"
-                ),
-            }
-        except Exception as exc:  # noqa: BLE001
-            return self._meme_error(exc, "算不出要清理什么")
-        if not bool(payload.get("confirm")):
-            return json_response({"ok": True, "dry_run": True, "plan": plan})
-        try:
-            removed_exposures = await self.db.call(
-                "cleanup_meme_exposures", keep_days=keep_days
-            )
-            removed_assets = await self.db.call("cleanup_meme_assets")
-        except Exception as exc:  # noqa: BLE001
-            return self._meme_error(exc, "清理失败")
-        return json_response(
-            {
-                "ok": True,
-                "dry_run": False,
-                "plan": plan,
-                "removed_exposures": removed_exposures,
-                "removed_assets": removed_assets,
-                "note": "只清了过期的展示记录与没人引用的资产元数据，图片文件一件没动。",
-            }
-        )
+        return await web_for(self).meme.api_meme_cleanup()
 
     async def api_meme_upload(self):
-        """用户主动上传一张表情包（编辑器里点「上传表情包」）。
+        return await web_for(self).meme.api_meme_upload()
 
-        与聊天里收图走**同一条数据路径**（``MemeStore.collect_image``）：先把字节落进
-        资产库拿到 ``media_id``，再建收藏记录。所以同一张图再传一次就是"已经收过了"，
-        不会多出第二条记录；上传成功后名字与含义都能在右侧详情里改。
-
-        总开关关着也允许上传：这一页本来就"关着也能看、能改、能清理"，收进来等打开
-        就能用；反过来，上传本身绝不会往聊天里发图。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        if not isinstance(payload, dict):
-            payload = {}
-        data = str(payload.get("data") or "").strip()
-        if not data:
-            return error_response("要选一张图片", status_code=400)
-        # 文件名去掉扩展名当默认名字；真名留空就等用户在详情里填
-        raw_name = " ".join(str(payload.get("name") or "").split())
-        name = raw_name[:40]
-        # 收下的表情一律通用（用户 m20：去掉会话限制），不再问"哪个会话能用"
-        scope_id = "*"
-        source = data if data.startswith("data:") else f"base64://{data}"
-        try:
-            limit = int(self.engine.media_settings().get("max_file_bytes") or 0)
-        except Exception:
-            limit = 0
-        # base64 大约比原字节大 4/3：先粗筛一次，省得白解码再被资产库拒
-        if limit > 0 and len(data) > limit * 2:
-            return json_response(
-                {
-                    "ok": False,
-                    "reason": f"这张图太大了（上限 {self._meme_size_text(limit)}）",
-                }
-            )
-        try:
-            media_id = await self.engine.cache_media(source)
-        except Exception as exc:  # noqa: BLE001 - 统一翻成中文原因
-            return self._meme_error(exc, "存不进资产库")
-        if not media_id:
-            return json_response({"ok": False, "reason": "存不进资产库：格式不支持或超出大小上限"})
-        now = time.time()
-        try:
-            store = self._meme_store()
-            result = await asyncio.to_thread(
-                store.collect_image,
-                media_id=media_id,
-                name=name,
-                scope_id=scope_id,
-                # 来源写清楚是"人手动传的"：跟聊天里收下的图区分得开
-                source={
-                    "origin": "manual",
-                    "origin_kind": "manual",
-                    "occurred_at": now,
-                },
-                # 资产库实情（类型/大小/动图）与时间戳都要给：少一样，卡片上就是空的
-                asset=asset_facts(self.engine.media_store(), media_id),
-                now=now,
-            )
-        except Exception as exc:  # noqa: BLE001
-            return self._meme_error(exc, "收藏写不进去")
-        if not result.get("ok"):
-            return json_response(
-                {"ok": False, "reason": "这张图没能收进收藏，看看它还在不在资产库里"}
-            )
-        created = bool(result.get("created"))
-        return json_response(
-            {
-                "ok": True,
-                "created": created,
-                "id": str(result.get("entry_id") or ""),
-                "state": str(result.get("state") or ""),
-                "entry": result.get("entry") or {},
-                "note": "已经收进收藏" if created else "这张图之前就收藏过了",
-            }
-        )
-
-    async def _meme_collect_path(
-        self,
-        path: "Path",
-        *,
-        store: Any,
-        size_limit: int,
-        now: float,
-    ) -> tuple[str, str]:
-        """把服务器目录里的一个文件收进收藏：``("created"|"existed"|"failed", 原因)``。
-
-        上传、目录导入、目录导入的后台任务共用这一条，省得三处各写一遍（也就不会
-        出现"批量里少写一个字段"这种偏差）。
-        """
-
-        name = path.stem.strip()[:40]
-        try:
-            body = await asyncio.to_thread(path.read_bytes)
-        except OSError as exc:  # noqa: BLE001
-            return "failed", f"{path.name}：读不出来（{exc}）"
-        if size_limit > 0 and len(body) > size_limit:
-            return "failed", f"{path.name}：太大了（上限 {self._meme_size_text(size_limit)}）"
-        # 用户 m21273「导入好慢」：这条路以前把字节 base64 编码一遍、再让 cache_media
-        # 解码回来——多一次全量拷贝与一趟字符串驻留。本地文件直接进资产库，
-        # 编码/解码这一趟就免了（校验、sha256、落盘仍在 MediaStore.put 里）。
-        try:
-            asset = await asyncio.to_thread(
-                self.engine.media_store().put, body, source="meme_import"
-            )
-            media_id = str(getattr(asset, "media_id", "") or "")
-        except Exception as exc:  # noqa: BLE001
-            return "failed", f"{path.name}：存不进资产库（{exc}）"
-        if not media_id:
-            return "failed", f"{path.name}：格式不支持或超出大小上限"
-        try:
-            result = await asyncio.to_thread(
-                store.collect_image,
-                media_id=media_id,
-                name=name,
-                scope_id="*",
-                source={
-                    "origin": "manual_folder",
-                    "origin_kind": "manual_folder",
-                    "occurred_at": now,
-                },
-                asset=asset_facts(self.engine.media_store(), media_id),
-                now=now,
-            )
-        except Exception as exc:  # noqa: BLE001
-            return "failed", f"{path.name}：收藏写不进去（{exc}）"
-        if result.get("ok") and result.get("created"):
-            return "created", ""
-        if result.get("ok"):
-            return "existed", ""
-        return "failed", f"{path.name}：没能收进收藏"
+    async def _meme_collect_path(self, path: "Path", *, store: Any, size_limit: int, now: float) -> tuple[str, str]:
+        return await web_for(self).meme._meme_collect_path(path, store=store, size_limit=size_limit, now=now)
 
     def _meme_import_job(self) -> dict[str, Any] | None:
-        """当前这轮「从文件夹导入」任务（一次只允许一个）。"""
-
-        return getattr(self, "_meme_import_current", None)
+        return web_for(self).meme._meme_import_job()
 
     def _meme_import_job_view(self, job: dict[str, Any] | None) -> dict[str, Any]:
-        """进度快照（页面轮询这个）：只回数字，不回 asyncio 任务对象。"""
+        return web_for(self).meme._meme_import_job_view(job)
 
-        if not isinstance(job, dict):
-            return {}
-        return {
-            "id": str(job.get("id") or ""),
-            "status": str(job.get("status") or ""),
-            "path": str(job.get("path") or ""),
-            "total": int(job.get("total") or 0),
-            "done": int(job.get("done") or 0),
-            "created": int(job.get("created") or 0),
-            "existed": int(job.get("existed") or 0),
-            "failed": int(job.get("failed") or 0),
-            "reasons": [str(item)[:120] for item in (job.get("reasons") or [])][:5],
-            "started_at": float(job.get("started_at") or 0.0),
-            "finished_at": float(job.get("finished_at") or 0.0),
-            "error": str(job.get("error") or "")[:200],
-        }
+    def _meme_import_batch_start(self, *, files: list["Path"], folder: str, store: Any, size_limit: int) -> dict[str, Any]:
+        return web_for(self).meme._meme_import_batch_start(files=files, folder=folder, store=store, size_limit=size_limit)
 
-    def _meme_import_batch_start(
-        self,
-        *,
-        files: list["Path"],
-        folder: str,
-        store: Any,
-        size_limit: int,
-    ) -> dict[str, Any]:
-        """起一个后台导入任务（页面只轮询进度；用户 m18755 要进度条）。"""
-
-        current = self._meme_import_job()
-        if isinstance(current, dict) and str(current.get("status") or "") in {
-            "running",
-            "cancelling",
-        }:
-            return current
-        job: dict[str, Any] = {
-            "id": f"imp{int(time.time() * 1000) % 100000000}",
-            "status": "running",
-            "path": str(folder),
-            "total": len(files),
-            "done": 0,
-            "created": 0,
-            "existed": 0,
-            "failed": 0,
-            "reasons": [],
-            "started_at": time.time(),
-            "finished_at": 0.0,
-            "error": "",
-        }
-        if not files:
-            job["status"] = "done"
-            job["finished_at"] = time.time()
-            self._meme_import_current = job
-            return job
-        task = asyncio.create_task(
-            self._meme_import_batch_run(job, files, store, size_limit)
-        )
-        job["task"] = task
-        task.add_done_callback(lambda _t, j=job: j.pop("task", None))
-        self._meme_import_current = job
-        return job
-
-    async def _meme_import_batch_run(
-        self,
-        job: dict[str, Any],
-        files: list["Path"],
-        store: Any,
-        size_limit: int,
-    ) -> None:
-        """逐张收；每收一张跳一次进度，点停止就让当前这张做完再收。"""
-
-        now = time.time()
-        # 用户 m21273「导入好慢」：一张一张串行等于把 IO 排在一条队里。
-        # 读盘/哈希/落盘都在线程里做，这里三路并发就够（再多会跟聊天抢磁盘）。
-        gate = asyncio.Semaphore(3)
-
-        async def take(path: "Path") -> None:
-            if str(job.get("status") or "") != "running":
-                return
-            async with gate:
-                if str(job.get("status") or "") != "running":
-                    return
-                state, reason = await self._meme_collect_path(
-                    path, store=store, size_limit=size_limit, now=now
-                )
-            job["done"] = int(job.get("done") or 0) + 1
-            if state == "created":
-                job["created"] = int(job.get("created") or 0) + 1
-            elif state == "existed":
-                job["existed"] = int(job.get("existed") or 0) + 1
-            else:
-                job["failed"] = int(job.get("failed") or 0) + 1
-                if reason and len(job.get("reasons") or []) < 5:
-                    job.setdefault("reasons", []).append(reason)
-
-        try:
-            await asyncio.gather(*(take(path) for path in files))
-            job["status"] = (
-                "cancelled" if str(job.get("status") or "") == "cancelling" else "done"
-            )
-        except Exception as exc:  # noqa: BLE001
-            job["status"] = "error"
-            job["error"] = f"{exc}"[:200]
-        finally:
-            job["finished_at"] = time.time()
+    async def _meme_import_batch_run(self, job: dict[str, Any], files: list["Path"], store: Any, size_limit: int) -> None:
+        return await web_for(self).meme._meme_import_batch_run(job, files, store, size_limit)
 
     async def api_meme_import(self):
-        """把一个目录里的图片整批收进表情包收藏（用户 m08008：不想一张张导）。
-
-        这个目录是**运行 AstrBot 那台机器上的**（不是浏览器所在的电脑），所以界面上
-        写的就是"服务器上的目录"。按扩展名挑图，``recursive`` 决定要不要进子目录；
-        每一张都走跟「上传表情包」同一条路（``cache_media`` → ``collect_image``），
-        所以已经收过的只会记成"重复"，不会多出第二条收藏。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        if not isinstance(payload, dict):
-            payload = {}
-        # 批量导入是后台任务：页面只轮询进度/停一次（用户 m18755：要进度条）。
-        if payload.get("status") is True:
-            return json_response(
-                {"ok": True, "job": self._meme_import_job_view(self._meme_import_job())}
-            )
-        if payload.get("stop") is True:
-            job = self._meme_import_job()
-            if job is not None and str(job.get("status") or "") == "running":
-                job["status"] = "cancelling"
-            return json_response(
-                {"ok": True, "job": self._meme_import_job_view(job)}
-            )
-        raw = " ".join(str(payload.get("path") or "").split())
-        if not raw:
-            return error_response("要写一个目录（服务器上存图的那个文件夹）", status_code=400)
-        folder = Path(os.path.expanduser(raw))
-        try:
-            if not folder.is_dir():
-                return error_response(f"这不是一个目录：{raw}", status_code=400)
-        except OSError:
-            return error_response(f"打不开这个目录：{raw}", status_code=400)
-        recursive = payload.get("recursive") is not False
-        try:
-            # 默认一次 500 张（用户 m19069 问上限）：导入只是落盘+写库，不调模型，
-            # 所以不必按 200 卡；实在更多就再点一次（每次都会跳过已有的）。
-            limit = max(1, min(2000, int(payload.get("limit") or 500)))
-        except (TypeError, ValueError):
-            limit = 500
-        suffixes = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
-        try:
-            walker = folder.rglob("*") if recursive else folder.glob("*")
-            files = sorted(
-                (item for item in walker if item.is_file() and item.suffix.lower() in suffixes),
-                key=lambda item: str(item).lower(),
-            )
-        except OSError as exc:  # noqa: BLE001 - 统一翻成中文原因
-            return error_response(f"读目录出错：{exc}", status_code=400)
-        total = len(files)
-        picked = files[:limit]
-        store = self._meme_store()
-        try:
-            size_limit = int(self.engine.media_settings().get("max_file_bytes") or 0)
-        except Exception:  # noqa: BLE001
-            size_limit = 0
-        created = 0
-        existed = 0
-        failed = 0
-        reasons: list[str] = []
-        now = time.time()
-        if payload.get("all") is True:
-            job = self._meme_import_batch_start(
-                files=picked, folder=str(folder), store=store, size_limit=size_limit
-            )
-            return json_response(
-                {
-                    "ok": True,
-                    "job": self._meme_import_job_view(job),
-                    "total": total,
-                    "picked": len(picked),
-                }
-            )
-        for path in picked:
-            state, reason = await self._meme_collect_path(
-                path, store=store, size_limit=size_limit, now=now
-            )
-            if state == "created":
-                created += 1
-            elif state == "existed":
-                existed += 1
-            else:
-                failed += 1
-                if reason and len(reasons) < 5:
-                    reasons.append(reason)
-        return json_response(
-            {
-                "ok": True,
-                "path": str(folder),
-                "total": total,
-                "picked": len(picked),
-                "created": created,
-                "existed": existed,
-                "failed": failed,
-                "reasons": reasons,
-                "note": f"收下 {created} 张"
-                + (f"、{existed} 张以前就有" if existed else "")
-                + (f"、{failed} 张没成" if failed else ""),
-            }
-        )
-
-    # ---------------- 通讯录（用户画像）----------------
+        return await web_for(self).meme.api_meme_import()
 
     def _profile_scope(self, value: Any) -> str:
-        return self._scope(value)
+        return web_for(self).profile._profile_scope(value)
 
     async def _profile_person_payload(self, session_id: str, user_id: str) -> dict[str, Any]:
-        """一个人的完整画像：字段 + 事实 + 关系（含历史与"他自称"）+ 好感日志。"""
-
-        store = getattr(self.engine, "profiles", None)
-        payload: dict[str, Any] = {"session": session_id, "user_id": user_id}
-        if store is None:
-            return payload
-        payload["person"] = self.engine.person_payload(session_id, user_id)
-        payload["facts"] = store.facts(session_id, user_id, statuses=["active", "candidate", "past"])
-        # 垫底的"陌生人"和同类里被顶掉的旧关系都不往外露（老数据靠这一层收干净）
-        bonds = store.visible_bonds(session_id, user_id)
-        for item in bonds:
-            item["since_text"] = self.engine._date_text(item.get("since"))
-            item["until_text"] = self.engine._date_text(item.get("until"))
-        payload["bonds"] = bonds
-        payload["affinity_logs"] = store.affinity_logs(session_id, user_id, limit=50)
-        # 「她想不想这个人」：通讯录里一眼能看到，不用去状态页翻
-        state = await self.engine.load_state(session_id, cold_start=False)
-        # 「她记着他一笔账」：记的账是分人的，这里只回这个人的那条
-        grudge = self.engine.grudge_for(state, user_id)
-        payload["grudge"] = (
-            {
-                **grudge,
-                "at_text": self.engine._date_text(grudge.get("at")),
-                "until_text": self.engine._date_text(grudge.get("until")),
-                "days": max(
-                    0.0,
-                    (self.engine._now() - float(grudge.get("at") or 0.0)) / 86400.0,
-                ),
-            }
-            if grudge
-            else None
-        )
-        # 「她自己记着的事」：只列跟这个人相关的（没写对谁的就是她自己的打算）
-        payload["own_topics"] = [
-            dict(item)
-            for item in (state.own_topics or [])
-            if isinstance(item, dict)
-            and str(item.get("who") or "") in ("", user_id)
-        ]
-        overview = self.engine.miss_overview(state)
-        payload["miss"] = next(
-            (item for item in overview.get("people", []) if item.get("user_id") == user_id),
-            {
-                "user_id": user_id,
-                "value": 0.0,
-                "waiting": False,
-                "ready_in_minutes": 0,
-                "will_reach_out": False,
-            },
-        )
-        payload["miss_threshold"] = overview.get("threshold")
-        config = self.engine.world.profile
-        payload["bonds_config"] = [
-            {
-                "name": bond.name,
-                "slot": bond.slot,
-                "group": bond.group,
-                "cap": bond.cap,
-                "unique": bool(bond.unique),
-                "negative": bool(bond.negative),
-                "aliases": list(bond.aliases or []),
-            }
-            for bond in config.bonds
-        ]
-        payload["levels_config"] = [
-            {
-                "name": level.name,
-                "min_affinity": level.min_affinity,
-                "max_affinity": level.max_affinity,
-                "deny": [store.action_label(item) for item in (level.deny or [])],
-                "prompt": level.prompt,
-            }
-            for level in config.levels
-        ]
-        return payload
+        return await web_for(self).profile._profile_person_payload(session_id, user_id)
 
     @staticmethod
     def _qq_avatar_sync(qq: str) -> str:
-        """同步取一张 QQ 头像，转成 ``data:`` URL（取不到就是空串）。
-
-        放在线程里跑：这是纯网络 IO，别占事件循环（用户 m13421）。
-        """
-
-        import urllib.request
-
-        request_obj = urllib.request.Request(
-            AVATAR_URL.format(qq=qq),
-            headers={"User-Agent": "Mozilla/5.0 (VirtualWorld avatar fetch)"},
-        )
-        with urllib.request.urlopen(request_obj, timeout=6) as response:
-            raw = response.read(AVATAR_MAX_BYTES + 1)
-            content_type = str(response.headers.get("Content-Type") or "image/jpeg")
-        if not raw or len(raw) > AVATAR_MAX_BYTES:
-            return ""
-        if not content_type.startswith("image/"):
-            content_type = "image/jpeg"
-        return f"data:{content_type};base64,{base64.b64encode(raw).decode('ascii')}"
+        return web_for(None).profile._qq_avatar_sync(qq)
 
     async def _qq_avatar(self, qq: str) -> str:
-        """带缓存的头像读取：号码不合法、或网络不给就直接空串，不抛。"""
-
-        qq = str(qq or "").strip()
-        if not (qq.isdigit() and 5 <= len(qq) <= 12):
-            return ""
-        stamp = time.time()
-        cached = self._avatars.get(qq)
-        if cached and stamp - cached[0] < AVATAR_TTL:
-            return cached[1]
-        try:
-            data = await asyncio.wait_for(
-                asyncio.to_thread(self._qq_avatar_sync, qq), timeout=8.0
-            )
-        except Exception:  # noqa: BLE001 - 头像只是装饰，失败就算了
-            data = ""
-        if data:
-            self._avatars[qq] = (stamp, data)
-            if len(self._avatars) > 200:
-                for key, _ in sorted(self._avatars.items(), key=lambda item: item[1][0])[:50]:
-                    self._avatars.pop(key, None)
-        return data
+        return await web_for(self).profile._qq_avatar(qq)
 
     async def api_avatars(self):
-        """一次要一批头像：通讯录渲染完再补图，别让列表等网络。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        body = await request.json(default={}) or {}
-        raw = body.get("qqs") if isinstance(body, dict) else None
-        if not isinstance(raw, list):
-            return error_response("需要 qqs 列表")
-        wanted: list[str] = []
-        for item in raw[:24]:
-            qq = str(item or "").strip()
-            if qq.isdigit() and 5 <= len(qq) <= 12 and qq not in wanted:
-                wanted.append(qq)
-        results = await asyncio.gather(*(self._qq_avatar(qq) for qq in wanted))
-        return json_response(
-            {"ok": True, "avatars": {qq: url for qq, url in zip(wanted, results) if url}}
-        )
+        return await web_for(self).profile.api_avatars()
 
     async def api_profile_people(self):
-        """通讯录列表：这个人叫啥、什么关系、好感多少、最近说过话没有。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = self._profile_scope(request.query.get("session", ""))
-        if not session_id:
-            return error_response("缺少 session 参数")
-        store = getattr(self.engine, "profiles", None)
-        if store is None:
-            return json_response({"people": [], "enabled": False})
-        people: list[dict[str, Any]] = []
-        for row in store.list_people(session_id, limit=200):
-            user_id = str(row.get("user_id") or "")
-            view = store.view(session_id, user_id)
-            if view is None:
-                continue
-            people.append(
-                {
-                    "user_id": user_id,
-                    "name": view.name,
-                    "qq_name": view.qq_name,
-                    # 在哪些群/私聊、各叫什么（用户 m14014：跨群昵称要能对上同一个人）
-                    "cards": {
-                        str(sid): str(card)
-                        for sid, card in dict(view.cards or {}).items()
-                        if str(card)
-                    },
-                    "affinity": view.affinity,
-                    "level": view.level.name,
-                    "bonds": list(view.affinities),
-                    "claims": [str(item.get("type") or "") for item in view.claims],
-                    "digest": row.get("digest") or "",
-                    "message_count": int(row.get("message_count") or 0),
-                    "last_seen_at": float(row.get("last_seen_at") or 0.0),
-                    "first_seen_at": float(row.get("first_seen_at") or 0.0),
-                    "days": len(
-                        [
-                            item
-                            for item in ((row.get("payload") or {}).get("days") or [])
-                            if str(item)
-                        ]
-                    ),
-                }
-            )
-        return json_response(
-            {
-                "people": people,
-                "enabled": bool(self.engine.world.profile.enabled),
-                "consolidate_enabled": bool(
-                    self.engine.world.profile.consolidate_enabled
-                ),
-                "digest_limit": int(self.engine.world.profile.digest_limit),
-            }
-        )
+        return await web_for(self).profile.api_profile_people()
 
     async def api_profile_person(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._profile_scope(
-            payload.get("session") or request.query.get("session", "")
-        )
-        user_id = str(payload.get("user_id") or request.query.get("user_id", "") or "")
-        if not session_id or not user_id:
-            return error_response("缺少 session 或 user_id 参数")
-        store = getattr(self.engine, "profiles", None)
-        if store is None:
-            return error_response("画像功能还没就绪")
-        method = str(getattr(request, "method", "") or "").upper()
-        if method == "POST" or str(request.query.get("_method", "")).upper() == "POST":
-            if "note" in payload:
-                store.set_note(session_id, user_id, str(payload.get("note") or ""))
-            call_me = str(payload.get("call_me") or "").strip()
-            call_him = str(payload.get("call_him") or "").strip()
-            if call_me or call_him:
-                result = store.set_call_names(
-                    session_id,
-                    user_id,
-                    call_me=call_me,
-                    call_him=call_him,
-                    explicit=True,
-                )
-                if result.get("rejected"):
-                    reason = result["rejected"][0].get("reason") or "这个称呼不能用"
-                    return error_response(reason)
-            if "digest" in payload:
-                store.set_digest(session_id, user_id, str(payload.get("digest") or ""))
-        return json_response(await self._profile_person_payload(session_id, user_id))
+        return await web_for(self).profile.api_profile_person()
 
     async def api_profile_fact(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._profile_scope(payload.get("session"))
-        user_id = str(payload.get("user_id") or "")
-        action = str(payload.get("action") or "add")
-        store = getattr(self.engine, "profiles", None)
-        if store is None or not session_id or not user_id:
-            return error_response("缺少参数")
-        db = store.db
-        group_id = store.group_key(session_id)
-        if action == "add":
-            result = store.note_fact(
-                session_id,
-                user_id,
-                text=str(payload.get("text") or ""),
-                kind=str(payload.get("kind") or "other"),
-                evidence=str(payload.get("evidence") or "主人手动加的"),
-                context=str(payload.get("context") or ""),
-                confidence=1.0,
-                status=str(payload.get("status") or "active"),
-                pinned=bool(payload.get("pinned")),
-            )
-            if not result.get("ok"):
-                return error_response(str(result.get("reason") or "没记下来"))
-        elif action == "update":
-            fact_id = int(payload.get("id") or 0)
-            if not fact_id:
-                return error_response("缺少 id")
-            db.update_user_fact(
-                fact_id=fact_id,
-                text=str(payload.get("text")) if "text" in payload else None,
-                kind=str(payload.get("kind")) if "kind" in payload else None,
-                status=str(payload.get("status")) if "status" in payload else None,
-                pinned=bool(payload["pinned"]) if "pinned" in payload else None,
-            )
-        elif action == "delete":
-            db.delete_user_fact(fact_id=int(payload.get("id") or 0))
-        else:
-            return error_response("不认识的操作")
-        return json_response(
-            {
-                "ok": True,
-                "facts": db.list_user_facts(group_id=group_id, user_id=user_id),
-                "person": self.engine.person_payload(session_id, user_id),
-            }
-        )
+        return await web_for(self).profile.api_profile_fact()
 
     async def api_profile_bond(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._profile_scope(payload.get("session"))
-        user_id = str(payload.get("user_id") or "")
-        action = str(payload.get("action") or "note")
-        store = getattr(self.engine, "profiles", None)
-        if store is None or not session_id or not user_id:
-            return error_response("缺少参数")
-        if action == "note":
-            result = store.note_bond(
-                session_id,
-                user_id,
-                type=str(payload.get("type") or ""),
-                evidence=str(payload.get("evidence") or "主人手动设的"),
-                confidence=1.0,
-                asserted_by=str(payload.get("asserted_by") or "她的判断"),
-                policy=str(payload.get("policy") or ""),
-            )
-            if not result.get("ok"):
-                return error_response(str(result.get("reason") or "没记下来"))
-        elif action == "close":
-            store.close_bond(session_id, user_id, bond_id=int(payload.get("id") or 0))
-        elif action == "accept":
-            result = store.accept_claim(
-                session_id,
-                user_id,
-                bond_id=int(payload.get("id") or 0),
-                policy=str(payload.get("policy") or ""),
-            )
-            if not result.get("ok"):
-                return error_response(str(result.get("reason") or "认不下来"))
-        elif action == "delete":
-            store.db.delete_user_bond(bond_id=int(payload.get("id") or 0))
-        else:
-            return error_response("不认识的操作")
-        return json_response(
-            {
-                "ok": True,
-                "person": self.engine.person_payload(session_id, user_id),
-            }
-        )
+        return await web_for(self).profile.api_profile_bond()
 
     async def api_profile_affinity(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._profile_scope(payload.get("session"))
-        user_id = str(payload.get("user_id") or "")
-        store = getattr(self.engine, "profiles", None)
-        if store is None or not session_id or not user_id:
-            return error_response("缺少参数")
-        if "value" in payload:
-            row = store.profile(session_id, user_id)
-            before = float((row or {}).get("affinity") or 0.0)
-            delta = float(payload.get("value") or 0.0) - before
-        else:
-            delta = float(payload.get("delta") or 0.0)
-        result = store.adjust_affinity(
-            session_id,
-            user_id,
-            delta,
-            reason=str(payload.get("reason") or "主人调的"),
-            source="manual",
-        )
-        if not result.get("ok"):
-            return error_response(str(result.get("reason") or "没改成"))
-        return json_response(
-            {
-                "ok": True,
-                "affinity": result.get("value"),
-                "person": self.engine.person_payload(session_id, user_id),
-            }
-        )
+        return await web_for(self).profile.api_profile_affinity()
 
     async def api_profile_grudge(self):
-        """通讯录里手动管她记着的账：加一笔 / 算了 / 删掉。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._profile_scope(payload.get("session"))
-        user_id = str(payload.get("user_id") or "")
-        action = str(payload.get("action") or "add")
-        if not session_id or not user_id:
-            return error_response("缺少参数")
-        async with self.engine.session_state(session_id) as state:
-            if action == "add":
-                reason = str(payload.get("reason") or payload.get("text") or "").strip()
-                if not reason:
-                    return error_response("写一句她记着的事")
-                ok = self.engine.note_grudge(
-                    state,
-                    reason,
-                    user_id=user_id,
-                    session_id=session_id,
-                    # 手动加的不吃"每天最多一笔"那道闸（那是拦模型的）
-                    force=True,
-                )
-                if not ok:
-                    return error_response("这笔账没能记下来（记仇关着吗？）")
-            elif action == "resolve":
-                self.engine.resolve_grudge(state, user_id=user_id)
-            elif action == "delete":
-                state.grudges = [
-                    item
-                    for item in (state.grudges or [])
-                    if not (
-                        isinstance(item, dict)
-                        and str(item.get("user_id") or "") == user_id
-                    )
-                ]
-            else:
-                return error_response("不认识的操作")
-        return json_response(await self._profile_person_payload(session_id, user_id))
+        return await web_for(self).profile.api_profile_grudge()
 
     async def api_profile_forget(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._profile_scope(payload.get("session"))
-        user_id = str(payload.get("user_id") or "")
-        store = getattr(self.engine, "profiles", None)
-        if store is None or not session_id or not user_id:
-            return error_response("缺少参数")
-        removed = store.db.delete_user_profile(
-            group_id=store.group_key(session_id), user_id=user_id
-        )
-        return json_response({"ok": True, "removed": removed})
+        return await web_for(self).profile.api_profile_forget()
 
     async def api_profile_forget_all(self):
-        """通讯录上方那个「清空」：把这个会话组里她认识的人全忘掉。
-
-        只删这个 group_key 下的画像 / 事实 / 关系 / 好感日志；世界配置里的
-        关系档位（profile.bonds）和会话白名单都不动。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._profile_scope(payload.get("session"))
-        store = getattr(self.engine, "profiles", None)
-        if store is None or not session_id:
-            return error_response("缺少参数")
-        group_id = store.group_key(session_id)
-        people = store.list_people(session_id, limit=5000)
-        removed = 0
-        forgotten = 0
-        for item in people:
-            user_id = str(item.get("user_id") or "")
-            if not user_id:
-                continue
-            removed += int(
-                store.db.delete_user_profile(group_id=group_id, user_id=user_id) or 0
-            )
-            forgotten += 1
-        # 她"今天还能主动找几个人"的额度也跟着清，免得留下没人认领的计数
-        store.drop_daily_people(group_id)
-        return json_response({"ok": True, "people": forgotten, "removed": removed})
+        return await web_for(self).profile.api_profile_forget_all()
 
     async def api_profile_consolidate(self):
-        """立刻整理一次（编辑器上的"现在整理一次"）：消化这段时间的经历。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._profile_scope(payload.get("session"))
-        if not session_id:
-            return error_response("缺少 session 参数")
-        mode = str(payload.get("mode") or "full")
-        dry_run = bool(payload.get("dry_run"))
-        state_key = self.engine.state_key(session_id)
-        async with self.engine.session_state(state_key) as state:
-            result = await self.engine.consolidate_now(
-                state, mode=mode, dry_run=dry_run
-            )
-        if result is None:
-            return error_response("整理没跑起来：先确认「睡眠整理模型」可用")
-        if not result.get("ok"):
-            return json_response({"ok": False, "note": result.get("note") or "没整理出东西"})
-        return json_response(result)
+        return await web_for(self).profile.api_profile_consolidate()
 
     async def api_events(self):
-        """事件系统概览：能力值、未了的事、最近的线索。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = str(request.query.get("session", "") or "")
-        if not session_id:
-            return error_response("缺少 session 参数")
-        session_id = self._scope(session_id)
-        overview = await self.engine.event_overview(session_id)
-        return json_response(overview)
+        return await web_for(self).state_logs.api_events()
 
     async def api_persona_source(self):
-        """编辑器「从 AstrBot 导入」用：把 AstrBot 给这个会话的人设读出来。
-
-        插件默认就是用它（``world.persona.mode = astrbot``）；这里只是给个入口，
-        让用户能把手上那份人格一键抄进配置里，从此跟着预设走。
-        """
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = self._scope(request.query.get("session", ""))
-        persona = getattr(self, "persona_port", None)
-        if persona is None or not hasattr(persona, "astrbot_persona_text"):
-            return error_response("人设通道还没就绪")
-        text = await persona.astrbot_persona_text(session_id)
-        return json_response(
-            {
-                "session": session_id,
-                "text": text,
-                "chars": len(text),
-                "mode": str(getattr(self.engine.world.persona, "mode", "astrbot")),
-            }
-        )
+        return await web_for(self).persona.api_persona_source()
 
     async def api_persona_brief(self):
-        """简易人设：按人格缓存。POST 时 ``generate=true`` 表示用模型从主人设生成。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = str(
-            payload.get("session") or request.query.get("session", "") or ""
-        )
-        if not session_id:
-            return error_response("缺少 session 参数")
-        if request.method == "POST" or str(request.query.get("_method", "")).upper() == "POST":
-            if payload.get("generate"):
-                # 编辑器刚改过、还没保存的角色卡优先：向导里写完人设就点生成时，
-                # 读配置只会拿到旧那份。
-                brief = await self.engine.generate_persona_brief(
-                    session_id, persona_text=str(payload.get("persona") or "")
-                )
-                if not brief:
-                    return error_response(
-                        "生成失败：先确认「生成器模型」可用，而且这个会话能读到人设"
-                    )
-            else:
-                await self.engine.save_persona_brief(
-                    session_id, str(payload.get("brief") or "")
-                )
-            state = await self.engine.persona_brief_state(session_id)
-            return json_response({"ok": True, "persona_brief": state})
-        return json_response({"persona_brief": await self.engine.persona_brief_state(session_id)})
+        return await web_for(self).persona.api_persona_brief()
 
     def _voice_sample_payload(self) -> dict[str, Any]:
-        persona = self.engine.world.persona
-        return {
-            "samples": self.engine.persona_samples(),
-            "candidates": [
-                dict(item)
-                for item in list(getattr(persona, "sample_candidates", None) or [])
-                if isinstance(item, dict) and str(item.get("text") or "").strip()
-            ],
-            "scenes": [
-                {"id": key, "label": label}
-                for key, label in self.engine.prompts.VOICE_SCENES
-            ],
-            "per_turn": int(getattr(persona, "samples_per_turn", 3) or 3),
-            "max": int(getattr(persona, "samples_max", 12) or 12),
-            "candidates_max": int(getattr(persona, "candidates_max", 80) or 80),
-        }
+        return web_for(self).persona._voice_sample_payload()
 
     async def api_voice_samples(self):
-        """看样例库 + 可用的场景清单。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        return json_response(self._voice_sample_payload())
+        return await web_for(self).persona.api_voice_samples()
 
     async def api_voice_samples_generate(self):
-        """让内容生成模型按场景出候选（草稿，不落库）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._scope(payload.get("session"))
-        if not session_id:
-            return error_response("缺少 session（要拿它的角色卡去生成）")
-        scenes = payload.get("scenes")
-        picked = [str(item) for item in scenes] if isinstance(scenes, list) else None
-        result = await self.engine.generate_voice_samples(
-            session_id, picked, persona_text=str(payload.get("persona") or "")
-        )
-        if not result.get("ok"):
-            return error_response(str(result.get("reason") or "生成失败"))
-        return json_response({**result, **{"scenes_meta": self._voice_sample_payload()["scenes"]}})
+        return await web_for(self).persona.api_voice_samples_generate()
 
     async def api_voice_samples_from_chat(self):
-        """从近期聊天留档里挑她说过、而且被接住了的话，当样例候选（不落库）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._scope(payload.get("session"))
-        if not session_id:
-            return error_response("缺少 session")
-        try:
-            limit = max(1, min(40, int(payload.get("limit") or 12)))
-        except (TypeError, ValueError):
-            limit = 12
-        async with self.engine.session_state(session_id) as state:
-            found = self.engine.voice_sample_candidates_from_chat(state, limit=limit)
-        return json_response(
-            {"ok": True, "candidates": found, "note": "" if found else "这段时间没挑出合适的"}
-        )
+        return await web_for(self).persona.api_voice_samples_from_chat()
 
     async def api_voice_samples_save(self):
-        """把挑中的样例写进世界配置（落库前先留一份历史）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        raw_samples = payload.get("samples")
-        if not isinstance(raw_samples, list):
-            return error_response("samples 必须是数组")
-        persona = self.engine.world.persona
-        limit = max(1, int(getattr(persona, "samples_max", 12) or 12))
-        candidates_limit = max(1, int(getattr(persona, "candidates_max", 80) or 80))
-        cleaned: list[dict[str, Any]] = []
-        for index, item in enumerate(raw_samples):
-            if not isinstance(item, dict):
-                continue
-            text = " ".join(str(item.get("text") or "").split())
-            if not text:
-                continue
-            cleaned.append(
-                {
-                    "id": str(item.get("id") or f"s{index + 1}"),
-                    "scene": str(item.get("scene") or ""),
-                    "label": str(item.get("label") or ""),
-                    "move": " ".join(str(item.get("move") or "").split())[:20],
-                    "text": text[:120],
-                    "source": str(item.get("source") or "model"),
-                }
-            )
-        if len(cleaned) > limit:
-            return error_response(f"最多留 {limit} 条，先删掉几条再存")
-        # 候选池：可选一起存。攒着不动，只有「采用」才会挪进上面的样例库
-        raw_candidates = payload.get("candidates")
-        candidates: list[dict[str, Any]] | None = None
-        if isinstance(raw_candidates, list):
-            candidates = []
-            for index, item in enumerate(raw_candidates):
-                if not isinstance(item, dict):
-                    continue
-                text = " ".join(str(item.get("text") or "").split())
-                if not text:
-                    continue
-                candidates.append(
-                    {
-                        "id": str(item.get("id") or f"c{index + 1}"),
-                        "scene": str(item.get("scene") or ""),
-                        "label": str(item.get("label") or ""),
-                        "move": " ".join(str(item.get("move") or "").split())[:20],
-                        "text": text[:120],
-                        "context": " ".join(str(item.get("context") or "").split())[:60],
-                        "source": str(item.get("source") or "model"),
-                    }
-                )
-            candidates = candidates[-candidates_limit:]
-        world = self.store.raw_world()
-        persona_raw = dict(world.get("persona") or {})
-        persona_raw["samples"] = cleaned
-        if candidates is not None:
-            persona_raw["sample_candidates"] = candidates
-        if payload.get("per_turn") is not None:
-            try:
-                persona_raw["samples_per_turn"] = max(1, min(6, int(payload["per_turn"])))
-            except (TypeError, ValueError):
-                pass
-        world["persona"] = persona_raw
-        warnings = self.store.save_world(world, reason="改动声音样例")
-        self.engine.reload_config()
-        return json_response({"ok": True, "warnings": warnings, **self._voice_sample_payload()})
+        return await web_for(self).persona.api_voice_samples_save()
 
     async def api_eval_run(self):
-        """把剧本并发跑一遍：带着完整提示词，收集她的真实回复（不写任何状态）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._scope(payload.get("session"))
-        if not session_id:
-            return error_response("缺少 session")
-        rounds = payload.get("rounds")
-        if not isinstance(rounds, list) or not rounds:
-            return error_response("缺少 rounds（要按剧本跑的问题）")
-        if len(rounds) > 30:
-            return error_response("一次最多跑 30 轮")
-        try:
-            concurrency = int(payload.get("concurrency") or 3)
-        except (TypeError, ValueError):
-            concurrency = 3
-        provider_id = str(payload.get("provider_id") or "").strip()
-        llm = AstrBotLLM(self, provider_id or self.llm_provider_id, sampling=self.sampling_params())
-        director_id = str(payload.get("director_provider_id") or "").strip()
-        result = await self.engine.run_eval(
-            session_id,
-            [dict(item) for item in rounds if isinstance(item, dict)],
-            llm=llm,
-            concurrency=concurrency,
-            variant=str(payload.get("variant") or "full"),
-            director_llm=AstrBotLLM(
-                self,
-                director_id or self.judge_provider_id,
-                sampling=self.sampling_params(),
-            ),
-        )
-        if not result.get("ok"):
-            return error_response(str(result.get("reason") or "跑失败"))
-        return json_response(result)
+        return await web_for(self).persona.api_eval_run()
 
     async def api_eval_script(self):
-        """生成测评剧本：同一个剧本拿去跑不同模型，比"谁更像她"。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._scope(payload.get("session"))
-        if not session_id:
-            return error_response("缺少 session")
-        try:
-            rounds = int(payload.get("rounds") or 20)
-        except (TypeError, ValueError):
-            rounds = 20
-        result = await self.engine.generate_eval_script(session_id, rounds)
-        if not result.get("ok"):
-            return error_response(str(result.get("reason") or "生成失败"))
-        return json_response(result)
+        return await web_for(self).persona.api_eval_script()
 
     async def api_persona_review(self):
-        """体检人设：返回问题清单 + 可逐条采纳的改动（**不落库**）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._scope(payload.get("session"))
-        if not session_id:
-            return error_response("缺少 session")
-        result = await self.engine.review_persona(session_id)
-        if not result.get("ok"):
-            return error_response(str(result.get("reason") or "体检失败"))
-        return json_response(result)
+        return await web_for(self).persona.api_persona_review()
 
     async def api_persona_apply(self):
-        """把挑中的改动写进角色卡（写前自动留一份历史）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        rewrites = payload.get("rewrite") if isinstance(payload.get("rewrite"), list) else []
-        adds = payload.get("add") if isinstance(payload.get("add"), list) else []
-        result = self.engine.apply_persona_changes(rewrites, adds)
-        if not result.get("ok"):
-            return error_response(str(result.get("reason") or "应用失败"))
-        return json_response(result)
+        return await web_for(self).persona.api_persona_apply()
 
     def _guard(self, payload: dict[str, Any] | None = None) -> Any:
-        """统一鉴权：返回错误响应或 None。"""
-
-        token = request.query.get("token", "") or ""
-        if not token and isinstance(payload, dict):
-            token = str(payload.get("token", "") or "")
-        if self.auth.check(token):
-            return None
-        return error_response("需要先登录编辑器", status_code=401)
+        return web_for(self).auth._guard(payload)
 
     def _scope(self, value: Any) -> str:
-        """编辑器里选的可能是会话，也可能是会话组。
-
-        会话组要落到它的代表会话上（她的状态、日志、日程都挂在那儿）。
-        """
-
-        text = str(value or "").strip()
-        if not text:
-            return ""
-        engine = getattr(self, "engine", None)
-        if engine is None:
-            return text
-        try:
-            return engine.scope_session(text)
-        except Exception:
-            return text
+        return web_for(self).auth._scope(value)
 
     def _memory_sessions(self, value: Any) -> list[str]:
-        """记忆按会话各存一份；查的时候把同组的会话一起当条件。
-
-        编辑器里可能选的是会话组：那就展开成组里的所有会话。
-        """
-
-        engine = getattr(self, "engine", None)
-        if engine is None:
-            text = str(value or "").strip()
-            return [text] if text else []
-        try:
-            return engine.group_sessions(self._scope(value))
-        except Exception:
-            text = str(value or "").strip()
-            return [text] if text else []
+        return web_for(self).auth._memory_sessions(value)
 
     async def api_auth_status(self):
-        return json_response(
-            {
-                "password_required": self.auth.has_password(),
-                "locked_seconds": self.auth.locked(),
-                "llm_provider_id": self.llm_provider_id,
-                "tick_interval": self.tick_interval,
-                "decider_interval": self.decider_interval,
-            }
-        )
+        return await web_for(self).auth.api_auth_status()
 
     async def api_auth_login(self):
-        payload = await request.json(default={}) or {}
-        wait = self.auth.locked()
-        if wait > 0:
-            return error_response(f"失败次数过多，请 {wait} 秒后再试", status_code=429)
-        if not self.auth.has_password():
-            return json_response({"token": "", "password_required": False})
-        if not self.auth.verify(str(payload.get("password", ""))):
-            self.auth.note_failure()
-            return error_response("密码不正确", status_code=401)
-        return json_response({"token": self.auth.issue_token(), "password_required": True})
+        return await web_for(self).auth.api_auth_login()
 
     async def api_auth_logout(self):
-        payload = await request.json(default={}) or {}
-        self.auth.revoke(str(payload.get("token", "") or ""))
-        return json_response({"ok": True})
+        return await web_for(self).auth.api_auth_logout()
 
     async def api_auth_password(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        new_password = str(payload.get("new_password", "") or "")
-        if self.auth.has_password() and not self.auth.verify(
-            str(payload.get("old_password", ""))
-        ):
-            return error_response("旧密码不正确", status_code=403)
-        self.auth.set_password(new_password)
-        return json_response({"ok": True, "password_required": self.auth.has_password()})
+        return await web_for(self).auth.api_auth_password()
 
     async def api_extensions(self):
-        """扩展包：读设置与数据 / 保存设置。
-
-        插件自己不认识任何扩展；这里只是把挂上来的扩展的字段定义和值原样交给设置页。
-        """
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        if request.method.upper() == "POST":
-            payload = await request.json(default={}) or {}
-            problems: list[str] = []
-            saved = self.extension_host.save_settings(
-                dict(payload.get("values") or {}), errors=problems
-            )
-            if problems:
-                # 口径和别的接口一样：失败也是 HTTP 200，错误放在 body 里
-                return json_response(
-                    {"ok": False, "error": "；".join(problems), "saved": saved}
-                )
-            return json_response({"ok": True, "saved": saved})
-        session_id = self._scope(request.query.get("session", ""))
-        state = None
-        if session_id:
-            try:
-                state = await self.engine.load_state(session_id, cold_start=False)
-            except Exception:
-                state = None
-        return json_response(self.extension_host.snapshot(state))
-
-    # ------------------------------------------------------------------
-    # 内容迁移（T17）：先列清单，用户确认了才写盘
-    # ------------------------------------------------------------------
+        return await web_for(self).extensions.api_extensions()
 
     def _raw_world_for_migrations(self) -> dict:
-        """盘上那份 world（读不到就按空对象算：迁移只是清单，不阻断任何请求）。"""
-
-        try:
-            return self.store.raw_world()
-        except Exception:
-            return {}
+        return web_for(self).world._raw_world_for_migrations()
 
     def _raw_schedules_for_migrations(self) -> dict:
-        """盘上那份日程。日程在 ``schedules.json``，不在 ``world.json`` 里，得单独读。"""
-
-        try:
-            return self.store.raw_schedules()
-        except Exception:
-            return {}
+        return web_for(self).world._raw_schedules_for_migrations()
 
     def _pending_migrations(self) -> list:
-        raw = self._raw_world_for_migrations()
-        skipped = migration_policy.load_skipped(self.store.data_dir)
-        return migration_policy.detect_all(raw, skipped, self._raw_schedules_for_migrations())
+        return web_for(self).world._pending_migrations()
 
     def _migrations_status_line(self) -> list[str]:
-        """``/vw status`` 那一行：还有几项旧配置等着确认。"""
-
-        try:
-            count = len(self._pending_migrations())
-        except Exception:
-            return []
-        if not count:
-            return []
-        return [f"有 {count} 项旧配置可以升级（在编辑器里确认）"]
+        return web_for(self).world._migrations_status_line()
 
     async def api_get_migrations(self):
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        raw = self._raw_world_for_migrations()
-        skipped = migration_policy.load_skipped(self.store.data_dir)
-        items = migration_policy.detect_all(raw, skipped, self._raw_schedules_for_migrations())
-        return json_response(
-            {
-                "items": [item.to_dict() for item in items],
-                "skipped": sorted(skipped),
-                "world_rev": migration_policy.world_rev(raw),
-            }
-        )
+        return await web_for(self).world.api_get_migrations()
 
     async def api_apply_migrations(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        ids = payload.get("ids")
-        if not isinstance(ids, list):
-            return error_response("ids 必须是数组")
-        raw = self._raw_world_for_migrations()
-        raw_schedules = self._raw_schedules_for_migrations()
-        new_raw, new_schedules, applied, failed = migration_policy.apply_batch(
-            raw, raw_schedules, ids
-        )
-        if new_raw != raw:
-            try:
-                self.store.save_world(new_raw)
-            except ValidationError as exc:
-                return self._save_error("世界配置", exc)
-        if new_schedules != raw_schedules:
-            try:
-                self.store.save_schedules(new_schedules)
-            except ValidationError as exc:
-                return self._save_error("日程", exc)
-        if applied:
-            self.engine.reload_config()
-        return json_response(
-            {
-                "ok": not failed,
-                "applied": applied,
-                "failed": failed,
-                "world_rev": migration_policy.world_rev(new_raw),
-            }
-        )
+        return await web_for(self).world.api_apply_migrations()
 
     async def api_skip_migrations(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        ids = payload.get("ids")
-        if not isinstance(ids, list):
-            return error_response("ids 必须是数组")
-        raw = self._raw_world_for_migrations()
-        skipped, failed = migration_policy.skip_ids(
-            raw,
-            self.store.data_dir,
-            ids,
-            world_rev_value=migration_policy.world_rev(raw),
-            raw_schedules=self._raw_schedules_for_migrations(),
-        )
-        return json_response({"ok": not failed, "skipped": skipped, "failed": failed})
+        return await web_for(self).world.api_skip_migrations()
 
     async def api_get_config(self):
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        # 老版本写下的配置文件里可能缺新增的键（例如心潮回落速度），
-        # 直接返回原始 JSON 会让编辑器把它们显示成 0，一保存就把 0 写回磁盘。
-        # 这里用校验后的配置补齐已知键，同时保留用户自己加的未知键。
-        # 必须 by_alias：连线端点在模型里叫 from_（from 是 Python 关键字），
-        # 但文件里和前端读的都是 from——按字段名 dump 会让地图连线整个消失。
-        world = normalize_legacy_keys(
-            normalize_edge_keys(
-                {
-                    **self.store.raw_world(),
-                    **self.engine.world.model_dump(mode="json", by_alias=True),
-                }
-            )
-        )
-        schedules = self.store.raw_schedules()
-        if self.engine.schedules is not None:
-            schedules = {
-                **schedules,
-                **self.engine.schedules.model_dump(mode="json", by_alias=True),
-            }
-        sessions = self.store.raw_sessions()
-        if self.engine.sessions is not None:
-            sessions = {
-                **sessions,
-                **self.engine.sessions.model_dump(mode="json", by_alias=True),
-            }
-        # 动作的「亲密程度」留空 = 按内置对照表算。编辑器里要能看见**实际会用多少**，
-        # 不然用户填了空白，永远不知道这一步到底会不会满足欲求。
-        for action in world.get("actions") or []:
-            if not isinstance(action, dict):
-                continue
-            explicit = action.get("intimacy")
-            if explicit in (None, ""):
-                action["intimacy_effective"] = round(
-                    float(DEFAULT_INTIMACY.get(str(action.get("id") or ""), 0.0)), 3
-                )
-            else:
-                try:
-                    action["intimacy_effective"] = round(
-                        max(0.0, min(1.0, float(explicit))), 3
-                    )
-                except (TypeError, ValueError):
-                    action["intimacy_effective"] = 0.0
-        return json_response(
-            {
-                "world": world,
-                "schedules": schedules,
-                "sessions": sessions,
-                "warnings": self.engine.load_warnings,
-                # 模型槽位当前用的是哪个（向导里做"模型配了吗"的检查用；只有 id，没有 key）
-                "providers": self._provider_slots(),
-                # 图片转述缓存的使用情况（编辑器里显示"省了多少次识别"）
-                "vision_cache": await self._vision_cache_stats(),
-                # 本机图片资产库的现状（阶段B4：编辑器里显示占用与"清理会删掉什么"）
-                "media": self.engine.media_stats(),
-                # 当前天气：地图页顶部横幅直接用它
-                "weather": await self.engine.weather_payload(),
-                # 动作库里"哪些动作是扩展带来的"：编辑器按它把动作库分成两半
-                "extension_actions": self.extension_host.action_groups(),
-            }
-        )
+        return await web_for(self).world.api_get_config()
 
     def _world_agent_config(self) -> Any:
         """世界配置里的 agent 段（读不到就返回 ``None``）。
@@ -9886,8 +6861,6 @@ class VirtualWorldPlugin(Star):
         for name, legacy in self.AGENT_SWITCH_WORLD_KEYS:
             settings[legacy] = bool(getattr(agent, name, False))
         return settings
-
-    # ---------------- B0/WP4：供应商解析（只读，绝不抛异常） ----------------
 
     async def resolve_agent_provider_id(
         self, session_id: str | None = None
@@ -9999,8 +6972,6 @@ class VirtualWorldPlugin(Star):
             return {}
         label = str(config.get("name") or config.get("display_name") or "").strip()
         return {"id": provider_id, "label": label or provider_id}
-
-    # ---------------- B1/WP4：语义检索运行时装配 ----------------
 
     @staticmethod
     def _embedding_model_name(provider: Any) -> str:
@@ -10175,99 +7146,10 @@ class VirtualWorldPlugin(Star):
         }
 
     async def api_agent_runs(self):
-        """她调用过哪些工具（Agent 页的只读账）：一行一次 ``tool_receipt``。
-
-        **只收工具调用**：世界里的动作（移动、小睡这类）是她的日常生活，归「日志 /
-        事件」页，不在这一页出现（用户 m20782 的纠正）。
-
-        参数：``session``（留空 = 全部会话）、``limit``（1~100，默认 50）、
-        ``before``（游标 = 上一页最后一行的 id）、``only_failed``（真值字符串）。
-
-        **只读且不 500**：读不到、参数是垃圾都只是 ``ok=False`` + HTTP 200，
-        这一页是观测，出问题不该把编辑器变成一个错误页。
-        """
-
-        query = request.query
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = self._scope(query.get("session", ""))
-        limit = max(1, min(100, _positive_int(query.get("limit"), 50)))
-        before_id = _positive_int(query.get("before"), 0)
-        only_failed = str(query.get("only_failed", "") or "").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
-        )
-        try:
-            rows = await self.db.call(
-                "list_agent_runs",
-                session_id=session_id or None,
-                limit=limit,
-                before_id=before_id or None,
-                only_failed=only_failed,
-            )
-            items = build_agent_runs(rows)
-        except Exception as exc:  # noqa: BLE001 - 统一翻成中文原因
-            return json_response(
-                {"ok": False, "reason": f"读不到工具调用记录：{exc}", "session": session_id}
-            )
-        has_more = len(items) >= limit
-        return json_response(
-            {
-                "ok": True,
-                "session": session_id,
-                "only_failed": only_failed,
-                "limit": limit,
-                "count": len(items),
-                "items": items,
-                # 游标只在真可能还有下一页时给，省得前端白跑一次
-                "next_cursor": (items[-1]["id"] if items else 0) if has_more else 0,
-                "has_more": has_more,
-            }
-        )
+        return await web_for(self).agent_growth.api_agent_runs()
 
     async def api_embedding_providers(self):
-        """可选的 embedding 供应商列表：**只回 id 与显示名**。
-
-        密钥、API base 之类的机密一律不出门——前端只需要知道有哪几家、叫什么。
-        """
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        context = getattr(self, "context", None)
-        getter = getattr(context, "get_all_embedding_providers", None)
-        found: list[Any] = []
-        if callable(getter):
-            try:
-                raw = getter()
-            except Exception:
-                raw = None
-            if isinstance(raw, dict):
-                found = list(raw.values())
-            elif isinstance(raw, (list, tuple)):
-                found = list(raw)
-        providers: list[dict[str, str]] = []
-        seen: set[str] = set()
-        for provider in found:
-            info = self._embedding_public_info(provider)
-            if info and info["id"] not in seen:
-                seen.add(info["id"])
-                providers.append(info)
-        resolved = self.resolve_embedding_provider_id()
-        return json_response(
-            {
-                "providers": providers,
-                "count": len(providers),
-                "current": resolved["id"],
-                "configured": bool(resolved["id"]),
-                "reason": "" if providers else "宿主里没有登记任何 embedding 供应商",
-            }
-        )
-
-    # ---------------- embedding 供应商：编辑器里真选的入口 ----------------
+        return await web_for(self).agent_growth.api_embedding_providers()
 
     def _embedding_provider_choices(self) -> list[dict[str, str]]:
         """宿主里登记的全部 embedding 供应商（只抽 id 与显示名）。"""
@@ -10294,390 +7176,25 @@ class VirtualWorldPlugin(Star):
         return choices
 
     async def api_embedding_select(self):
-        """在编辑器里换 embedding 供应商：写插件配置，并立即重新装配。
-
-        为什么需要这个端点：宿主插件配置页的「选供应商」下拉只列**聊天**供应商——
-        ``AstrBot/dashboard/src/components/shared/ConfigItemRenderer.vue:4`` 把
-        ``_special == "select_provider"`` 的 provider-type 写死成 ``chat_completion``
-        （只有 stt / tts 有单独分支），embedding 供应商在那一页**根本选不到**
-        （用户 2026-10-20 反馈）。编辑器里给一个真能选的入口，配置照样落回插件配置，
-        宿主那页显示的值也跟着变。
-
-        换完要重新装配：向量空间指纹里带着供应商 id，换了就是新空间，旧索引按
-        "指纹变了"自动重攒（不清谈资本体）。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        wanted = str(payload.get("provider_id") or "").strip()
-        choices = self._embedding_provider_choices()
-        known = {item["id"] for item in choices}
-        if wanted and wanted not in known:
-            return json_response(
-                {
-                    "ok": False,
-                    "reason": f"宿主里没有这个 embedding 供应商：{wanted}",
-                    "providers": choices,
-                },
-                status_code=400,
-            )
-        config = getattr(self, "config", None)
-        before = str(getattr(self, "embedding_provider_id", "") or "")
-        if config is not None:
-            try:
-                config["embedding_provider_id"] = wanted
-            except Exception as exc:  # noqa: BLE001
-                return json_response(
-                    {"ok": False, "reason": f"写插件配置失败：{exc}"}, status_code=500
-                )
-        self.embedding_provider_id = wanted
-        saved = False
-        save_error = ""
-        save = getattr(config, "save_config", None) if config is not None else None
-        if callable(save):
-            try:
-                save()
-                saved = True
-            except Exception as exc:  # noqa: BLE001
-                save_error = str(exc)
-        # 重新装配：清掉缓存，让 _assemble_embedding_runtime 按新 id 走一遍
-        self._embedding_runtime = None
-        self._topic_index_queue = None
-        self._embedding_space = None
-        self._embedding_dim = 0
-        self._embedding_dim_source = ""
-        self._embedding_model = ""
-        runtime, queue = self._assemble_embedding_runtime()
-        self._embedding_runtime = runtime
-        self._topic_index_queue = queue
-        self._install_embedding_runtime(runtime, queue)
-        space = getattr(self, "_embedding_space", None)
-        return json_response(
-            {
-                "ok": True,
-                "provider_id": wanted,
-                "previous": before,
-                "saved": saved,
-                "save_error": save_error,
-                "configured": bool(wanted),
-                "model": str(getattr(self, "_embedding_model", "") or ""),
-                "dim": int(getattr(self, "_embedding_dim", 0) or 0),
-                "space_fingerprint": str(getattr(space, "fingerprint", "") or ""),
-                "reason": "" if runtime is not None else str(
-                    getattr(self, "_embedding_assembly_problem", "") or ""
-                ),
-            }
-        )
+        return await web_for(self).agent_growth.api_embedding_select()
 
     async def api_embedding_status(self):
-        """检索与索引状态（只读）：配置、向量空间指纹、条数、最近一次错误。
-
-        键名与 B0 **一个都没改**，只是把占位的计数换成了真值：``indexed_count``
-        走 ``count_topic_vectors``，``pending_count`` 走索引队列的 ``pending_count()``。
-        未配置时 ``configured=False``、两个计数恒 0、不查向量表、**不做任何实例
-        查找**；这个端点只读，不写任何东西、也不发消息。字段全用英文小写下划线，
-        **任何秘钥类字段都不出现在响应里**。
-        """
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        view = self._embedding_runtime_view()
-        resolved = view["resolved"]
-        runtime = view["runtime"]
-        queue = view["queue"]
-        space = view["space"]
-        payload: dict[str, Any] = {
-            "configured": bool(resolved["id"]),
-            "provider_id": resolved["id"],
-            "provider_source": resolved["source"],
-            "model": view["model"],
-            "dim": view["dim"],
-            "space_fingerprint": str(getattr(space, "fingerprint", "") or ""),
-            "indexed_count": 0,
-            "pending_count": 0,
-            "pending_note": "",
-            # 最近一次错误：优先队列的（索引真失败才是用户要看的），
-            # 其次适配器自己的，最后回落到引擎写在插件上的那条。
-            "last_error": "",
-            "reason": resolved["reason"] or view["problem"],
-        }
-        if not resolved["id"]:
-            payload["pending_note"] = "未配置 embedding 供应商，语义检索关闭，待索引条数恒为 0"
-            return json_response(payload)
-
-        payload["pending_note"] = "语义检索没装起来，待索引条数按 0 报"
-        if runtime is None:
-            # 配置了但装配不起来（取不到实例 / 问不到维度），原因已经写在 reason 里
-            payload["last_error"] = view["problem"]
-            return json_response(payload)
-
-        if queue is not None and bool(getattr(queue, "configured", False)):
-            try:
-                payload["pending_count"] = int(await queue.pending_count())
-                payload["pending_note"] = ""
-            except Exception as exc:
-                payload["pending_note"] = f"取待索引条数失败（按 0 报）：{exc}"
-
-        last_error = ""
-        if queue is not None:
-            last_error = str(getattr(queue, "last_error", "") or "")
-        if not last_error:
-            last_error = str(getattr(runtime, "last_error", "") or "")
-        if not last_error:
-            last_error = str(getattr(self, "embedding_last_error", "") or "")
-        payload["last_error"] = last_error
-
-        # 已索引 = **当前这个向量空间里可用的**向量条数（按空间过滤，
-        # 换了模型/维度是换空间，旧行不该算进新空间的头）
-        try:
-            payload["indexed_count"] = int(
-                await self.db.call(
-                    "count_topic_vectors",
-                    provider_id=resolved["id"],
-                    space_fingerprint=str(getattr(space, "fingerprint", "") or ""),
-                    status="ready",
-                )
-            )
-        except Exception as exc:
-            payload["indexed_count"] = 0
-            payload["reason"] = payload["reason"] or f"读向量表条数失败（按 0 报）：{exc}"
-        return json_response(payload)
+        return await web_for(self).agent_growth.api_embedding_status()
 
     async def api_embedding_index_clear(self):
-        """清空语义索引（唯一的写操作）：只清索引队列 + 该 scope 的向量行。
-
-        管理员校验沿用本文件既有的 ``_guard()``（编辑器登录＝管理员）；可选
-        ``scope_id``（缺省＝全部会话组，因为 B1 **只按会话组隔离**）。
-        **绝不动谈资本体与来源事件**：只调队列的 ``clear``，它内部只碰
-        ``topic_index_queue`` 与 ``topic_vectors`` 两张表。
-        """
-
-        try:
-            payload = await request.json(default={}) or {}
-        except Exception:
-            payload = {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        if not isinstance(payload, dict):
-            payload = {}
-        scope_raw = str(payload.get("scope_id") or "").strip()
-        scope_id = self._scope(scope_raw) if scope_raw else ""
-        view = self._embedding_runtime_view()
-        resolved = view["resolved"]
-        queue = view["queue"]
-        reason = ""
-        cleared_queue = 0
-        cleared_vectors = 0
-        if not resolved["id"]:
-            reason = "未配置 embedding 供应商，语义检索关闭，没有索引可清"
-        elif queue is None:
-            reason = view["problem"] or "语义检索没装起来，没有索引可清"
-        else:
-            # 两张表分开数：queue 只报队列行数，向量行单独报，两个计数才分得清。
-            # 队列的 clear() 返回的是「队列行 + 向量行」的和，这里不用它报数。
-            fingerprint = str(getattr(view["space"], "fingerprint", "") or "")
-            try:
-                cleared_queue = int(
-                    await self.db.call("clear_topic_index", scope_id=scope_id or None)
-                )
-                cleared_vectors = int(
-                    await self.db.call(
-                        "delete_topic_vectors_for_scope",
-                        provider_id=resolved["id"],
-                        space_fingerprint=fingerprint,
-                        scope_id=scope_id,
-                    )
-                )
-            except Exception as exc:
-                reason = f"清索引失败：{exc}"
-        return json_response(
-            {
-                "cleared_queue": cleared_queue,
-                "cleared_vectors": cleared_vectors,
-                "scope_id": scope_id,
-                "reason": reason,
-            }
-        )
+        return await web_for(self).agent_growth.api_embedding_index_clear()
 
     async def api_embedding_index_rescan(self):
-        """重建语义索引：把"当前有效、但当前空间里还没有向量"的谈资重新入队。
-
-        这是 ``TopicIndexQueue.rescan`` 的**唯一触发路径**（改动前宿主侧只注册了
-        providers / status / index/clear，换 provider、换模型维度、或者早于索引功能建
-        的老谈资都永远补不上向量）。可选 ``scope_id`` 缺省＝全部会话组，给了就只重扫
-        那一组；可选 ``limit`` 限制一次入队的条数（缺省走队列自己的 ``DEFAULT_RESCAN_LIMIT``），
-        想一次扫完就传个大值。
-
-        **渐进不阻塞**：这里只负责把作业行排上，真正的向量由队列后台 tick 算（和素材登记
-        、手工谈资同一条路），所以返回的 ``added`` 是"这次排上的条数"，不是"算完的条数"。
-        没配 provider / 队列没装起来时**返回 ok + 中文说明、不 500**，前端照常显示。
-        """
-
-        try:
-            payload = await request.json(default={}) or {}
-        except Exception:
-            payload = {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        if not isinstance(payload, dict):
-            payload = {}
-        scope_raw = str(payload.get("scope_id") or "").strip()
-        scope_id = self._scope(scope_raw) if scope_raw else ""
-        view = self._embedding_runtime_view()
-        resolved = view["resolved"]
-        queue = view["queue"]
-        reason = ""
-        added = 0
-        cleared = 0
-        if not resolved["id"]:
-            reason = "未配置 embedding 供应商，语义检索关闭，没有索引可重建"
-        elif queue is None:
-            reason = view["problem"] or "语义检索没装起来，没有索引可重建"
-        else:
-            limit = payload.get("limit")
-            kwargs: dict[str, Any] = {"scope_id": scope_id}
-            if limit is not None:
-                kwargs["limit"] = limit
-            try:
-                outcome = await queue.rescan(**kwargs) or {}
-                added = int(outcome.get("added") or 0)
-                cleared = int(outcome.get("cleared") or 0)
-            except Exception as exc:
-                reason = f"重建索引失败：{exc}"
-        return json_response(
-            {
-                "ok": True,
-                "added": added,
-                "cleared": cleared,
-                "scope_id": scope_id,
-                "reason": reason,
-            }
-        )
+        return await web_for(self).agent_growth.api_embedding_index_rescan()
 
     async def api_embedding_memory_rebuild(self):
-        """一键重建记忆向量：清掉"不属于当前向量空间"的旧行，返回清掉的条数。
-
-        记忆的向量是**按轮现算 + 缓存**的（不排队、不落索引），所以"重建"不等于"重新
-        算一遍"：
-
-        * 换了 embedding 模型 → 空间指纹变了 → 旧空间的缓存下次召回一律不会命中，留着
-          只是占地方；这个端点把它们清掉，下一轮自然按新模型算。
-        * 没换模型时它几乎什么都不做（当前空间的行原样保留），所以可以随便点。
-
-        没配 provider 时返回 ok + 中文说明、不 500；``force`` 传 true 时连当前空间的缓存
-        一起清（想彻底重算时用）。
-        """
-
-        try:
-            payload = await request.json(default={}) or {}
-        except Exception:
-            payload = {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        if not isinstance(payload, dict):
-            payload = {}
-        force = bool(payload.get("force"))
-        view = self._embedding_runtime_view()
-        resolved = view["resolved"]
-        queue = view["queue"]
-        cleared = 0
-        remaining = 0
-        reason = ""
-        if not resolved["id"]:
-            reason = "未配置 embedding 供应商，记忆不走向量通道，没有缓存要清"
-        else:
-            provider_id = str(resolved["id"])
-            space = view.get("space")
-            fingerprint = str(getattr(space, "fingerprint", "") or "")
-            if not fingerprint:
-                reason = "向量空间还没定下来（缺空间指纹），这次不清缓存"
-            else:
-                try:
-                    if force:
-                        cleared = int(
-                            await self.db.call(
-                                "delete_memory_vectors_for_space",
-                                provider_id=provider_id,
-                                space_fingerprint=fingerprint,
-                            )
-                            or 0
-                        )
-                    else:
-                        cleared = int(
-                            await self.db.call(
-                                "delete_memory_vectors_not_in_space",
-                                provider_id=provider_id,
-                                space_fingerprint=fingerprint,
-                            )
-                            or 0
-                        )
-                    remaining = int(
-                        await self.db.call(
-                            "count_memory_vectors", provider_id=provider_id
-                        )
-                        or 0
-                    )
-                except Exception as exc:
-                    reason = f"清记忆向量缓存失败：{exc}"
-        warm: dict[str, Any] = {"started": False, "running": False, "reason": "未配置 embedding 供应商"}
-        if resolved["id"] and bool(payload.get("warm", True)):
-            engine = getattr(self, "engine", None)
-            starter = getattr(engine, "start_memory_warm", None)
-            if starter is not None:
-                try:
-                    warm = starter(limit=int(payload.get("limit") or 0) or 0)
-                except Exception as exc:
-                    warm = {"started": False, "running": False, "reason": f"预热没起来：{exc}"}
-        return json_response(
-            {
-                "ok": True,
-                "cleared": cleared,
-                "remaining": remaining,
-                "force": force,
-                "provider_id": str(resolved["id"]),
-                "reason": reason,
-                "warm": warm,
-            }
-        )
+        return await web_for(self).agent_growth.api_embedding_memory_rebuild()
 
     async def api_embedding_memory_warm(self):
-        """记忆向量预热进度：按钮点完轮询这一个端点就够了（只读，不触发任何工作）。"""
-
-        engine = getattr(self, "engine", None)
-        reader = getattr(engine, "memory_warm_state", None)
-        if reader is None:
-            return json_response({"ok": True, "running": False, "reason": "引擎还没起来"})
-        try:
-            state = reader()
-        except Exception as exc:
-            return json_response({"ok": False, "running": False, "reason": f"读预热进度失败：{exc}"})
-        return json_response({"ok": True, **dict(state or {})})
+        return await web_for(self).agent_growth.api_embedding_memory_warm()
 
     async def _vision_cache_stats(self) -> dict[str, Any]:
-        try:
-            stats = await self.db.call("image_cache_stats")
-        except Exception:
-            stats = {"entries": 0, "hits": 0}
-        vision = getattr(self, "vision", None)
-        stats["session_hits"] = int(getattr(vision, "hits", 0) or 0)
-        return stats
-
-    # ---- A5：保存与生成入口统一（动作的 discovery 派生信息） ----------------
-    #
-    # 设计口径（`.vwtest/embedding-b-work-arrangement.md` §11.3 A5 那条 + 用户拍板）：
-    # 保存世界配置时**只比较影响派生信息的字段**（A3 的 `DISCOVERY_INPUT_FIELDS` 白名单，
-    # 25 个权威字段），指纹变了才入队——只改图标 / 排序 / 名字以外的展示字段一律不花钱；
-    # 删除 / 停用**立即失效**；批量保存靠队列的唯一键 `(kind, target_id, input_hash)` 去重；
-    # 人工锁定的字段由 A3 的 `merge_derived` 兜住（冲突要如实回报，不静默覆盖）。
-    #
-    # 模型生成的草稿走同一条路：`/generate/actions` 只返回草稿，用户勾选保存之后同样经过
-    # 这里入队——两个入口共用一套校验、一份缓存、一个队列（A5 第 5 条要求）。
+        return await web_for(self).agent_growth._vision_cache_stats()
 
     ACTION_DISCOVERY_KIND = "action_discovery"
 
@@ -10949,12 +7466,7 @@ class VirtualWorldPlugin(Star):
         return outcome
 
     async def api_action_discovery_status(self):
-        """`GET /actions/discovery`：谁还缺派生信息、队列里压了多少。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        return json_response(await self._action_discovery_report())
+        return await web_for(self).world.api_action_discovery_status()
 
     def _action_sources(self) -> dict[str, str]:
         """每个动作**是谁给的**：world（自己配的）/ builtin（内置回退）/ extension（扩展包）。
@@ -11105,149 +7617,14 @@ class VirtualWorldPlugin(Star):
         return report
 
     async def api_action_discovery_rebuild(self):
-        """`POST /actions/discovery/rebuild`：批量重整理（可只给 `ids`）。
-
-        ``mode``：
-        - ``fill``（默认）：**补缺**——已经有同样作业在队列里就算重复跳过，不重复花模型钱；
-        - ``force``：**强制重算**——已经整理好（ready 且指纹对得上）的也重排一遍。
-
-        返回逐类计数（P0-2 / CNT01），别再用一个 ``queued`` 把"停用跳过 / 只读 / 重复"混在一起：
-        用户看见的就是「本次新增排队 N / 重复跳过 M / 停用 K / 扩展只读 R」。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        wanted = payload.get("ids")
-        ids = [str(item) for item in wanted] if isinstance(wanted, list) else []
-        mode = "force" if str(payload.get("mode") or "").lower() == "force" else "fill"
-        queue = self._action_discovery_queue()
-        queued = 0
-        skipped = 0
-        disabled = 0
-        readonly = 0
-        not_found = 0
-        sources = self._action_sources()
-        try:
-            raw = self.store.raw_world()
-        except Exception:
-            raw = {}
-        candidates = [item for item in list((raw or {}).get("actions") or ()) if isinstance(item, dict)]
-        seen: set[str] = set()
-        for item in candidates:
-            action_id = str(item.get("id") or "")
-            if not action_id:
-                continue
-            if ids and action_id not in ids:
-                continue
-            seen.add(action_id)
-            if not bool(item.get("enabled", True)):
-                disabled += 1
-                continue
-            if await queue.enqueue(
-                self.ACTION_DISCOVERY_KIND,
-                action_id,
-                payload=item,
-                source_revision=str(item.get("source_revision") or ""),
-                force=mode == "force",
-            ):
-                queued += 1
-            else:
-                skipped += 1
-        # 只想重排某几个，但那几个只在扩展里 / 运行时才有：说清楚，不装作"已完成"
-        for action_id in ids:
-            if action_id in seen:
-                continue
-            source = sources.get(action_id, "")
-            if source == "extension":
-                readonly += 1
-            elif not source:
-                not_found += 1
-        bits = [f"本次新增排队 {queued} 个"]
-        if skipped:
-            bits.append(f"重复跳过 {skipped} 个")
-        if disabled:
-            bits.append(f"停用跳过 {disabled} 个")
-        if readonly:
-            bits.append(f"扩展只读 {readonly} 个（源文件不可写）")
-        if not_found:
-            bits.append(f"没有这个动作 {not_found} 个")
-        return json_response(
-            {
-                "ok": True,
-                "mode": mode,
-                "queued": queued,
-                "skipped": skipped,
-                "disabled": disabled,
-                "readonly": readonly,
-                "not_found": not_found,
-                "note": "，".join(bits) if (queued or skipped or disabled or readonly) else "没有需要重排的动作",
-            }
-        )
+        return await web_for(self).world.api_action_discovery_rebuild()
 
     async def api_action_discovery_tidy(self):
-        """`POST /actions/discovery/tidy`：**现在扫一次**（用户 m29086 的「立即整理一次」）。
-
-        平时它自己会扫（睡着每 5 分钟、醒着每小时），这个接口只是让人不用等：
-        扫完把结果交回去——扫了几条、缺几条、排了几条进队列。**全都有简述时
-        一条都不排、也不调模型**，所以点它不会白花钱。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        try:
-            outcome = await self.engine.auto_tidy_actions(force=True)
-        except Exception as exc:
-            return json_response({"ok": False, "error": f"扫不动：{exc}"}, status_code=500)
-        return json_response({"ok": True, **outcome, "auto_tidy": self.engine.auto_tidy_section()})
+        return await web_for(self).world.api_action_discovery_tidy()
 
     async def api_action_discovery_preview(self):
-        """`POST /actions/discovery/preview`：**预览差异**（不改任何东西）。
+        return await web_for(self).world.api_action_discovery_preview()
 
-        预览的是"代码现在能自己算出来什么"：每个待整理动作给出**回退简述**（不花钱的那份）
-        与当前已存的简述、以及它为什么会过期（指纹对不上 / 整理器版本变了 / 上次失败）。
-        真正的模型产出要在重整理之后才看得到——这一步只是让用户先知道"会动哪些"。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        report = await self._action_discovery_report()
-        rows: list[dict[str, Any]] = []
-        for item in report.get("missing") or []:
-            action_id = str(item.get("id") or "")
-            definition = self._action_definition(action_id) or {}
-            discovery = action_discovery_policy.discovery_of(definition)
-            rows.append(
-                {
-                    "id": action_id,
-                    "name": item.get("name") or "",
-                    "before_summary": str(getattr(discovery, "summary", "") or ""),
-                    "before_when": str(getattr(discovery, "when_to_use", "") or ""),
-                    "after_summary": item.get("fallback_summary") or "",
-                    "reason": _action_discovery_reason(definition),
-                    "needs_expand": bool(item.get("needs_expand")),
-                }
-            )
-        return json_response(
-            {
-                "ok": True,
-                "count": len(rows),
-                "rows": rows,
-                "note": (
-                    "这些动作整理后会换一段更短的简述；现在列的是代码能算出来的那份，"
-                    "真正的模型产出在重整理之后生效"
-                    if rows
-                    else "没有需要整理的动作"
-                ),
-            }
-        )
-
-    #: 「恢复默认」能单独重置的几块（用户 m08826：新版默认值老用户享受不到）。
     RESET_SECTIONS: dict[str, tuple[str, ...]] = {
         "persona": ("persona", "gender", "bot_name"),
         "memory": ("memory", "persons", "relationships", "profile"),
@@ -11270,1343 +7647,177 @@ class VirtualWorldPlugin(Star):
     }
 
     async def api_reset_config(self):
-        """把勾中的那几块配置恢复成默认值，没勾的原样保留。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        wanted = payload.get("sections")
-        if not isinstance(wanted, list) or not wanted:
-            return error_response("sections 要给出要恢复的那几块")
-        picked = [str(item).strip() for item in wanted if str(item).strip()]
-        unknown = [item for item in picked if item not in self.RESET_SECTIONS]
-        if unknown:
-            return error_response(f"认不出这几块：{'、'.join(unknown)}")
-        try:
-            raw = dict(self.store.raw_world() or {})
-        except Exception:
-            raw = {}
-        # DEFAULT_WORLD 里只有一部分键（limits/context/memory 这些走模型默认值），
-        # 所以先拿 DEFAULT_WORLD，缺的键再从 WorldConfig 的默认值补。
-        model_defaults = WorldConfig().model_dump(mode="json", by_alias=True)
-        fresh = json.loads(json.dumps(DEFAULT_WORLD))
-        for key, value in model_defaults.items():
-            fresh.setdefault(key, value)
-        touched: dict[str, list[str]] = {}
-        for name in picked:
-            keys = self.RESET_SECTIONS[name]
-            for key in keys:
-                if key in fresh:
-                    raw[key] = fresh[key]
-                    touched.setdefault(name, []).append(key)
-        try:
-            warnings = self.store.save_world(raw)
-        except ValidationError as exc:
-            return self._save_error("世界配置", exc)
-        self.engine.reload_config()
-        return json_response(
-            {
-                "ok": True,
-                "applied": picked,
-                "keys": touched,
-                "warnings": warnings,
-                "note": "只重置了勾中的几块；人设、记忆、谈资没勾的都没动。",
-            }
-        )
+        return await web_for(self).world.api_reset_config()
 
     async def api_put_world(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        world = payload.get("world")
-        if not isinstance(world, dict):
-            return error_response("world 必须是对象")
-        world = self._without_extension_actions(world)
-        try:
-            before = self.store.raw_world()
-        except Exception:
-            before = {}
-        try:
-            warnings = self.store.save_world(world)
-        except ValidationError as exc:
-            return self._save_error("世界配置", exc)
-        self.engine.reload_config()
-        # A5：保存之后顺手把"派生信息该重算"的动作排进整理队列（只比较 25 个权威字段，
-        # 只改图标/排序不入队）。失败只记日志——保存本身已经成功了。
-        try:
-            counts = await self._sync_action_discovery(before, world)
-        except Exception as exc:
-            self.logger.warning(f"动作整理入队失败（保存已完成）：{exc}")
-            counts = {}
-        if counts.get("queued"):
-            warnings = list(warnings or []) + [
-                f"有 {int(counts['queued'])} 个动作的说明要重新整理（后台慢慢做，不影响她用）"
-            ]
-        return json_response({"ok": True, "warnings": warnings, "discovery": counts})
+        return await web_for(self).world.api_put_world()
 
     def _without_extension_actions(self, world: dict[str, Any]) -> dict[str, Any]:
-        """存世界配置前把扩展带来的动作摘掉。
-
-        这些动作是扩展在加载时提供的，不属于用户的配置：留着的话，
-        扩展一旦停用 / 卸载，它们就会变成一堆没人认领、也删不干净的动作。
-        """
-
-        owned = self.extension_host.owned_actions()
-        actions = world.get("actions")
-        if not owned or not isinstance(actions, list):
-            return world
-        kept = [
-            item
-            for item in actions
-            if not (isinstance(item, dict) and str(item.get("id") or "") in owned)
-        ]
-        if len(kept) == len(actions):
-            return world
-        return {**world, "actions": kept}
+        return web_for(self).world._without_extension_actions(world)
 
     async def api_schedule_repeat_preview(self):
-        """编辑器改频率时先问一句：这套配置到底会翻译成什么时候触发。
-
-        前端只能猜「每天 08:30」这一层；「工作日」「每 90 分钟」「跨午夜」各有边界，
-        所以 cron 表达式与「下一次」都由后端用同一套模型算（见 ``models.repeat_preview``）。
-        参数不对返回 ``ok: false`` + 中文原因，不抛 500。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        if not isinstance(payload, dict):
-            return error_response("频率必须是对象")
-        try:
-            result = repeat_preview(payload)
-        except Exception as exc:  # 模型或 cron 里没想到的错，也不能 500
-            return error_response(f"频率预览失败：{exc}")
-        # ok 与否都走 200：这不是请求失败，是「你写的这个频率对不对」的答案
-        return json_response(result)
+        return await web_for(self).world.api_schedule_repeat_preview()
 
     async def api_put_schedules(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        schedules = payload.get("schedules")
-        if not isinstance(schedules, dict):
-            return error_response("schedules 必须是对象")
-        # 工具 / 指令型步骤缺「想干什么」时，让内容生成模型补一句写进配置：
-        # 运行时就不用再猜，也不会因为缺意图被跳过。
-        schedules, filled = await self.engine.fill_schedule_intents(schedules)
-        # 落点归一化：旧存档里「会话组 + 具体会话」混着存的，保存前统一成一种，
-        # 并把"我替你按什么存了"作为人话提示交回编辑器（不静默丢用户的选择）。
-        schedules, landing_warnings = self.engine.normalize_schedule_sessions(schedules)
-        try:
-            warnings = self.store.save_schedules(schedules)
-        except ValidationError as exc:
-            return self._save_error("日程", exc)
-        self.engine.reload_config()
-        return json_response(
-            {
-                "ok": True,
-                "warnings": [*landing_warnings, *warnings],
-                "filled": filled,
-                "schedules": schedules,
-            }
-        )
+        return await web_for(self).world.api_put_schedules()
 
     async def api_put_sessions(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        sessions = payload.get("sessions")
-        if not isinstance(sessions, dict):
-            return error_response("sessions 必须是对象")
-        before = set(self.engine.enabled_session_ids())
-        try:
-            warnings = self.store.save_sessions(sessions)
-        except ValidationError as exc:
-            return self._save_error("会话列表", exc)
-        self.engine.reload_config()
-        # 这次新启用的会话：如果临时会话被 ended / expired 掐着，跟着复位成 active
-        # （审查 H2：不能留下"启用着但消息被吞"的状态）
-        newly_enabled = [
-            umo for umo in self.engine.enabled_session_ids() if umo not in before
-        ]
-        if newly_enabled:
-            await self._revive_temp_sessions(newly_enabled)
-        return json_response({"ok": True, "warnings": warnings})
+        return await web_for(self).world.api_put_sessions()
 
     async def api_temp_sessions(self):
-        """临时会话列表（用户 m00001 需求 12）：活跃 / 已结束 / 已归档。
-
-        只读一张表：``state`` 决定分到哪一栏，``archived`` 决定要不要默认收起来。
-        摘要与来源都在行里，编辑器不再二次查询。
-        """
-
-        try:
-            rows = list(
-                await self.engine.db.call("list_temp_sessions", limit=1000) or []
-            )
-        except Exception as exc:  # noqa: BLE001 - 打不开就回空表，别让页面报错
-            self.logger.debug(f"[virtual_world] 临时会话列表没读出来：{exc}")
-            rows = []
-        items: list[dict[str, Any]] = []
-        for row in rows:
-            try:
-                item = dict(row)
-            except Exception:  # noqa: BLE001
-                continue
-            items.append(
-                {
-                    "umo": str(item.get("umo") or ""),
-                    "origin": str(item.get("origin") or ""),
-                    "source": str(item.get("source") or "private"),
-                    "state": str(item.get("state") or "ended"),
-                    "created_at": int(item.get("created_at") or 0),
-                    "expires_at": int(item.get("expires_at") or 0),
-                    "rounds": int(item.get("rounds") or 0),
-                    "ended_at": int(item.get("ended_at") or 0),
-                    "end_reason": str(item.get("end_reason") or ""),
-                    "summary": str(item.get("summary") or ""),
-                    "relation_at_end": str(item.get("relation_at_end") or ""),
-                    "archived": bool(int(item.get("archived") or 0)),
-                }
-            )
-        cfg = getattr(self.engine.world, "temp_session", None)
-        return json_response(
-            {
-                "ok": True,
-                "items": items,
-                "config": {
-                    "enabled": bool(getattr(cfg, "enabled", True)),
-                    "ttl_minutes": int(getattr(cfg, "ttl_minutes", 30) or 0),
-                    "max_rounds": int(getattr(cfg, "max_rounds", 20) or 0),
-                    "familiar_keep": bool(getattr(cfg, "familiar_keep", True)),
-                    "familiar_level": int(getattr(cfg, "familiar_level", 4) or 0),
-                    "group_temp": bool(getattr(cfg, "group_temp", True)),
-                },
-            }
-        )
+        return await web_for(self).profile.api_temp_sessions()
 
     async def api_temp_session_archive(self):
-        """归档 / 恢复一条临时会话（body: ``umo``、``archived``）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        umo = str(payload.get("umo") or "").strip()
-        if not umo:
-            return error_response("umo 不能为空")
-        archived = bool(payload.get("archived", True))
-        try:
-            changed = await self.engine.db.call(
-                "set_temp_session_archived", umo=umo, archived=archived
-            )
-        except Exception as exc:  # noqa: BLE001
-            return error_response(f"归档没写进去：{exc}")
-        if not changed:
-            return error_response("没有这条临时会话")
-        revived = 0
-        if not archived:
-            # 「恢复」不只是把 archived 抹掉（审查 H2-3）：ended / expired 的行还得
-            # 清 state、把白名单那一行重新启用，否则恢复完照样被吞。
-            row = await self.engine.db.call("get_temp_session", umo=umo) or {}
-            if str(row.get("state") or "") in ("ended", "expired"):
-                self.store.add_session(
-                    umo,
-                    session_type="private",
-                    temporary=True,
-                    # 来源照原样带过去：空串 = 不知道（用户 m00001 追加需求）。
-                    # 别折回 umo 自己——"自己指自己"是历史写法，会被当成无效来源。
-                    temp_origin=str(row.get("origin") or ""),
-                    temp_source=str(row.get("source") or "private"),
-                    snapshot=True,
-                )
-                self.engine.reload_config()
-                revived = await self._revive_temp_sessions([umo])
-        # 内存镜像跟着改，页面不用等下一次热加载
-        row = self.engine.temp_sessions.get(umo)
-        if row is not None:
-            row["archived"] = 1 if archived else 0
-        return json_response(
-            {
-                "ok": True,
-                "umo": umo,
-                "archived": archived,
-                "state": str(
-                    (await self.engine.db.call("get_temp_session", umo=umo) or {}).get(
-                        "state"
-                    )
-                    or ""
-                ),
-                "revived": revived,
-            }
-        )
+        return await web_for(self).profile.api_temp_session_archive()
 
     async def api_temp_session_release(self):
-        """解除接管（审查 H2 / 需求 12）：body ``umo``。
-
-        语义：这条临时会话置 ``released``、白名单里的 ``enabled`` 关掉并摘掉临时
-        标记。之后这个 umo 的消息不再被她吞，回到宿主默认路由（其它插件 / 默认
-        LLM 照常接）。摘要与轮数留着给编辑器看。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        umo = str(payload.get("umo") or "").strip()
-        if not umo:
-            return error_response("umo 不能为空")
-        try:
-            ok = await self.engine.release_temp_session(umo)
-        except Exception as exc:  # noqa: BLE001
-            return error_response(f"解除接管没写进去：{exc}")
-        if not ok:
-            return error_response("没有这条临时会话")
-        return json_response({"ok": True, "umo": umo, "state": "released"})
+        return await web_for(self).profile.api_temp_session_release()
 
     @staticmethod
     def _save_error(label: str, exc: Exception):
-        """保存没过校验：给一句人话 + 具体是哪一项，别把英文校验串直接丢给用户。"""
-
-        problems: list[str] = []
-        try:
-            for item in exc.errors():  # type: ignore[attr-defined]
-                where = " / ".join(str(part) for part in (item.get("loc") or []))
-                message = str(item.get("msg") or "").strip()
-                problems.append(f"{where}：{message}" if where else message)
-        except Exception:
-            problems = []
-        detail = "；".join(part for part in problems if part)[:500]
-        return error_response(
-            f"{label}没通过校验，这次没有保存（改动还在编辑器里，改完再存一次）。"
-            + (f"\n{detail}" if detail else f"\n{exc}")
-        )
+        return web_for(None).world._save_error(label, exc)
 
     async def api_generate_actions(self):
-        """批量生成动作草稿（只返回草稿，用户在编辑器里勾选后才保存）。
-
-        传 ``node`` 就是"只给这个地点生成"，否则按 ``zone`` 里的每个地点生成。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        zone_id = str(payload.get("zone", "") or "").strip()
-        node_id = str(payload.get("node", "") or "").strip()
-        if not zone_id and node_id:
-            zone_id = self.engine.world.zone_of(node_id)
-        if not zone_id:
-            return error_response("缺少 zone 参数")
-        result = await self.engine.generate_actions_for_zone(
-            zone_id,
-            payload.get("per_node"),
-            node_ids=[node_id] if node_id else None,
-        )
-        return json_response(result)
+        return await web_for(self).world.api_generate_actions()
 
     async def api_generate_nodes(self):
-        """按区域批量生成地点草稿（含自动摆位与自动连线）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        zone_id = str(payload.get("zone", "") or "").strip()
-        if not zone_id:
-            return error_response("缺少 zone 参数")
-        result = await self.engine.generate_nodes_for_zone(
-            zone_id, payload.get("count")
-        )
-        return json_response(result)
+        return await web_for(self).world.api_generate_nodes()
 
     async def api_tools(self):
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        tools = self.engine.available_tools()
-        schemas = self.engine.tool_schemas()
-        sources = self.engine.tool_sources()
-        plugins = self.engine.tool_owners()
-        return json_response(
-            {
-                "tools": [
-                    {
-                        "name": name,
-                        "description": desc,
-                        "parameters": schemas.get(name, {}),
-                        "param_text": self.engine.tool_param_text(name),
-                        "source": sources.get(name, "plugin"),
-                        "plugin": plugins.get(name, ""),
-                    }
-                    for name, desc in tools.items()
-                ],
-                "global_allowed": self.engine.world.global_allowed_tools,
-            }
-        )
+        return await web_for(self).world.api_tools()
 
     async def api_reload(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        warnings = self.engine.reload_config()
-        return json_response({"ok": True, "warnings": warnings})
+        return await web_for(self).world.api_reload()
 
     async def api_restore(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        scope = str(payload.get("scope", "all"))
-        restored = self.store.restore_default(scope)
-        self.engine.reload_config()
-        return json_response({"ok": True, "restored": restored})
+        return await web_for(self).world.api_restore()
 
     async def api_state(self):
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = self._scope(request.query.get("session", ""))
-        if not session_id:
-            return error_response("缺少 session 参数")
-        snapshot = await self.engine.snapshot(session_id)
-        if self._coverage_panel_enabled():
-            # 阶段A3：面板上那四类发言捕获的计数（谁在这个会话里说过话、我们怎么知道的）。
-            try:
-                snapshot["capture"] = self.engine.capture_snapshot(
-                    session_id=session_id
-                )
-            except Exception:  # pragma: no cover - 面板数据不该影响状态接口
-                pass
-        # 收图失败流水（2026-10-20）：她"看不见图"的时候，用户得有个地方看是哪一步
-        # 掉的（地址失效 / 超了这一轮上限 / 超时 / 入库失败），别只给她一句兜底话。
-        try:
-            snapshot["media_cache"] = self.engine.recent_media_cache_failures(limit=10)
-        except Exception:  # pragma: no cover
-            pass
-        # 她手上那件事（用户 m10183）：页面要能看出"正在跑"以及"收到叫停/改口没有"，
-        # 否则用户说了「算了」只能靠猜。
-        try:
-            agent = snapshot.get("agent")
-            if isinstance(agent, dict):
-                agent["busy"] = self.engine.agent_task_busy(session_id)
-                agent["control"] = self.engine.agent_task_control(session_id)
-        except Exception:  # pragma: no cover
-            pass
-        return json_response(snapshot)
+        return await web_for(self).state_logs.api_state()
 
     def _coverage_panel_enabled(self) -> bool:
-        """``capture.coverage_panel``（默认开）。认不出的配置一律当开。"""
-
-        try:
-            section = self.store.raw_world().get("capture") or {}
-        except Exception:  # pragma: no cover
-            return True
-        if not isinstance(section, dict):
-            return True
-        value = section.get("coverage_panel", True)
-        if isinstance(value, str):
-            return value.strip().lower() not in {"0", "false", "no", "off"}
-        return bool(value)
+        return web_for(self).state_logs._coverage_panel_enabled()
 
     async def api_state_action(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        action = str(payload.get("action", "") or "")
-        if not action:
-            return error_response("缺少 action")
-        if action == "refresh_weather":
-            # 天气本身不分会话，但「查天气」配成指令型时要借一条真实消息当上下文，
-            # 所以前端选中的那条会话优先，没带就按白名单第一条
-            note = await self.engine.maybe_refresh_weather(
-                force=True, session_id=self._scope(payload.get("session"))
-            )
-            return json_response(
-                {
-                    "ok": True,
-                    "note": note,
-                    "weather": await self.engine.weather_payload(),
-                }
-            )
-        session_id = self._scope(payload.get("session"))
-        if not session_id:
-            return error_response("缺少 session")
-        if action == "wake":
-            try:
-                was = await asyncio.wait_for(
-                    self.engine.wake_up(session_id), timeout=STATE_ACTION_TIMEOUT
-                )
-            except asyncio.TimeoutError:
-                return json_response(
-                    {"ok": False, "note": "她正在忙，稍等一下再叫醒"}
-                )
-            return json_response({"ok": True, "was_sleeping": was})
-        if action == "interrupt":
-            # 先发取消信号（**不拿世界状态锁**），再尽量清一次状态：慢工具正握着锁时，
-            # 旧写法只能等到超时、回一句"她正在忙，稍等一下再打断"——那不是打断成功，
-            # 用户看到的就是按钮点了没用。现在这条路会去停正在等的那一步。
-            result = await self.engine.interrupt_with_cancel(session_id, force=True)
-            return json_response(result)
-        if action == "reset_tools":
-            # 手动解除工具熔断（状态页上的「立即重试」）
-            name = str(payload.get("tool") or "").strip()
-            cleared = self.engine.reset_tool_breakers(name)
-            return json_response({"ok": True, "cleared": cleared})
-        if action == "event":
-            # 编辑器上「给她来件事」：等于用户投递一个事件
-            note = await self.engine.submit_event(
-                session_id, str(payload.get("text") or "")
-            )
-            return json_response(
-                {
-                    "ok": True,
-                    "note": note,
-                    "events": await self.engine.event_overview(session_id),
-                }
-            )
-        if action in ("advance_event", "close_event"):
-            # 编辑器上「立即推进一幕」/「立刻完结」：手动改事件节奏
-            if self.engine.is_busy(session_id):
-                return json_response(
-                    {
-                        "ok": False,
-                        "note": "她正在忙（动作或检索还没结束），等这一轮跑完再点；"
-                        "要立刻停就点「中断动作」",
-                    }
-                )
-            thread_id = str(payload.get("thread") or "")
-            handler = (
-                self.engine.advance_thread
-                if action == "advance_event"
-                else self.engine.close_thread
-            )
-            try:
-                note = await asyncio.wait_for(
-                    handler(session_id, thread_id), timeout=STATE_ACTION_TIMEOUT
-                )
-            except asyncio.TimeoutError:
-                return json_response(
-                    {"ok": False, "note": "这件事还在演（模型还没回），稍等一下再看"}
-                )
-            return json_response(
-                {
-                    "ok": True,
-                    "note": note,
-                    "events": await self.engine.event_overview(session_id),
-                }
-            )
-        if action == "tick":
-            # 连点几下不能攒成一串 tick：同一会话同一时刻只放行一次推进，
-            # 后来的这几次直接忽略（前端也有同样的防护，这里是兜底）。
-            # 推进是**全局**的（一次 tick 走所有会话），所以别按会话判重。
-            if self._advancing:
-                return json_response(
-                    {"ok": False, "note": "上一次推进还在跑，这次点击已忽略"}
-                )
-            self._advancing.add(session_id)
-            tick_task = asyncio.ensure_future(self.engine.tick())
-
-            def _tick_done(task: asyncio.Task) -> None:
-                self._advancing.discard(session_id)
-                if task.cancelled():
-                    return
-                error = task.exception()
-                if error is not None:
-                    self.logger.warning(f"[virtual_world] 推进 tick 失败：{error}")
-
-            tick_task.add_done_callback(_tick_done)
-            try:
-                # 她正在调模型（例如刚走到新地点要就地决定）时不会直接失败，
-                # 而是等这一轮跑完再推进——这段时间本来就该发生一个 tick。
-                # 用 shield：等不到就把它留在后台跑完，**不中途取消**
-                # （取消会把这一轮砍在半路，日志和状态都会变得莫名其妙）。
-                await asyncio.wait_for(
-                    asyncio.shield(tick_task), timeout=STATE_TICK_WAIT_SECONDS
-                )
-            except asyncio.TimeoutError:
-                return json_response(
-                    {
-                        "ok": False,
-                        "note": "这一轮还在跑（她在调模型或检索）：后台任务还挂着，"
-                        "过几秒刷新状态页就能看到结果；要立刻停就点「中断动作」",
-                    }
-                )
-            except Exception as exc:
-                return json_response({"ok": False, "note": f"推进失败：{exc}"})
-            outcomes = tick_task.result()
-            return json_response(
-                {
-                    "ok": True,
-                    "outcomes": [
-                        {
-                            "session_id": item.session_id,
-                            "messages": item.messages,
-                            "notes": item.notes,
-                        }
-                        for item in outcomes
-                    ],
-                }
-            )
-        if action == "decide":
-            if self.engine.is_busy(session_id):
-                return json_response(
-                    {
-                        "ok": False,
-                        "note": "她正在忙（动作或检索还没结束），这次决策已跳过",
-                    }
-                )
-            # 手动触发：绕过评估间隔，但仍然尊重"正在忙 / 在睡觉"这些硬条件
-            try:
-                outcome = await asyncio.wait_for(
-                    self.engine.maybe_decide(
-                        session_id, force=bool(payload.get("force"))
-                    ),
-                    timeout=STATE_ACTION_TIMEOUT,
-                )
-            except asyncio.TimeoutError:
-                return json_response(
-                    {"ok": False, "note": "她正在忙（上一个动作还没结束），稍等一下再点"}
-                )
-            return json_response(
-                {
-                    "ok": True,
-                    "notes": outcome.notes if outcome else [],
-                    "messages": outcome.messages if outcome else [],
-                }
-            )
-        if action == "set_values":
-            applied = await self.engine.set_values(
-                session_id, dict(payload.get("values") or {})
-            )
-            return json_response({"ok": True, "applied": applied})
-        if action == "run_schedule":
-            result = await self.engine.run_schedule_now(
-                session_id,
-                str(payload.get("schedule_id") or ""),
-                force=bool(payload.get("force", True)),
-                operation_id=str(payload.get('operation_id') or ''),
-            )
-            return json_response(result)
-        if action == "set_nickname":
-            text = str(payload.get("text") or "").strip()
-            if not text:
-                return error_response("名片不能为空")
-            async with self.engine.session_state(session_id) as state:
-                state.bot_current_nickname = text
-                state.bot_base_nickname = text
-                state.bot_nickname_locked = True
-            changed, failed, reason = await self._apply_card_to_group(session_id, text)
-            ok = changed > 0
-            note = f"已改 {changed} 个群的群名片"
-            if failed:
-                note += f"，{failed} 个没改成（{reason or '没说明原因'}）"
-            return json_response(
-                {
-                    "ok": ok,
-                    "reason": "" if ok else (reason or "这个会话没有能改的群名片"),
-                    "card": text,
-                    "changed": changed,
-                    "failed": failed,
-                    "note": note,
-                }
-            )
-        if action in ("lock_nickname", "unlock_nickname", "reset_nickname"):
-            async with self.engine.session_state(session_id) as state:
-                if action == "lock_nickname":
-                    state.bot_nickname_locked = True
-                    return json_response({"ok": True, "note": "已锁定群名片"})
-                if action == "unlock_nickname":
-                    state.bot_nickname_locked = False
-                    state.last_nickname_update_at = 0.0
-                    return json_response({"ok": True, "note": "已解锁，会随状态自动变"})
-                base = state.bot_base_nickname or self.engine.world.bot_name
-                if not base:
-                    return error_response("还不知道她原来的名片，先在群里让她说过话")
-                state.bot_nickname_locked = True
-                state.bot_current_nickname = base
-            changed, failed, reason = await self._apply_card_to_group(session_id, base)
-            if changed:
-                note = f"已改回原名（{changed} 个群）"
-                if failed:
-                    note += f"，{failed} 个没改成（{reason or '没说明原因'}）"
-                return json_response({"ok": True, "note": note})
-            return json_response(
-                {"ok": False, "note": f"改回原名失败：{reason or '这个会话没有能改的群名片'}"}
-            )
-        if action == "refresh_nickname":
-            return json_response(await self.engine.refresh_nickname(session_id))
-        if action == "reset_state":
-            # 清掉这个会话的全部状态（位置、数值、计划、留档）。名字里必须带 state：
-            # 以前它就叫 "reset"，和编辑器的「恢复原名」按钮撞名，一点就把状态删了。
-            await self.db.call("delete_state", session_id)
-            return json_response({"ok": True})
-        if action == "clear_context":
-            result = await self.engine.clear_chat_context(session_id)
-            return json_response({"ok": True, **result})
-        if action == "nickname":
-            snapshot = await self.engine.load_state(session_id, cold_start=False)
-            changed, failed, reason = await self._apply_card_to_group(
-                session_id,
-                snapshot.bot_current_nickname or snapshot.bot_base_nickname,
-            )
-            return json_response(
-                {"ok": bool(changed), "changed": changed, "failed": failed, "reason": reason}
-            )
-        return error_response(f"未知动作：{action}")
+        return await web_for(self).state_logs.api_state_action()
 
     async def _apply_card_to_group(self, session_id: str, card: str) -> tuple[int, int, str]:
-        """把名片写到「她这一组里的所有群」。
-
-        返回 ``(改成功几个群, 失败几个, 最后一次失败原因)``。
-
-        - **只在当前会话组里改**：别的会话组是另一个她，一个字都不碰
-          （老版本是从哪个会话点的就只改那一个群，从私聊点还会直接报"这不是群聊"）；
-        - 私聊没有群名片，跳过；当前会话自己就是群、又没进组时就改它自己。
-        """
-
-        targets = [
-            str(item)
-            for item in self.engine.group_sessions(session_id)
-            if ":GroupMessage:" in str(item) and self.engine.is_enabled(str(item))
-        ]
-        if not targets:
-            result = await self.messenger.set_group_card(session_id, card)
-            if result.ok:
-                return 1, 0, ""
-            return 0, 1, str(result.reason or "")
-        changed = 0
-        failed = 0
-        reason = ""
-        for target in targets:
-            result = await self.messenger.set_group_card(target, card)
-            if result.ok:
-                changed += 1
-            else:
-                failed += 1
-                reason = str(result.reason or reason)
-        return changed, failed, reason
+        return await web_for(self).state_logs._apply_card_to_group(session_id, card)
 
     async def api_states(self):
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        return json_response({"sessions": await self.engine.overview()})
+        return await web_for(self).state_logs.api_states()
 
     async def api_logs(self):
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = self._scope(request.query.get("session", ""))
-        limit = min(1000, max(1, request.query.get("limit", 200, type=int) or 200))
-        event_type = request.query.get("type", "") or ""
-        keyword = request.query.get("q", "") or ""
-        before_id = request.query.get("before", 0, type=int) or 0
-        events = await self.db.call(
-            "query_events",
-            session_id=session_id or None,
-            limit=limit,
-            event_type=event_type or None,
-            keyword=keyword or None,
-            before_id=before_id or None,
-        )
-        types = await self.db.call("event_types", session_id=session_id or None)
-        return json_response(
-            {
-                "events": build_timeline(
-                    events,
-                    self.engine.world,
-                    ext_render=self.engine.extensions.debug_event_text,
-                ),
-                "types": types,
-                "has_more": len(events) >= limit,
-            }
-        )
+        return await web_for(self).state_logs.api_logs()
 
     async def api_export(self):
-        """一键导出：把「她的现状 / 最近对话 / 计划 / 记忆」拼成一份 Markdown（用户 m11096）。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = self._scope(request.query.get("session", ""))
-        limit = min(300, max(1, request.query.get("limit", 80, type=int) or 80))
-        text = await self.engine.export_bundle(session_id, limit=limit)
-        return json_response({"ok": True, "text": text})
+        return await web_for(self).state_logs.api_export()
 
     async def api_logs_export(self):
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = self._scope(request.query.get("session", ""))
-        limit = min(5000, max(1, request.query.get("limit", 2000, type=int) or 2000))
-        events = await self.db.call(
-            "query_events", session_id=session_id or None, limit=limit
-        )
-        payload = {
-            "session": session_id,
-            "exported_at": time.time(),
-            "events": build_timeline(
-                events,
-                self.engine.world,
-                ext_render=self.engine.extensions.debug_event_text,
-            ),
-        }
-        return json_response(
-            payload,
-            headers={
-                "Content-Disposition": 'attachment; filename="virtual-world-logs.json"'
-            },
-        )
+        return await web_for(self).state_logs.api_logs_export()
 
     async def api_memories(self):
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        # 记忆按会话各存一份，但会话组要一起看（组里几个群共用同一段经历）
-        session_ids = self._memory_sessions(request.query.get("session", ""))
-        node_id = request.query.get("node_id", "") or None
-        memory_type = request.query.get("type", "") or None
-        scope = request.query.get("scope", "") or None
-        keyword = request.query.get("q", "") or ""
-        rows = await self.db.call(
-            "query_memories",
-            session_ids=session_ids or None,
-            node_id=node_id,
-            memory_type=memory_type,
-            scope=scope,
-            limit=500,
-        )
-        if keyword:
-            rows = [row for row in rows if keyword in str(row.get("content", ""))]
-        return json_response({"memories": rows})
+        return await web_for(self).memory.api_memories()
 
     async def api_memory_create(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._scope(payload.get("session_id"))
-        content = str(payload.get("content", "") or "").strip()
-        if not session_id or not content:
-            return error_response("缺少 session_id 或 content")
-        memory_id = self.engine.memory.remember(
-            session_id=session_id,
-            persona_id=str(payload.get("persona_id", "") or ""),
-            node_id=str(payload.get("node_id", "") or ""),
-            content=content,
-            memory_type=str(payload.get("type", "scene") or "scene"),
-            related_users=[str(u) for u in payload.get("related_users", []) or []],
-            emotion=str(payload.get("emotion", "") or ""),
-            weight=float(payload.get("weight", 0.5) or 0.5),
-            scope=payload.get("scope") or None,
-            source="manual",
-        )
-        return json_response({"ok": True, "id": memory_id})
+        return await web_for(self).memory.api_memory_create()
 
     async def api_summary_save(self):
-        """手改某一份会话摘要（用户 m11096 第 12 条；传空文本就是删掉）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._scope(payload.get("session"))
-        if not session_id:
-            return error_response("缺少 session")
-        target = str(payload.get("target") or session_id)
-        result = await self.engine.set_chat_summary(
-            session_id, target, str(payload.get("text") or "")
-        )
-        return json_response(result)
+        return await web_for(self).memory.api_summary_save()
 
     async def api_memory_tidy(self):
-        """把同一句话记了好几遍的合并掉（用户 m11096 第 16 条）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_ids = self._memory_sessions(str(payload.get("session", "") or ""))
-        if not session_ids:
-            return error_response("缺少 session")
-        result = self.engine.memory.tidy(session_ids=session_ids)
-        merged = int(result.get("merged") or 0)
-        return json_response(
-            {
-                "ok": True,
-                "checked": int(result.get("checked") or 0),
-                "merged": merged,
-                "message": f"整理了 {int(result.get('checked') or 0)} 条，"
-                + (f"合并掉 {merged} 条重复的。" if merged else "没发现重复的。"),
-            }
-        )
+        return await web_for(self).memory.api_memory_tidy()
 
     async def api_memory_update(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        memory_id = payload.get("id")
-        if not memory_id:
-            return error_response("缺少 id")
-        fields = {
-            key: payload[key]
-            for key in ("content", "emotion", "weight", "node_id", "type", "scope")
-            if key in payload
-        }
-        # 空作用域在召回时匹配不上任何模式，等于把这条记忆"藏起来"，
-        # 所以编辑器选了「用默认作用域」时不要真的写空串。
-        if not str(fields.get("scope", "") or "").strip():
-            fields.pop("scope", None)
-        await self.db.call("update_memory", int(memory_id), **fields)
-        return json_response({"ok": True})
+        return await web_for(self).memory.api_memory_update()
 
     async def api_memory_delete(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        memory_id = payload.get("id")
-        if not memory_id:
-            return error_response("缺少 id")
-        removed = await self.db.call("delete_memories", memory_id=int(memory_id))
-        return json_response({"ok": True, "removed": removed})
+        return await web_for(self).memory.api_memory_delete()
 
     async def api_memory_delete_batch(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        ids = payload.get("ids")
-        if not isinstance(ids, list) or not ids:
-            return error_response("缺少 ids")
-        removed = await self.db.call("delete_memories_by_ids", [int(item) for item in ids])
-        return json_response({"ok": True, "removed": removed})
+        return await web_for(self).memory.api_memory_delete_batch()
 
     async def api_memory_clear(self):
-        """清空记忆。带 session 只清这个会话，不带则清全部。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        # 记忆按会话各存一份：选了会话组就把组里每个会话的都清掉
-        sessions = self._memory_sessions(payload.get("session"))
-        if sessions:
-            removed = 0
-            for item in sessions:
-                removed += int(await self.db.call("clear_memories", item) or 0)
-        else:
-            removed = int(await self.db.call("clear_memories", None) or 0)
-        return json_response({"ok": True, "removed": removed})
+        return await web_for(self).memory.api_memory_clear()
 
     async def api_logs_delete_batch(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        ids = payload.get("ids")
-        if not isinstance(ids, list) or not ids:
-            return error_response("缺少 ids")
-        removed = await self.db.call("delete_events_by_ids", [int(item) for item in ids])
-        return json_response({"ok": True, "removed": removed})
+        return await web_for(self).state_logs.api_logs_delete_batch()
 
     async def api_logs_clear(self):
-        """清空事件日志。带 session 只清这个会话，不带则清全部。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        session_id = self._scope(payload.get("session"))
-        removed = await self.db.call("clear_events", session_id or None)
-        return json_response({"ok": True, "removed": removed})
+        return await web_for(self).state_logs.api_logs_clear()
 
     async def api_memory_stats(self):
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = request.query.get("session", "") or None
-        stats = await self.db.call(
-            "memory_stats",
-            session_ids=self._memory_sessions(session_id) or None,
-        )
-        return json_response(stats)
+        return await web_for(self).memory.api_memory_stats()
 
     async def api_memory_export(self):
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        data = {
-            "world": self.store.raw_world(),
-            "schedules": self.store.raw_schedules(),
-            "sessions": self.store.raw_sessions(),
-            "memories": await self.db.call("query_memories", limit=100000),
-        }
-        return json_response(data)
+        return await web_for(self).memory.api_memory_export()
 
     async def api_memory_import(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        memories = payload.get("memories")
-        if not isinstance(memories, list):
-            return error_response("memories 必须是数组")
-        imported = 0
-        for item in memories:
-            if not isinstance(item, dict) or not item.get("content"):
-                continue
-            self.engine.memory.remember(
-                session_id=str(item.get("session_id", "") or ""),
-                persona_id=str(item.get("persona_id", "") or ""),
-                node_id=str(item.get("node_id", "") or ""),
-                content=str(item.get("content")),
-                memory_type=str(item.get("type", "scene") or "scene"),
-                related_users=[str(u) for u in item.get("related_users", []) or []],
-                emotion=str(item.get("emotion", "") or ""),
-                weight=float(item.get("weight", 0.5) or 0.5),
-                scope=item.get("scope") or None,
-                source="import",
-            )
-            imported += 1
-        return json_response({"ok": True, "imported": imported})
-
-    # ---------------- 成长资产（P0-8） ----------------
+        return await web_for(self).memory.api_memory_import()
 
     def _growth_store(self):
-        """成长资产的目录（与 state.db 同级的 ``growth/``）。"""
-
-        from .core.growth_assets import AssetStore
-
-        return AssetStore(os.path.join(self.data_dir, "growth"))
+        return web_for(self).agent_growth._growth_store()
 
     async def api_skills(self):
-        """只读：内置 skill + 库里自己加的（含状态、步骤与缺哪些能力）。
-
-        ``Skill.view_dict()`` 已经是接口形状（列表、步骤 ``{"text","action"}``），
-        但 rows 这份是给 ``/skills`` 单用的；``learning`` 里那份字段一样。
-        """
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        pool = self.engine.skill_capability_pool()
-        builtins = self.engine.builtin_skills(now=self.engine._now())
-        rows = []
-        for skill in builtins:
-            item = skill.view_dict()
-            item["missing_capabilities"] = list(
-                skill_policy.missing_capabilities(skill, pool)
-            )
-            rows.append(item)
-        builtin_ids = {row["skill_id"] for row in rows}
-        try:
-            stored = await self.db.call("list_vw_skills", limit=100)
-        except Exception:
-            stored = []
-        for row in stored or []:
-            skill = skill_policy.from_row(row)
-            if skill is None or skill.skill_id in builtin_ids:
-                continue
-            if skill.builtin:
-                # 库里的 official 行只是迁移镜像；真相是 skills/*.md
-                continue
-            item = skill.view_dict()
-            item["missing_capabilities"] = list(
-                skill_policy.missing_capabilities(skill, pool)
-            )
-            rows.append(item)
-        return json_response({"total": len(rows), "skills": rows})
+        return await web_for(self).agent_growth.api_skills()
 
     async def api_learning(self):
-        """她学到了什么：经验计数、最近几条、skill 清单、上次整理干了什么。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        return json_response(await self.engine.learning_section())
+        return await web_for(self).agent_growth.api_learning()
 
     async def api_skill_status(self):
-        """页面上管理一个 skill：``{skill_id, action}``，action 为 promote / revoke。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        try:
-            payload = await request.json()
-        except Exception:
-            payload = {}
-        skill_id = str((payload or {}).get("skill_id") or "")
-        action = str((payload or {}).get("action") or "promote")
-        result = await self.engine.set_skill_status(skill_id, action)
-        return json_response(result, status_code=200 if result.get("ok") else 400)
+        return await web_for(self).agent_growth.api_skill_status()
 
     @staticmethod
     def _skill_list(value: Any) -> list[str]:
-        """页面来的「一步一行」「逗号/竖线分开」都能收（用户 m5221）。"""
-
-        if isinstance(value, (list, tuple)):
-            return [str(item).strip() for item in value if str(item).strip()]
-        text = str(value or "")
-        return [part.strip() for part in re.split(r"[\n|；;]", text) if part.strip()]
+        return web_for(None).agent_growth._skill_list(value)
 
     async def api_manual(self):
-        """读说明书（用户 m9693 D7：写成可编辑文件）。"""
-
-        return json_response(
-            {
-                "ok": True,
-                "text": self.engine.manual_text(),
-                "path": str(self.engine.manual_path()),
-            }
-        )
+        return await web_for(self).agent_growth.api_manual()
 
     async def api_manual_save(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        result = self.engine.save_manual_text(payload.get("text"))
-        return json_response(result, status_code=200 if result.get("ok") else 400)
+        return await web_for(self).agent_growth.api_manual_save()
 
     async def api_skill_files(self):
-        """内置流程的文件列表：``[{file, title, steps, text}]``（用户 m12067）。"""
-
-        files = []
-        for item in self.engine.skill_file_items():
-            name = str(item.get("file") or "")
-            body = ""
-            if name:
-                try:
-                    body = (self.engine.skills_dir() / name).read_text(
-                        encoding="utf-8", errors="replace"
-                    )
-                except OSError:
-                    body = ""
-            files.append(
-                {
-                    "file": name,
-                    "title": str(item.get("title") or ""),
-                    "steps": list(item.get("steps") or ()),
-                    "text": body,
-                }
-            )
-        return json_response(
-            {"ok": True, "path": str(self.engine.skills_dir()), "files": files}
-        )
+        return await web_for(self).agent_growth.api_skill_files()
 
     async def api_skill_file_save(self):
-        """保存一份内置流程：``{file, text}``——写回 ``skills/<file>.md``。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        result = self.engine.save_skill_file(payload.get("file"), payload.get("text"))
-        return json_response(result, status_code=200 if result.get("ok") else 400)
+        return await web_for(self).agent_growth.api_skill_file_save()
 
     async def api_skill_file_reset(self):
-        """把内置流程还原成默认（用户改坏了时的兜底）。"""
-
-        result = self.engine.reset_skill_files()
-        return json_response(result, status_code=200 if result.get("ok") else 400)
+        return await web_for(self).agent_growth.api_skill_file_reset()
 
     async def api_skill_folder(self):
-        """在资源管理器里打开内置流程文件夹。"""
-
-        result = self.engine.open_skill_folder()
-        return json_response(result, status_code=200 if result.get("ok") else 400)
+        return await web_for(self).agent_growth.api_skill_folder()
 
     async def api_skill_create(self):
-        """手动新增一条流程：``{title, steps, triggers?, capabilities?, note?, summary?, when_not?, verify?, tags?, scope?}``。
-
-        ``steps`` 一行一步；想给某一步对上动作/工具，就写成 ``文字 → 动作 id``。
-        """
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        title = str(payload.get("title") or "").strip()
-        steps: list[Any] = []
-        for part in self._skill_list(payload.get("steps")):
-            if " → " in part:
-                text, _, action = part.partition(" → ")
-                steps.append({"text": text.strip(), "action": action.strip()})
-            else:
-                steps.append(part)
-        if not title or not steps:
-            return json_response(
-                {"ok": False, "reason": "标题和至少一步都要写"}, status_code=400
-            )
-        result = await self.engine.create_skill(
-            title=title,
-            steps=steps,
-            when_to_use=self._skill_list(payload.get("when_to_use") or payload.get("triggers")),
-            capabilities=self._skill_list(payload.get("capabilities")),
-            note=str(payload.get("note") or ""),
-            summary=str(payload.get("summary") or ""),
-            when_not=str(payload.get("when_not") or ""),
-            verify=str(payload.get("verify") or ""),
-            tags=self._skill_list(payload.get("tags")),
-            scope=str(payload.get("scope") or ""),
-        )
-        return json_response(result, status_code=200 if result.get("ok") else 400)
+        return await web_for(self).agent_growth.api_skill_create()
 
     async def api_skill_delete(self):
-        """删掉一条自己加的/她提炼的流程（内置的不许删）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        result = await self.engine.delete_skill(str(payload.get("skill_id") or ""))
-        return json_response(result, status_code=200 if result.get("ok") else 400)
+        return await web_for(self).agent_growth.api_skill_delete()
 
     async def api_knowledge_tidy(self):
-        """现在把"今天学到的"整理一遍（与睡觉时那次是同一个函数，只是不等节拍）。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        result = await self.engine.tidy_knowledge(force=True)
-        return json_response(result)
-
-    # ---------------- 知识卡（她查过的事）----------------
-    #
-    # 表在 ``core/db.py``（``knowledge_card``），纯逻辑在 ``core/knowledge_card.py``。
-    # db.py 只有"按会话列全表"的 ``list_knowledge_cards``（没有分页 / 搜索，签名不许动），
-    # 所以分页查询与删除放在 ``knowledge_card`` 末尾那节，这里只负责鉴权 + 调用 + 兜底。
-    #
-    # 硬规矩：GET 只读（绝不借 GET 做写），删除按 id、幂等，不物理清表。
+        return await web_for(self).agent_growth.api_knowledge_tidy()
 
     def _knowledge_store(self) -> Any:
-        """知识卡查询要用的同步库（``AsyncDatabase.raw``）；还没初始化就给 ``None``。"""
-
-        return getattr(getattr(self, "db", None), "raw", None)
+        return web_for(self).agent_growth._knowledge_store()
 
     async def api_knowledge_cards(self):
-        """知识卡列表：``?limit=&offset=&q=&session=&include_expired=``。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        limit = min(500, max(1, request.query.get("limit", 200, type=int) or 200))
-        offset = max(0, request.query.get("offset", 0, type=int) or 0)
-        keyword = str(request.query.get("q", "") or "").strip()
-        include_expired = str(request.query.get("include_expired", "") or "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
-        session_id = self._scope(request.query.get("session", ""))
-        store = self._knowledge_store()
-        if store is None:
-            return json_response({"ok": False, "error": "数据库还没初始化"})
-        try:
-            result = await self.db.run(
-                knowledge_card.list_cards,
-                store,
-                q=keyword,
-                session_id=session_id,
-                limit=limit,
-                offset=offset,
-                include_expired=include_expired,
-            )
-        except Exception as exc:  # noqa: BLE001 - 列表读失败也 200，前端按空表提示
-            return json_response({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-        return json_response(
-            {
-                "ok": True,
-                "total": int(result.get("total") or 0),
-                "items": list(result.get("items") or []),
-            }
-        )
+        return await web_for(self).agent_growth.api_knowledge_cards()
 
     async def api_knowledge_card_delete(self):
-        """删掉若干张知识卡：``{"ids": [1, 2, 3]}`` → ``{"ok": true, "deleted": n}``。
-
-        幂等：不存在 / 已经删掉的 id 直接跳过（不报错、不算进 ``deleted``）。
-        """
-
-        payload = await request.json(default={}) or {}
-        if not isinstance(payload, dict):
-            payload = {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        ids = payload.get("ids")
-        if isinstance(ids, (str, int)):
-            ids = [ids]
-        if not isinstance(ids, (list, tuple)):
-            ids = []
-        store = self._knowledge_store()
-        if store is None:
-            return json_response({"ok": False, "error": "数据库还没初始化"})
-        try:
-            deleted = await self.db.run(knowledge_card.delete_cards, store, list(ids))
-        except Exception as exc:  # noqa: BLE001
-            return json_response({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-        return json_response({"ok": True, "deleted": int(deleted or 0)})
+        return await web_for(self).agent_growth.api_knowledge_card_delete()
 
     async def api_plugin_drafts(self):
-        """她写的插件草稿清单（用户 m31581）。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        drafts = await asyncio.to_thread(self.engine.plugin_drafts)
-        return json_response(
-            {
-                "ok": True,
-                "drafts": drafts,
-                "forge": self.engine.plugin_forge_section(),
-                "host": self._plugin_host_dir(),
-            }
-        )
+        return await web_for(self).agent_growth.api_plugin_drafts()
 
     async def api_plugin_draft_detail(self):
-        """一份草稿的全文 + 二次校验结果（页面预览用）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        slug = str(payload.get("slug") or request.query.get("slug") or "").strip()
-        detail = await asyncio.to_thread(self.engine.plugin_draft_detail, slug)
-        return json_response(detail)
+        return await web_for(self).agent_growth.api_plugin_draft_detail()
 
     async def api_plugin_draft_install(self):
-        """人按下「装上」：这份草稿由**人**决定装，不看自装开关。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        slug = str(payload.get("slug") or "").strip()
-        if not slug:
-            return json_response({"ok": False, "reason": "要装哪一份？缺少 slug"}, status_code=400)
-        result = await self.engine.install_plugin_draft(slug, who="editor")
-        return json_response(result, status_code=200 if result.get("ok") else 400)
+        return await web_for(self).agent_growth.api_plugin_draft_install()
 
     async def api_plugin_draft_delete(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        slug = str(payload.get("slug") or "").strip()
-        result = await asyncio.to_thread(self.engine.delete_plugin_draft, slug)
-        return json_response(result, status_code=200 if result.get("ok") else 400)
+        return await web_for(self).agent_growth.api_plugin_draft_delete()
 
     @staticmethod
     def _plugin_host_dir() -> str:
@@ -12708,421 +7919,64 @@ class VirtualWorldPlugin(Star):
         }
 
     async def api_world_change_preview(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        change = world_change.from_payload(payload)
-        return json_response(world_change.preview(change, self.store.raw_world()))
+        return await web_for(self).world.api_world_change_preview()
 
     async def api_world_change_apply(self):
-        """应用世界扩建：校验 → 纯函数算出新世界 → 落盘 + reload（幂等）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        change = world_change.from_payload(payload)
-        before = self.store.raw_world()
-        after, report = world_change.apply(change, before)
-        if not report.ok:
-            # 校验没过有两种可能：**第一次来**（内容真有问题）或**同一条变更又提交了一次**
-            # （第一次已经应用过，世界里有那个 id 了）。后者要回 already_applied，
-            # 不能报成"id 撞了"——页面/调用方重试时不该看到一个吓人的错误。
-            applied_before = False
-            try:
-                applied_before = bool(
-                    await self.db.call("has_operation", change.operation_id)
-                )
-            except Exception:
-                applied_before = False
-            if applied_before:
-                return json_response(
-                    {
-                        "ok": True,
-                        "operation_id": change.operation_id,
-                        "already_applied": True,
-                        "report": report.as_dict(),
-                    }
-                )
-            return json_response({"ok": False, "report": report.as_dict()})
-        # 幂等：先抢 operation key（INSERT OR IGNORE），抢不到 = 已经应用过
-        claimed = set()
-        try:
-            claimed = set(
-                await self.db.call(
-                    "record_operations",
-                    [change.operation_id],
-                    kind="world_change",
-                    now=self.engine._now(),
-                )
-                or ()
-            )
-        except Exception:
-            claimed = {change.operation_id}  # 记不上也照做：幂等只是省事，不是安全边界
-        if not claimed:
-            return json_response(
-                {
-                    "ok": True,
-                    "operation_id": change.operation_id,
-                    "already_applied": True,
-                    "report": report.as_dict(),
-                }
-            )
-        self.store.save_world(after)
-        self.engine.reload_config()
-        return json_response(
-            {
-                "ok": True,
-                "operation_id": change.operation_id,
-                "already_applied": False,
-                "report": report.as_dict(),
-                "nodes": len(after.get("nodes") or ()),
-            }
-        )
+        return await web_for(self).world.api_world_change_apply()
 
     async def api_growth_assets(self):
-        """只读：资产所有权清单（谁的、版本、能不能被升级覆盖）。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        try:
-            return json_response(self._growth_store().ownership())
-        except Exception as exc:
-            return json_response({"ok": False, "error": f"读资产清单失败：{exc}"})
+        return await web_for(self).agent_growth.api_growth_assets()
 
     async def api_growth_backup(self):
-        """备份：数据库 + 成长资产打进一个快照目录（只用只读拷贝，不动源文件）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        import time as _time
-
-        from .core.growth_assets import backup
-
-        stamp = _time.strftime("%Y%m%d-%H%M%S")
-        dest = os.path.join(self.data_dir, "backups", f"snapshot-{stamp}")
-        report = backup(
-            db_path=os.path.join(self.data_dir, "state.db"),
-            growth_root=os.path.join(self.data_dir, "growth"),
-            dest=dest,
-        )
-        return json_response(report.as_dict())
+        return await web_for(self).agent_growth.api_growth_backup()
 
     async def api_growth_verify(self):
-        """恢复演练：把快照读回来核对行数与资产条数（不覆盖现有数据）。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        dest = str(request.query.get("dest", "") or "").strip()
-        if not dest:
-            return error_response("缺少 dest 参数（快照目录）")
-        from .core.growth_assets import verify_backup
-
-        return json_response(verify_backup(dest))
+        return await web_for(self).agent_growth.api_growth_verify()
 
     async def api_prompt(self):
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = request.query.get("session", "") or ""
-        mode = request.query.get("mode", "takeover") or "takeover"
-        if not session_id:
-            return error_response("缺少 session 参数")
-        session_id = self._scope(session_id)
-        if mode == "autonomous":
-            text = await self.engine.preview_autonomous_prompt(session_id)
-        else:
-            text = await self.engine.preview_last_reply_request(session_id)
-        trace = getattr(self.engine, "call_trace", None)
-        return json_response(
-            {
-                "prompt": text,
-                "chars": len(text),
-                # 分段索引：编辑器里直接显示，避免"某一段是不是没进去"只能靠肉眼找
-                "sections": prompt_section_index(text),
-                # 状态槽：调试页要能看出"槽里有东西但没进提示词"（过期了）这种情形
-                "state_slots": await self.engine.preview_state_slots(session_id),
-                # 这一轮抽到哪几条声音样例：提示词两万字，不点出来根本找不着
-                "voice_samples": await self.engine.preview_voice_samples(session_id),
-                # 收图失败流水（2026-10-20）：她"看不见图"时，调试页要能说出是哪一步掉的
-                "media_cache": self.engine.recent_media_cache_failures(limit=8),
-                # P0-1：最近几类**真实**请求（回复 / 自主 / Agent / 续说 / 辅助 / 生成）
-                # 与"模拟预览"分开放，页面才不会把预览当成实跑
-                "calls": trace.rows(limit=12) if trace is not None else [],
-                "call_summary": trace.summary() if trace is not None else {},
-                "config_revision": int(getattr(self.engine, "config_revision", 0) or 0),
-            }
-        )
-
-    # ---------------- 预设：成套的世界配置 ----------------
+        return await web_for(self).memory.api_prompt()
 
     async def api_state_history(self):
-        """数值历史：给编辑器画「她最近过得怎么样」。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        session_id = request.query.get("session", "") or ""
-        if not session_id:
-            return error_response("缺少 session 参数")
-        session_id = self._scope(session_id)
-        try:
-            hours = int(request.query.get("hours", 24) or 24)
-        except (TypeError, ValueError):
-            hours = 24
-        return json_response(await self.engine.state_history(session_id, hours=hours))
+        return await web_for(self).state_logs.api_state_history()
 
     async def api_defaults(self):
-        """内置默认文案：内置动作的说明/名片文案，以及两段图片转述提示词。
-
-        编辑器里的「恢复默认」图标都从这里取值——默认文案只有 core/defaults.py 一份。
-        """
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        actions: dict[str, dict[str, str]] = {}
-        for item in DEFAULT_WORLD.get("actions") or []:
-            action_id = str(item.get("id") or "")
-            if not action_id:
-                continue
-            actions[action_id] = {
-                "name": str(item.get("name") or ""),
-                "description": str(item.get("description") or ""),
-                "nickname_text": str(item.get("nickname_text") or ""),
-            }
-        return json_response(
-            {
-                "actions": actions,
-                # 配置字段的中文说明：滑块明细和旧默认值提醒都用它，
-                # 免得同一份字段名要在前端再抄一遍。
-                "field_labels": dict(FIELD_LABELS),
-                "captions": {
-                    "look": DEFAULT_CAPTION_PROMPT,
-                    "forward": DEFAULT_FORWARD_PROMPT,
-                },
-                # 扩展注册的事件类型：日志页的「类型」筛选和图标用它
-                "debug_events": self.engine.extensions.debug_events(),
-            }
-        )
+        return await web_for(self).world.api_defaults()
 
     async def api_presets(self):
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        return json_response(
-            {
-                "presets": self.store.list_presets(),
-                "active": self.store.active_preset(),
-            }
-        )
+        return await web_for(self).world.api_presets()
 
     async def api_preset_save(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        preset_id = str(payload.get("id") or "").strip()
-        if not preset_id:
-            return error_response("预设 id 不能为空")
-        try:
-            path, warnings = self.store.save_preset(
-                preset_id,
-                name=str(payload.get("name") or "").strip(),
-                note=str(payload.get("note") or "").strip(),
-            )
-        except Exception as exc:
-            return error_response(f"保存预设失败：{exc}")
-        return json_response({"ok": True, "id": path.stem, "warnings": warnings})
+        return await web_for(self).world.api_preset_save()
 
     async def api_preset_new_default(self):
-        """用内置的默认世界新建一份预设（不动当前配置）。"""
-
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        preset_id = str(payload.get("id") or "").strip() or "default_world"
-        try:
-            clean, warnings = self.store.new_default_preset(
-                preset_id,
-                name=str(payload.get("name") or "").strip(),
-                note=str(payload.get("note") or "").strip(),
-            )
-        except Exception as exc:
-            return error_response(str(exc))
-        return json_response({"ok": True, "id": clean, "warnings": warnings})
+        return await web_for(self).world.api_preset_new_default()
 
     async def api_preset_apply(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        preset_id = str(payload.get("id") or "").strip()
-        if not preset_id:
-            return error_response("缺少预设 id")
-        blocks = payload.get("blocks")
-        if blocks is not None and not isinstance(blocks, list):
-            return error_response("blocks 必须是数组")
-        # 默认**不清状态**：切预设本来只想换世界，上下文留着更符合直觉
-        clear_state = bool(payload.get("clear_state", False))
-        try:
-            result = self.store.apply_preset(preset_id, blocks=blocks)
-        except Exception as exc:
-            return error_response(f"应用预设失败：{exc}")
-        warnings = list(result.get("warnings") or [])
-        warnings.extend(self.engine.reload_config())
-        repairs: list[str] = []
-        if clear_state:
-            cleared = await self.engine.clear_all_states()
-        else:
-            cleared = 0
-            # 不清状态就得把状态修一遍：地图/动作换过之后，旧的地点与计划可能已经不存在
-            repairs = await self.engine.repair_states_after_config_change()
-        return json_response(
-            {
-                "ok": True,
-                "id": preset_id,
-                "blocks": list(result.get("blocks") or []),
-                "cleared_sessions": cleared,
-                "repairs": repairs,
-                "warnings": warnings,
-            }
-        )
+        return await web_for(self).world.api_preset_apply()
 
     async def api_preset_delete(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        preset_id = str(payload.get("id") or "").strip()
-        if not self.store.delete_preset(preset_id):
-            return error_response("找不到这个预设")
-        return json_response({"ok": True})
+        return await web_for(self).world.api_preset_delete()
 
     async def api_preset_rename(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        preset_id = str(payload.get("id") or "").strip()
-        data = self.store.read_preset(preset_id)
-        if not data:
-            return error_response("找不到这个预设")
-        data["name"] = str(payload.get("name") or "").strip() or preset_id
-        if payload.get("note") is not None:
-            data["note"] = str(payload.get("note") or "")
-        warnings = self.store.write_preset(preset_id, data)
-        return json_response({"ok": True, "warnings": warnings})
+        return await web_for(self).world.api_preset_rename()
 
     async def api_preset_json(self):
-        """GET：读出预设原文；POST：整段写回（导入 / 直接编辑都走这里）。"""
-
-        if request.method == "POST":
-            payload = await request.json(default={}) or {}
-            guard = self._guard(payload)
-            if guard is not None:
-                return guard
-            preset_id = str(payload.get("id") or "").strip()
-            if not preset_id:
-                return error_response("缺少预设 id")
-            raw = payload.get("payload")
-            if isinstance(raw, dict):
-                data = raw
-            else:
-                text = str(payload.get("json") or "").strip()
-                try:
-                    data = json.loads(text) if text else {}
-                except json.JSONDecodeError as exc:
-                    return error_response(f"JSON 格式不对：{exc}")
-            try:
-                warnings = self.store.write_preset(preset_id, data)
-            except Exception as exc:
-                return error_response(f"写入预设失败：{exc}")
-            return json_response({"ok": True, "id": preset_id, "warnings": warnings})
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        preset_id = request.query.get("id", "") or ""
-        data = self.store.read_preset(preset_id)
-        if not data:
-            return error_response("找不到这个预设")
-        return json_response({"preset": data})
+        return await web_for(self).world.api_preset_json()
 
     async def api_backup(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        path = self.store.backup(str(payload.get("tag", "") or ""))
-        return json_response({"ok": True, "file": path.name})
-
-    # ---------------- 改动历史 ----------------
+        return await web_for(self).world.api_backup()
 
     async def api_history(self):
-        """改动历史列表（新的在前）。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        return json_response(
-            {
-                "items": self.store.list_history(),
-                "keep": HISTORY_KEEP,
-            }
-        )
+        return await web_for(self).world.api_history()
 
     async def api_history_item(self):
-        """一条历史：快照内容 + 当前配置 + 逐块差异（前端据此画左右对比）。"""
-
-        guard = self._guard()
-        if guard is not None:
-            return guard
-        snapshot_id = request.query.get("id", "") or ""
-        if not snapshot_id:
-            return error_response("缺少 id")
-        try:
-            return json_response(self.store.read_history(snapshot_id))
-        except Exception as exc:
-            return error_response(str(exc))
+        return await web_for(self).world.api_history_item()
 
     async def api_history_restore(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        snapshot_id = str(payload.get("id") or "").strip()
-        if not snapshot_id:
-            return error_response("缺少 id")
-        blocks = payload.get("blocks")
-        picked = (
-            [str(item) for item in blocks] if isinstance(blocks, list) else None
-        )
-        try:
-            result = self.store.restore_history(snapshot_id, blocks=picked)
-        except Exception as exc:
-            return error_response(f"恢复失败：{exc}")
-        self.engine.reload_config()
-        return json_response({"ok": True, **result})
+        return await web_for(self).world.api_history_restore()
 
     async def api_history_delete(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        snapshot_id = str(payload.get("id") or "").strip()
-        if not snapshot_id:
-            return error_response("缺少 id")
-        return json_response({"ok": self.store.delete_history(snapshot_id)})
+        return await web_for(self).world.api_history_delete()
 
     async def api_history_clear(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        return json_response({"ok": True, "removed": self.store.clear_history()})
+        return await web_for(self).world.api_history_clear()
