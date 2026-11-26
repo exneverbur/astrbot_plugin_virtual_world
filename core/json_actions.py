@@ -608,6 +608,15 @@ class PlannedAction:
     send_to: str = ""
     """这句话说给哪个会话听（会话组里的群 / 私聊）。空 = 跟着这一轮的落点走。"""
 
+    @property
+    def at(self) -> list[str]:
+        """需要在群里 @ 的对象列表（从 ``raw['at']`` 或 ``params['at']`` 解析）。"""
+
+        raw_at = self.raw.get("at") if isinstance(self.raw, dict) else None
+        if not raw_at and isinstance(self.params, dict):
+            raw_at = self.params.get("at")
+        return _parse_at_targets(raw_at)
+
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"type": self.type}
         if self.messages:
@@ -632,6 +641,8 @@ class PlannedAction:
             data["read_pages"] = self.read_pages
         if self.send_to:
             data["send_to"] = self.send_to
+        if self.at:
+            data["at"] = list(self.at)
         return data
 
 
@@ -2467,6 +2478,30 @@ def parse_messages(text: str, *, limit: int = 3) -> list[str]:
         return []
     lines = [" ".join(str(item).split()) for item in raw if str(item or "").strip()]
     return [line for line in lines if line][: max(1, int(limit))]
+
+
+def _parse_at_targets(value: Any) -> list[str]:
+    """解析 say 动作里的 ``at`` 字段（单值或列表），去掉前缀 ``@`` 并去重限长。"""
+
+    if value is None or isinstance(value, bool):
+        return []
+    if isinstance(value, (str, int, float)):
+        raw_items = [value]
+    elif isinstance(value, (list, tuple)):
+        raw_items = list(value)
+    else:
+        return []
+    picked: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_items:
+        text = str(entry or "").strip().lstrip("@＠").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        picked.append(text[:64])
+        if len(picked) >= 5:
+            break
+    return picked
 
 
 def _clean_send_to(value: Any) -> str:

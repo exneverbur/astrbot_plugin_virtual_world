@@ -2663,6 +2663,34 @@ class ReplyStyle(Permissive):
     dense_max_lines: int = 4
     """窗口里她说超过这么多句，就提醒她这轮少说话、多做动作。"""
 
+    typo_enabled: bool = True
+    """是否开启随机打错字 + 紧跟着直接发正字的自纠行为（代码层注入）。"""
+
+    typo_base_probability: float = 0.03
+    """基础错字概率（0~1），仅对长度达标的消息抽样触发。"""
+
+    typo_high_arousal_probability: float = 0.08
+    """高心潮（arousal/affect >= 0.7）时的错字概率（0~1）。"""
+
+    typo_min_message_length: int = 6
+    """触发随机错字的最短消息字数（太短容易突兀）。"""
+
+    typo_max_per_conversation: int = 1
+    """单轮对话（一次回复）最多触发几次错字自纠。"""
+
+    @field_validator("typo_base_probability", "typo_high_arousal_probability", mode="before")
+    @classmethod
+    def _clamp_typo_prob(cls, value: Any) -> float:
+        return _clamp01(value, 0.03)
+
+    @field_validator("typo_min_message_length", "typo_max_per_conversation", mode="before")
+    @classmethod
+    def _clamp_typo_ints(cls, value: Any) -> int:
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return 1
+
 
 class DefaultState(Permissive):
     mood: str = "平静"
@@ -3616,6 +3644,50 @@ class ReplySchemaConfig(Permissive):
     reasoning.check 一起回到提示词里）。"""
 
 
+class EchoReplyConfig(Permissive):
+    """接龙 / 复读快通道（v3.1.0）：群聊复读与图片接龙的判断、冷却与参与策略。"""
+
+    enabled: bool = True
+    """是否开启群聊接龙/复读快通道。"""
+
+    trigger_threshold: int = 3
+    """文字复读连发几条触发快通道（>=2）。"""
+
+    min_senders: int = 2
+    """至少需要几个不同的人参与才算复读。"""
+
+    window_seconds: float = 120.0
+    """判定同一轮复读的时间窗（秒）。"""
+
+    image_echo_enabled: bool = True
+    """是否识别并参与群里的图片/表情包复读接龙。"""
+
+    image_echo_threshold: int = 3
+    """图片复读连发几张触发快通道（可调为 2）。"""
+
+    join_cooldown_seconds: float = 180.0
+    """跟着接龙/复读之后的冷却时间（秒），防止每次都跟显得机械。"""
+
+    max_consecutive_joins: int = 2
+    """最多连续跟几次复读/接龙，超过后必须潜水或打断。"""
+
+    break_cooldown_seconds: float = 300.0
+    """打断队形之后的冷却时间（秒）。"""
+
+
+class ColdAccountingConfig(Permissive):
+    """热路径/冷路径拆分（v3.1.0）：热路径只管说话与即时行动，事后记账异步给辅助模型。"""
+
+    enabled: bool = True
+    """开启后回复轮次提示词拿掉记账字段，发言后由辅助模型异步结算记忆/好感/话题等。"""
+
+    mood_refine_enabled: bool = True
+    """冷路径是否做细粒度心情精修（写入前校验 mood_version 乐观锁，并发冲突直接丢弃）。"""
+
+    allow_shared_llm: bool = False
+    """未配置独立打杂模型时，是否允许借主模型异步补记账（默认关：无独立打杂模型时保留热路径记账）。"""
+
+
 class WorldConfig(Permissive):
     world_id: str = "default"
     name: str = "小世界"
@@ -3740,6 +3812,10 @@ class WorldConfig(Permissive):
     """话题层（T12 Step 3）：闲聊里她可以把话拐到自己身上，但必须给下文或明确放下。"""
     reply_schema: ReplySchemaConfig = Field(default_factory=ReplySchemaConfig)
     """回复格式（用户 2026-10-26）：精简（只发 request，默认）还是完整（2026-10-26 那版）。"""
+    echo_reply: EchoReplyConfig = Field(default_factory=EchoReplyConfig)
+    """接龙/复读快通道（v3.1.0）：冷却、阈值、图片复读与人设判断。"""
+    cold_accounting: ColdAccountingConfig = Field(default_factory=ColdAccountingConfig)
+    """热/冷路径记账拆分（v3.1.0）：异步记忆/关系/话题结算与心情乐观锁。"""
     action_selection: ActionSelectionConfig = Field(default_factory=ActionSelectionConfig)
     """分层候选（阶段 D）：先硬过滤、再分层展开、最后带 seed 加权抽样。"""
     boredom_online: BoredomOnlineConfig = Field(default_factory=BoredomOnlineConfig)
@@ -4979,6 +5055,25 @@ FIELD_LABELS: dict[str, str] = {
     "variation.magnitude": "换说法最大能多放开",
     "reply_schema": "回复格式（精简/完整）",
     "reply_schema.legacy": "只要求她填 request（精简）",
+    "reply_style.typo_enabled": "开启随机打错字与自纠",
+    "reply_style.typo_base_probability": "平时打错字概率",
+    "reply_style.typo_high_arousal_probability": "激动时打错字概率",
+    "reply_style.typo_min_message_length": "触发错字最短字数",
+    "reply_style.typo_max_per_conversation": "每轮最多触发错字次数",
+    "echo_reply": "接龙与复读快通道",
+    "echo_reply.enabled": "启用接龙与复读快通道",
+    "echo_reply.trigger_threshold": "文字复读触发条数",
+    "echo_reply.min_senders": "至少几人参与复读",
+    "echo_reply.window_seconds": "复读判定时间窗（秒）",
+    "echo_reply.image_echo_enabled": "识别图片/表情包复读",
+    "echo_reply.image_echo_threshold": "图片复读触发张数",
+    "echo_reply.join_cooldown_seconds": "接龙冷却时间（秒）",
+    "echo_reply.max_consecutive_joins": "最多连续接龙次数",
+    "echo_reply.break_cooldown_seconds": "打断队形冷却（秒）",
+    "cold_accounting": "热冷路径异步记账",
+    "cold_accounting.enabled": "启用热冷路径记账拆分",
+    "cold_accounting.mood_refine_enabled": "冷路径心情精修（带乐观锁）",
+    "cold_accounting.allow_shared_llm": "无打杂模型时借主模型拆冷路径",
     "meme.enabled": "表情包总开关",
     "meme.max_prompt_images": "一轮最多看几张图",
     "meme.meme_image_max": "一轮最多挑几张表情包",

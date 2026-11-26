@@ -199,6 +199,7 @@ from .events import (
     unresolved_factor,
 )
 from .generation_topics import GenerationTopicContext, GeneratedSpeechSegment, bind_generation_actions
+from . import json_actions
 from .json_actions import (
     CANCEL_MODES,
     MAX_SAY_LINES_HARD,
@@ -207,6 +208,7 @@ from .json_actions import (
     ParseResult,
     PlannedAction,
     extract_json_object,
+    extract_json_object_with_repair,
     glue_cjk_wraps,
     parse_action_payload,
     parse_messages,
@@ -258,6 +260,9 @@ from .consolidate_jobs import (
 from .profile import ProfileStore
 from .prompt import (
     CAPABILITY_INDEX_MAX_CHARS,
+    ECHO_MIN_COUNT,
+    ECHO_MIN_SENDERS,
+    ECHO_WINDOW_SECONDS,
     GROUP_NORMS_DEFAULT,
     CAPABILITY_INDEX_MAX_CONSTRAINTS,
     INSPECT_CAPABILITY_ACTION_ID,
@@ -265,6 +270,8 @@ from .prompt import (
     WEEKDAY_NAMES,
     CapabilityIndex,
     PromptBuilder,
+    _echo_key,
+    _is_image_echo_row,
     clock_text,
     lean_prompt,
     period_of,
@@ -273,6 +280,7 @@ from .prompt import (
     render_capability_index,
     render_grouped_capability_index,
 )
+from .typo import apply_typo_to_messages
 from .timeline import render_event
 from .topic_prefetch import (
     DEFAULT_PREFETCH_INTERVAL_SECONDS,
@@ -955,6 +963,12 @@ class TickOutcome:
     """这一轮引用的记账（用户 m10689/m14293）：她写的编号或摘要、对上了哪条、
     那条是谁说的什么。写进 ``reply`` 日志，日志页能一眼看出「引用对不对」。"""
 
+    at_targets: list[str] = field(default_factory=list)
+    """这一轮 ``say`` 动作指定的要 @ 的用户 id 列表（v3.1.0）。"""
+
+    at_log: dict[str, Any] = field(default_factory=dict)
+    """这一轮 ``at`` 解析记账：原始值与对上的 user_id。"""
+
     speech_home: str = ""
     """这一轮"她正在跟谁说话"：没写 ``send_to`` 的话（动作文案、续说）默认落这儿。
 
@@ -1443,6 +1457,9 @@ class ReplyOutcome:
     quote_message_id: str = ""
     """她自己在 ``say`` 里指定了要引用哪句时，那条消息的平台 id（用户 m07419 方案 B）。"""
 
+    at_targets: list[str] = field(default_factory=list)
+    """她自己在 ``say`` 里指定要 @ 的群友 id 列表（v3.1.0）。"""
+
     images: list[str] = field(default_factory=list)
     """工具 / 指令这一轮生成出来的图片，跟着她的话一起发到群里。"""
 
@@ -1872,6 +1889,7 @@ class VirtualWorldEngine:
         self.agent_provider_source = "agent" if agent_llm is not None else "fallback_main"
         # 辅助模型：只负责"把意图翻译成工具参数"，留空时复用主模型
         self.helper_llm = helper_llm or llm
+        self._has_dedicated_helper_llm = helper_llm is not None
         # 判断模型：「挑一个 / 打分 / 抽字段」这类纯判断走它；没配就跟随打杂模型。
         # 和打杂分开是有原因的——打杂里混着"要文笔"的活（写事件结局、她求助的话），
         # 那些塞给最小的模型会明显掉质量。
@@ -2254,6 +2272,12 @@ class VirtualWorldEngine:
 
         self.miss_rng = random.Random()
         """「想念」下次开闸的随机时长。跟事件骰子分开，免得互相打扰。"""
+
+        self.typo_rng = random.Random()
+        """随机打错字+自纠的骰子（v3.1.0）。"""
+
+        self._cold_tasks: set[asyncio.Task[Any]] = set()
+        self._echo_inflight: set[str] = set()
 
         self.reload_config()
 
@@ -12596,6 +12620,7 @@ class VirtualWorldEngine:
             now=self._now(),
             intimate=bool(intimate) and event == "hug_bot",
         )
+        state.bump_mood_version()
         if event == "negative_words":
             # 一句话最多让她掉这么多（含基线连带）：不然特别亲近的人一句重话
             # 就能把她打进冷脸，还挂半天。
@@ -12854,6 +12879,7 @@ class VirtualWorldEngine:
             chat=True,
             intimate=intimate,
         )
+        state.bump_mood_version()
         if delta < 0:
             # 和口吻脉冲共用同一份额度：一轮里负面最多压这么多
             self._cap_negative_valence(state, before_valence)
@@ -18443,6 +18469,7 @@ class VirtualWorldEngine:
                     tease=bool(variation_gate is not None and variation_gate.allowed),
                     # 话题层：这一轮允许拐走（有候选、没过冷却/上限）才给 topic 字段
                     topic=bool(steer_gate is not None and steer_gate.allowed),
+                    cold_split=self._cold_split_active(),
                     # 回话这一路有"对方说了什么"：拿它挑 skill
                     **await self.runtime_notes(
                         state.session_id, situation=ctx.text, path="reply"
@@ -19084,7 +19111,19 @@ class VirtualWorldEngine:
             # （「［你当时心里想的：…］」），跨轮次的意图才接得上——见 core/prompt.py
             # 的 render_chat_rows。整轮共用一份草稿，所以每条都传同一个值。
             said_thought = _thought_text(parsed.reasoning)
-            for message in outcome.said_messages():
+            # v3.1.0 随机打错字 + 正字自纠：直接注入到待发送与待记账的发言序列中，
+            # 下面 note_chat 会连错字和纠正字一起写入聊天记录，让她在后续回合知道自己刚才打错了字。
+            self._maybe_inject_typo(state, outcome)
+            at_records_for_chat = [
+                {
+                    "id": str(uid),
+                    "name": self._user_label(state, str(uid)) or str(uid),
+                    "self": False,
+                }
+                for uid in list(getattr(outcome, "at_targets", []) or [])
+                if str(uid).strip()
+            ]
+            for seg_idx, message in enumerate(outcome.said_messages()):
                 recorded = state.note_chat(
                     user_id="__self__",
                     name=state.bot_current_nickname or state.bot_base_nickname or "你",
@@ -19093,6 +19132,7 @@ class VirtualWorldEngine:
                     keep=self.chat_history_limit(),
                     is_self=True,
                     thought=said_thought,
+                    at=at_records_for_chat if seg_idx == 0 and at_records_for_chat else None,
                     origin=ctx.session_id,
                 )
                 state.note_reply(message, session_id=ctx.session_id)
@@ -19256,6 +19296,16 @@ class VirtualWorldEngine:
                 # 接着这几轮不再换说法（min_gap）。写进 state 才扛得住重启——
                 # 上一版写在内存 dict 里，而且写用 ctx.session_id、读用 state.session_id。
                 self._mark_variation(state, int(getattr(state, "chat_seq", 0) or 0))
+            # v3.1.0 冷路径异步记账：热路径保留 intent 与核心回复，事后记账（记忆/好感/话题等）
+            # 捕获当前 mood_version 乐观锁快照后异步丢给打杂模型处理。
+            self._maybe_spawn_cold_accounting(
+                state=state,
+                ctx=ctx,
+                parsed=parsed,
+                outcome=outcome,
+                persona_text=persona_text,
+                intimate=intimate,
+            )
             await self._log_event(
                 state,
                 "reply",
@@ -19310,6 +19360,7 @@ class VirtualWorldEngine:
                     "targets": list(outcome.target_notes),
                     # 她这一轮想引用哪句、对上了没有（用户 m14293）
                     "quote": dict(outcome.quote_log or {}),
+                    "at_targets": list(outcome.at_targets or []),
                     # 这一轮的表达变奏（阶段G）：为什么换 / 没换、用了哪种说法、
                     # 力度、筛子点数、依据的事实来源。没开变奏时是空表。
                     "variation": dict(variation_record),
@@ -19403,6 +19454,8 @@ class VirtualWorldEngine:
                 if list(value)
             },
             # 引用不再有档位（用户 m09933）：不默认引用，只响她自己写的编号
+            quote_message_id=str(getattr(outcome, "quote_message_id", "") or ""),
+            at_targets=list(getattr(outcome, "at_targets", []) or []),
             reasoning=parsed.reasoning,
             warnings=parsed.warnings,
             tail=parsed.tail,
@@ -19675,6 +19728,8 @@ class VirtualWorldEngine:
             # 「聊过」和「见过」分开记：想念只认"他直接跟她说过话"
             if not skip_profile:
                 self.profiles.note_talked(ctx.session_id, ctx.user_id, now=now)
+        # 这一轮确实聊过了，推进心情版本
+        state.bump_mood_version()
         self.dynamics.apply_event(state, "topic_engaged", now=now)
         # 对方的口吻**由主模型判**（`tone` 字段），在回复生成之后统一落地
         # （见 ``handle_reply`` 里的 ``_apply_tone_pulse``）。
@@ -19758,6 +19813,525 @@ class VirtualWorldEngine:
                     },
                     origin_session=ctx.session_id,
                 )
+
+    # ================= v3.1.0: @ 解析 / 错字自纠 / 冷路径异步记账 / 接龙快通道 =================
+
+    def _resolve_say_at_targets(self, state: WorldState, raw_targets: Sequence[str]) -> list[str]:
+        """把 say 动作里的 ``at`` 目标解析成真实平台 user_id（支持直接写 ID 或最近群聊昵称）。"""
+
+        self_id = str(getattr(state, "bot_qq", "") or "").strip()
+        name_to_id: dict[str, str] = {}
+        known_ids: set[str] = set()
+        for uid, info in (getattr(state, "user_presence", None) or {}).items():
+            uid_text = str(uid or "").strip()
+            if not uid_text or uid_text in ("__self__", "unknown", self_id):
+                continue
+            known_ids.add(uid_text)
+            if isinstance(info, dict):
+                uname = str(info.get("name") or "").strip()
+                if uname:
+                    name_to_id[uname] = uid_text
+        for row in reversed(list(getattr(state, "recent_chat", None) or [])):
+            if not isinstance(row, dict) or row.get("is_self") or row.get("internal"):
+                continue
+            uid_text = str(row.get("user_id") or "").strip()
+            uname = str(row.get("name") or "").strip()
+            if not uid_text or uid_text in ("__self__", "unknown", self_id):
+                continue
+            known_ids.add(uid_text)
+            if uname and uname not in name_to_id:
+                name_to_id[uname] = uid_text
+        resolved: list[str] = []
+        seen: set[str] = set()
+        for item in raw_targets:
+            token = str(item or "").strip().lstrip("@＠").strip()
+            if not token or token in ("__self__", self_id):
+                continue
+            uid = token if token in known_ids else name_to_id.get(token, token)
+            if uid in ("__self__", self_id) or uid in seen:
+                continue
+            seen.add(uid)
+            resolved.append(uid)
+            if len(resolved) >= 5:
+                break
+        return resolved
+
+    def _maybe_inject_typo(self, state: WorldState, outcome: TickOutcome) -> None:
+        """按配置概率为这一轮的 ``messages`` 随机注入一个错字，并在后面紧跟直接发出的正字。"""
+
+        style = getattr(self.world, "reply_style", None)
+        if style is None or not bool(getattr(style, "typo_enabled", False)):
+            return
+        if not outcome.messages:
+            return
+        affect = float(getattr(state, "affect", 0.0) or 0.0)
+        if affect >= 0.7:
+            prob = float(getattr(style, "typo_high_arousal_probability", 0.08) or 0.0)
+        else:
+            prob = float(getattr(style, "typo_base_probability", 0.03) or 0.0)
+        min_len = int(getattr(style, "typo_min_message_length", 6) or 6)
+        max_n = int(getattr(style, "typo_max_per_conversation", 1) or 1)
+        updated, edits = apply_typo_to_messages(
+            outcome.messages,
+            enabled=True,
+            probability=prob,
+            min_length=min_len,
+            max_per_conversation=max_n,
+            rng=self.typo_rng,
+        )
+        if not edits:
+            return
+        outcome.messages = updated
+        if outcome.requires_generation_bindings:
+            bindings = outcome.pending_speech_bindings.get(outcome.session_id)
+            if isinstance(bindings, list):
+                for idx, _orig, _fix in reversed(edits):
+                    if 0 <= idx <= len(bindings):
+                        bindings.insert(idx + 1, None)
+
+    def _cold_accounting_enabled(self) -> bool:
+        cfg = getattr(self.world, "cold_accounting", None)
+        return bool(getattr(cfg, "enabled", True)) if cfg is not None else False
+
+    def _cold_split_active(self) -> bool:
+        if not self._cold_accounting_enabled():
+            return False
+        if self.helper_llm is None:
+            return False
+        allow_shared = bool(
+            getattr(getattr(self.world, "cold_accounting", None), "allow_shared_llm", False)
+        )
+        return bool(
+            self._has_dedicated_helper_llm
+            or self.helper_llm is not self.llm
+            or allow_shared
+        )
+
+    def _cold_mood_refine_enabled(self) -> bool:
+        cfg = getattr(self.world, "cold_accounting", None)
+        return bool(getattr(cfg, "mood_refine_enabled", True)) if cfg is not None else True
+
+    def _should_run_cold_accounting(
+        self, ctx: MessageContext, parsed: ParseResult, outcome: TickOutcome
+    ) -> bool:
+        if not self._cold_split_active():
+            return False
+        if bool(getattr(parsed, "silent", False)):
+            return False
+        if not (outcome.said_messages() or outcome.routed):
+            return False
+        if self.is_plugin_command(getattr(ctx, "text", "") or ""):
+            return False
+        return True
+
+    def _maybe_spawn_cold_accounting(
+        self,
+        *,
+        state: WorldState,
+        ctx: MessageContext,
+        parsed: ParseResult,
+        outcome: TickOutcome,
+        persona_text: str,
+        intimate: bool,
+    ) -> None:
+        if not self._should_run_cold_accounting(ctx, parsed, outcome):
+            return
+        uid = str(getattr(ctx, "user_id", "") or "")
+        inline_filled = {
+            "memory": bool(str(parsed.memory or "").strip()),
+            "chat_note": bool(str(parsed.chat_note or "").strip()),
+            "open_topic": bool(str(parsed.open_topic or "").strip()),
+            "heart_knot": bool(str(parsed.heart_knot or "").strip()),
+            "grudge": bool(str(parsed.grudge or "").strip() or parsed.forgive),
+            "own_topic": bool(str(parsed.own_topic or "").strip() or parsed.own_topic_done),
+            "affinity_delta": abs(float(parsed.affinity_delta or 0.0)) > 1e-9,
+        }
+        grudge_row = self.grudge_for(state, uid) if uid else None
+        job = {
+            "session_id": str(ctx.session_id),
+            "user_id": uid,
+            "user_name": str(getattr(ctx, "user_name", "") or ""),
+            "is_private": bool(getattr(ctx, "is_private", False)),
+            "user_text": str(getattr(ctx, "text", "") or ""),
+            "bot_messages": list(outcome.said_messages()),
+            "persona_brief": str(persona_text or "")[:300],
+            "existing_open_topics": [
+                str(item.get("text") or "")
+                for item in (state.open_topics or [])
+                if isinstance(item, dict) and str(item.get("who") or "") == uid
+            ],
+            "existing_own_topics": [
+                str(item.get("text") or "")
+                for item in (state.own_topics or [])
+                if isinstance(item, dict)
+            ],
+            "existing_grudge": str((grudge_row or {}).get("reason") or ""),
+            "hot_tone": str(parsed.tone or ""),
+            "hot_valence_delta": float(parsed.valence_delta or 0.0),
+            "snapshot_mood_version": int(getattr(state, "mood_version", 0) or 0),
+            "intimate": bool(intimate),
+            "now_ts": float(self._now()),
+            "inline_filled": inline_filled,
+        }
+        try:
+            task = asyncio.create_task(self._run_cold_accounting(job))
+        except RuntimeError:
+            return
+        self._cold_tasks.add(task)
+        task.add_done_callback(self._cold_tasks.discard)
+
+    async def drain_cold_tasks(self) -> None:
+        """等待所有在飞冷路径记账任务结束（主要用于测试与优雅停机）。"""
+
+        pending = [t for t in list(self._cold_tasks) if not t.done()]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _run_cold_accounting(self, job: dict[str, Any]) -> None:
+        """冷路径异步记账：调用打杂模型抽取记忆/好感/话题等，再持锁写库（情绪带乐观锁）。"""
+
+        session_id = str(job.get("session_id") or "")
+        if not session_id:
+            return
+        try:
+            now_dt = datetime.fromtimestamp(float(job.get("now_ts") or self._now()))
+        except (OSError, OverflowError, ValueError):
+            now_dt = None
+        pronoun = pronounce_for(getattr(self.world, "gender", "female"))
+        sys_p, user_p = self.prompts.build_cold_accounting_prompt(
+            user_id=str(job.get("user_id") or ""),
+            user_name=str(job.get("user_name") or ""),
+            is_private=bool(job.get("is_private", False)),
+            user_text=str(job.get("user_text") or ""),
+            bot_messages=list(job.get("bot_messages") or []),
+            now=now_dt,
+            persona_brief=str(job.get("persona_brief") or ""),
+            existing_open_topics=list(job.get("existing_open_topics") or []),
+            existing_own_topics=list(job.get("existing_own_topics") or []),
+            existing_grudge=str(job.get("existing_grudge") or ""),
+            hot_tone=str(job.get("hot_tone") or ""),
+            hot_valence_delta=float(job.get("hot_valence_delta") or 0.0),
+            profile_enabled=bool(getattr(self.world.profile, "enabled", True)),
+            mood_refine_enabled=self._cold_mood_refine_enabled(),
+            pronoun=pronoun,
+        )
+        raw = await self._ask_helper(session_id, sys_p, user_p)
+        if not raw:
+            return
+        payload, _rep, _nl = extract_json_object_with_repair(raw)
+        if not isinstance(payload, dict):
+            return
+
+        inline = dict(job.get("inline_filled") or {})
+        mem = "" if inline.get("memory") else json_actions.parse_memory(payload.get("memory"))
+        chat_note = (
+            "" if inline.get("chat_note") else json_actions._clean_note(payload.get("chat_note"))
+        )
+        open_topic = (
+            "" if inline.get("open_topic") else json_actions._clean_note(payload.get("open_topic"))
+        )
+        heart_knot = (
+            "" if inline.get("heart_knot") else json_actions._clean_note(payload.get("heart_knot"))
+        )
+        grudge = "" if inline.get("grudge") else json_actions._clean_note(payload.get("grudge"))
+        forgive = False if inline.get("grudge") else json_actions._as_bool(payload.get("forgive"))
+        own_topic = (
+            "" if inline.get("own_topic") else json_actions._clean_note(payload.get("own_topic"))
+        )
+        own_topic_done = (
+            False
+            if inline.get("own_topic")
+            else json_actions._as_bool(payload.get("own_topic_done"))
+        )
+        affinity_delta = (
+            0.0
+            if inline.get("affinity_delta")
+            else json_actions._parse_affinity_delta(payload.get("affinity_delta"))
+        )
+        valence_refine = max(
+            -0.3,
+            min(0.3, json_actions._parse_valence_delta(payload.get("valence_refine"))),
+        )
+
+        uid = str(job.get("user_id") or "")
+        uname = str(job.get("user_name") or "")
+        snap_ver = int(job.get("snapshot_mood_version") or 0)
+        now_ts = float(job.get("now_ts") or self._now())
+        mood_applied = False
+        mood_stale = False
+
+        try:
+            async with self.session_state(session_id) as state:
+                if mem:
+                    self.note_memory_hint(state, mem)
+                if chat_note:
+                    self.note_chat_note(state, chat_note, session_id)
+                if open_topic:
+                    cold_ctx = SimpleNamespace(
+                        user_id=uid, user_name=uname, session_id=session_id
+                    )
+                    self.note_open_topic(state, cold_ctx, open_topic)
+                if heart_knot:
+                    self.note_heart_knot(state, heart_knot, about=uid)
+                if forgive and uid:
+                    self.resolve_grudge(state, user_id=uid)
+                elif grudge and uid:
+                    self.note_grudge(
+                        state,
+                        grudge,
+                        user_id=uid,
+                        user_name=uname,
+                        session_id=session_id,
+                    )
+                if own_topic_done:
+                    self.mark_own_topic_done(state, user_id=uid)
+                if own_topic:
+                    self.note_own_topic(
+                        state,
+                        own_topic,
+                        user_id=uid,
+                        user_name=uname,
+                        session_id=session_id,
+                    )
+                if abs(affinity_delta) > 1e-9 and uid:
+                    self.profiles.apply_reply_affinity(
+                        session_id,
+                        uid,
+                        affinity_delta,
+                        reason=(mem or "冷路径结算")[:60],
+                        now=now_ts,
+                    )
+                if self._cold_mood_refine_enabled() and abs(valence_refine) > 1e-9:
+                    cur_ver = int(getattr(state, "mood_version", 0) or 0)
+                    if cur_ver == snap_ver:
+                        self._apply_valence_delta(
+                            state, valence_refine, intimate=bool(job.get("intimate"))
+                        )
+                        mood_applied = True
+                    else:
+                        mood_stale = True
+                        self._log(
+                            "debug",
+                            f"[cold_accounting] 丢弃过期情绪精修 snapshot={snap_ver} current={cur_ver}",
+                        )
+                await self._log_event(
+                    state,
+                    "cold_accounting",
+                    {
+                        "user": uname or uid,
+                        "memory": mem,
+                        "open_topic": open_topic,
+                        "heart_knot": heart_knot,
+                        "grudge": grudge,
+                        "forgive": forgive,
+                        "own_topic": own_topic,
+                        "affinity_delta": round(affinity_delta, 3),
+                        "valence_refine": round(valence_refine, 3),
+                        "mood_applied": mood_applied,
+                        "mood_stale": mood_stale,
+                    },
+                    origin_session=session_id,
+                )
+        except Exception as exc:  # noqa: BLE001 - 冷路径失败不影响主流程
+            self._log("debug", f"[cold_accounting] 异步记账失败：{exc}")
+
+    async def evaluate_echo_fast_path(
+        self, session_id: str, *, now: float | None = None
+    ) -> dict[str, Any] | None:
+        """接龙/复读快通道（v3.1.0）：识别文字与图片复读，带简短人设与当前状态调裁判模型决定跟/打断/潜水。"""
+
+        if not self.is_enabled(session_id) or self.temp_ended(session_id):
+            return None
+        cfg = getattr(self.world, "echo_reply", None)
+        if cfg is None or not bool(getattr(cfg, "enabled", True)):
+            return None
+        key_lock = f"{self.state_key(session_id)}|{session_id}"
+        if key_lock in self._echo_inflight:
+            return None
+        self._echo_inflight.add(key_lock)
+        try:
+            cur_now = float(now if now is not None else self._now())
+            window = max(10.0, float(getattr(cfg, "window_seconds", ECHO_WINDOW_SECONDS) or ECHO_WINDOW_SECONDS))
+            min_text = max(2, int(getattr(cfg, "trigger_threshold", ECHO_MIN_COUNT) or ECHO_MIN_COUNT))
+            min_senders = max(1, int(getattr(cfg, "min_senders", ECHO_MIN_SENDERS) or ECHO_MIN_SENDERS))
+            img_enabled = bool(getattr(cfg, "image_echo_enabled", True))
+            min_img = max(2, int(getattr(cfg, "image_echo_threshold", min_text) or min_text))
+
+            async with self.session_state(session_id) as state:
+                if self._is_asleep(state) or not self._passive_reply_allowed(state):
+                    return None
+                rows = [
+                    item
+                    for item in list(state.recent_chat or [])
+                    if isinstance(item, dict)
+                    and str(item.get("origin") or state.session_id) == str(session_id)
+                ]
+                if not rows:
+                    return None
+                tail_item = rows[-1]
+                if tail_item.get("is_self") or tail_item.get("internal"):
+                    return None
+                tail_seq = int(tail_item.get("seq") or 0)
+                if tail_seq > 0 and tail_seq <= int(getattr(state, "last_echo_handled_seq", 0) or 0):
+                    return None
+
+                tail_text = str(tail_item.get("text") or "")
+                is_img = bool(img_enabled and _is_image_echo_row(tail_item, tail_text))
+                tail_key = "" if is_img else _echo_key(tail_text)
+                if not is_img and not tail_key:
+                    return None
+
+                tail_at = float(tail_item.get("at") or 0.0)
+                run = [tail_item]
+                for item in reversed(rows[:-1]):
+                    if item.get("is_self") or item.get("internal"):
+                        break
+                    item_at = float(item.get("at") or 0.0)
+                    if tail_at and item_at and abs(tail_at - item_at) > window:
+                        break
+                    row_text = str(item.get("text") or "")
+                    if is_img:
+                        if not _is_image_echo_row(item, row_text):
+                            break
+                    else:
+                        if _is_image_echo_row(item, row_text) or _echo_key(row_text) != tail_key:
+                            break
+                    run.append(item)
+                run.reverse()
+                senders = {
+                    str(item.get("user_id") or item.get("name") or "")
+                    for item in run
+                    if str(item.get("user_id") or item.get("name") or "")
+                }
+                threshold = min_img if is_img else min_text
+                if len(run) < threshold or len(senders) < min_senders:
+                    return None
+
+                join_cd = max(0.0, float(getattr(cfg, "join_cooldown_seconds", 180.0) or 0.0))
+                break_cd = max(0.0, float(getattr(cfg, "break_cooldown_seconds", 300.0) or 0.0))
+                max_joins = max(0, int(getattr(cfg, "max_consecutive_joins", 2) or 0))
+                consecutive = int(getattr(state, "echo_consecutive_joins", 0) or 0)
+                join_allowed = (
+                    (cur_now - float(getattr(state, "last_echo_at", 0.0) or 0.0) >= join_cd)
+                    and (consecutive < max_joins)
+                )
+                break_allowed = (
+                    cur_now - float(getattr(state, "last_echo_break_at", 0.0) or 0.0) >= break_cd
+                )
+                if not join_allowed and not break_allowed:
+                    return None
+                if tail_seq > 0:
+                    state.last_echo_handled_seq = tail_seq
+
+                names = list(
+                    dict.fromkeys(
+                        str(item.get("name") or item.get("user_id") or "").strip()
+                        for item in run
+                        if str(item.get("name") or item.get("user_id") or "").strip()
+                    )
+                )
+                chain_kind = "image" if is_img else "text"
+                tail_images = [
+                    str(ref).strip()
+                    for ref in (tail_item.get("images") or [])
+                    if str(ref).strip()
+                ]
+                if is_img:
+                    caps = [
+                        str(v).strip()
+                        for v in image_captions_of(tail_item).values()
+                        if str(v).strip()
+                    ]
+                    chain_summary = f"连续发图/表情包（最后一张：{caps[0] if caps else '未知画面'}）"
+                else:
+                    chain_summary = f"「{tail_text.strip()[:40]}」"
+                state_snapshot = WorldState.from_payload(state.to_payload(), state.session_id)
+
+            if self.judge_llm is None and self.helper_llm is None:
+                return None
+            persona_text = await self._persona_text(session_id)
+            pronoun = pronounce_for(getattr(self.world, "gender", "female"))
+            sys_p, user_p = self.prompts.build_echo_judge_prompt(
+                persona_brief=persona_text,
+                state=state_snapshot,
+                chain_kind=chain_kind,
+                chain_summary=chain_summary,
+                chain_count=len(run),
+                senders=names,
+                consecutive_joins=consecutive,
+                join_allowed=join_allowed,
+                break_allowed=break_allowed,
+                pronoun=pronoun,
+            )
+            raw = await self._ask_judge(session_id, sys_p, user_p)
+            if not raw:
+                return None
+            payload, _rep, _nl = extract_json_object_with_repair(raw)
+            if not isinstance(payload, dict):
+                return None
+            mode = str(payload.get("mode") or "lurk").strip().lower()
+            if mode == "join" and not join_allowed:
+                mode = "lurk"
+            if mode == "break" and not break_allowed:
+                mode = "lurk"
+            if mode not in ("join", "break"):
+                return None
+
+            reply_text = " ".join(str(payload.get("text") or "").split())[:60]
+            reply_images: list[str] = []
+            if mode == "join":
+                if chain_kind == "image" and tail_images:
+                    reply_images = list(tail_images[-1:])
+                elif chain_kind == "text" and not reply_text:
+                    reply_text = tail_text.strip()[:60]
+            if not reply_text and not reply_images:
+                return None
+
+            async with self.session_state(session_id) as state:
+                if self._is_asleep(state):
+                    return None
+                if mode == "join":
+                    state.last_echo_at = cur_now
+                    state.echo_consecutive_joins = int(getattr(state, "echo_consecutive_joins", 0) or 0) + 1
+                else:
+                    state.last_echo_break_at = cur_now
+                    state.echo_consecutive_joins = 0
+                chat_line = reply_text or "（跟着发了一张图）"
+                recorded = state.note_chat(
+                    user_id="__self__",
+                    name=state.bot_current_nickname or state.bot_base_nickname or "你",
+                    text=chat_line,
+                    now=cur_now,
+                    keep=self.chat_history_limit(),
+                    is_self=True,
+                    images=reply_images or None,
+                    origin=session_id,
+                )
+                state.note_reply(chat_line, session_id=session_id)
+                self._tag_chat_origin(state, session_id, recorded)
+                self._count_passive_reply(state)
+                await self._log_event(
+                    state,
+                    "echo_reply",
+                    {
+                        "mode": mode,
+                        "kind": chain_kind,
+                        "count": len(run),
+                        "text": reply_text,
+                        "images": len(reply_images),
+                    },
+                    place=session_id,
+                    origin_session=session_id,
+                )
+            return {
+                "mode": mode,
+                "kind": chain_kind,
+                "count": len(run),
+                "text": reply_text,
+                "images": reply_images,
+            }
+        finally:
+            self._echo_inflight.discard(key_lock)
 
     # ================= 看图主动接话（S6） =================
     #
@@ -40199,6 +40773,21 @@ class VirtualWorldEngine:
                         )
                     outcome.notes.append(note)
         speaker = self._speech_target(state, action, outcome)
+        # v3.1.0：支持 say 动作传 "at": ["用户ID"]（与 messages 并排）
+        if definition.id == "say" and (not action.send_to or speaker == outcome.home()):
+            raw_action = action.raw if isinstance(action.raw, dict) else {}
+            raw_at = (
+                list(getattr(action, "at", []) or [])
+                or json_actions._parse_at_targets(
+                    action.params.get("at") or raw_action.get("at")
+                )
+            )
+            if raw_at:
+                resolved_at = self._resolve_say_at_targets(state, raw_at)
+                outcome.at_log = {"raw": list(raw_at), "resolved": list(resolved_at)}
+                for uid in resolved_at:
+                    if uid not in outcome.at_targets:
+                        outcome.at_targets.append(uid)
         dropped = speaker is None and bool(messages)
         if dropped:
             # 她想去的地方不在名单里（例如「私聊某个没在组里的人」）：

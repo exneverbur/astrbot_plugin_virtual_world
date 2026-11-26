@@ -520,6 +520,21 @@ class WorldState:
     last_voice_samples: list[str] = field(default_factory=list)
     """上一轮用过的声音样例（id）：连着两轮别用同一组，免得她变成复读机。"""
 
+    mood_version: int = 0
+    """情绪版本（乐观锁，v3.1.0）：热路径每次改情绪/效价/心潮时递增，冷路径提交精修前校验。"""
+
+    last_echo_handled_seq: int = 0
+    """接龙快通道已处理到的 chat_seq，避免同一轮刷屏重复触发判断。"""
+
+    last_echo_at: float = 0.0
+    """上次跟着接龙/复读的时间戳（join 冷却用）。"""
+
+    last_echo_break_at: float = 0.0
+    """上次打断队形的时间戳（break 冷却用）。"""
+
+    echo_consecutive_joins: int = 0
+    """连续跟着复读/接龙的次数。"""
+
     open_topics: list[dict[str, Any]] = field(default_factory=list)
     """还没聊完的话题：`{text, who, who_name, session, at, next_ask_at, asked}`。
 
@@ -1240,6 +1255,12 @@ class WorldState:
 
     # ---------------- 便捷方法 ----------------
 
+    def bump_mood_version(self) -> int:
+        """热路径修改情绪后递增版本号（供冷路径异步精修乐观锁校验）。"""
+
+        self.mood_version = int(getattr(self, "mood_version", 0) or 0) + 1
+        return self.mood_version
+
     def clamp(self) -> None:
         self.energy = _clamp01(self.energy, 0.6)
         self.loneliness = _clamp01(self.loneliness, 0.5)
@@ -1368,6 +1389,14 @@ class WorldState:
         except (TypeError, ValueError):
             self.chat_valence_spent = 0.0
         self.storm = bool(self.storm)
+        self.mood_version = max(0, int(self.mood_version or 0))
+        self.last_echo_handled_seq = max(0, int(self.last_echo_handled_seq or 0))
+        self.echo_consecutive_joins = max(0, int(self.echo_consecutive_joins or 0))
+        for fname in ("last_echo_at", "last_echo_break_at"):
+            try:
+                setattr(self, fname, max(0.0, float(getattr(self, fname, 0.0) or 0.0)))
+            except (TypeError, ValueError):
+                setattr(self, fname, 0.0)
         self.nickname_fail_count = max(0, int(self.nickname_fail_count or 0))
         self.world_time = max(0, int(self.world_time))
         self.cooldown_until = max(0, int(self.cooldown_until))

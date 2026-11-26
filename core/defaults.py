@@ -310,6 +310,11 @@ DEFAULT_WORLD: dict[str, Any] = {
         "typing_delay_max": 5.0,
         "dense_window_minutes": 10,
         "dense_max_lines": 4,
+        "typo_enabled": True,
+        "typo_base_probability": 0.03,
+        "typo_high_arousal_probability": 0.08,
+        "typo_min_message_length": 6,
+        "typo_max_per_conversation": 1,
     },
     # 追问（用户 m27236 / m28281）：她说了句在等回话的话，等 3 分钟没人接就再问一句，
     # 最多一次（用户 2026-10-26：追问太啰嗦，别每句都追、也别几分钟就回来追）；
@@ -537,6 +542,24 @@ DEFAULT_WORLD: dict[str, Any] = {
     # 写 false 就换回 2026-10-26 那版完整 schema。解析/落库/变奏一行都不受影响。
     "reply_schema": {
         "legacy": True,
+    },
+    # 接龙 / 复读快通道（v3.1.0）：识别文字/图片复读，带人设与状态给裁判模型判跟/打断/潜水。
+    "echo_reply": {
+        "enabled": True,
+        "trigger_threshold": 3,
+        "min_senders": 2,
+        "window_seconds": 120.0,
+        "image_echo_enabled": True,
+        "image_echo_threshold": 3,
+        "join_cooldown_seconds": 180.0,
+        "max_consecutive_joins": 2,
+        "break_cooldown_seconds": 300.0,
+    },
+    # 热/冷路径记账拆分（v3.1.0）：热路径保留 intent 与核心动作，事后记账异步走辅助模型。
+    "cold_accounting": {
+        "enabled": True,
+        "mood_refine_enabled": True,
+        "allow_shared_llm": False,
     },
     # 分层候选（阶段 D）：先硬过滤，再按目的分层展开，最后带 seed 加权抽样。
     # **默认关**（用户 m26298：退回旧的规则顺序——她只做插话/睡觉/查东西/发呆/出门这几件，

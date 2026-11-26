@@ -5868,7 +5868,7 @@ class EditorAuth:
     PLUGIN_NAME,
     "exneverbur",
     "给 Bot 一个私有空间、动作、日程、场景记忆和工具能力，让 ta 像住在群里一样生活。",
-    "3.0.0",
+    "3.1.0",
 )
 class VirtualWorldPlugin(Star):
     @staticmethod
@@ -6048,8 +6048,26 @@ class VirtualWorldPlugin(Star):
                 if self._configured_agent_provider_id()
                 else None
             ),
-            helper_llm=AstrBotLLM(self, self.helper_provider_id, sampling=self.sampling_params()),
-            judge_llm=AstrBotLLM(self, self.judge_provider_id, sampling=self.sampling_params()),
+            helper_llm=(
+                AstrBotLLM(
+                    self,
+                    self.helper_provider_id,
+                    role="helper",
+                    sampling=self.sampling_params(),
+                )
+                if self.helper_provider_id
+                else None
+            ),
+            judge_llm=(
+                AstrBotLLM(
+                    self,
+                    self.judge_provider_id,
+                    role="judge",
+                    sampling=self.sampling_params(),
+                )
+                if self.judge_provider_id
+                else None
+            ),
             context_llm=AstrBotLLM(self, self.utility_provider_id, sampling=self.sampling_params()),
             creator_llm=AstrBotLLM(self, self.creator_provider_id, sampling=self.sampling_params()),
             event_llm=AstrBotLLM(self, self.event_provider_id, sampling=self.sampling_params()),
@@ -9121,6 +9139,7 @@ class VirtualWorldPlugin(Star):
                         payload,
                         # 不默认引用（用户 m09933）：只有她自己写了编号才引用
                         quote_id=str(getattr(outcome, "quote_message_id", "") or ""),
+                        at_targets=list(getattr(outcome, "at_targets", []) or []),
                         images=made_images,
                         operation_id=getattr(outcome, "decision_id", ""),
                         topic_outcome=outcome,
@@ -9362,6 +9381,7 @@ class VirtualWorldPlugin(Star):
         messages: list[str],
         *,
         quote_id: str = "",
+        at_targets: list[str] | None = None,
         images: list[str] | None = None,
         operation_id: str = "",
         topic_outcome: Any = None,
@@ -9391,11 +9411,26 @@ class VirtualWorldPlugin(Star):
         # 时间线：第一次真的往外发是什么时候（她这一轮可能先即时说过几句，
         # 那些在 handle_reply 里就发出去了，这一段量的是"收尾发送"）
         _timeline_mark(event, "send_start")
+        clean_ats = [
+            str(uid).strip()
+            for uid in (at_targets or [])
+            if str(uid).strip()
+        ]
+        use_group_at = bool(clean_ats) and not bool(
+            getattr(event, "is_private_chat", lambda: False)()
+        )
         for index, content in enumerate(pending):
             if self.messenger.blocked(session_id):
                 # 刚发送失败过：不再往下试，免得把队列越堆越长
                 break
-            chain: list[Any] = [Plain(text=content)]
+            text_body = f" {content}" if (use_group_at and index == 0) else content
+            chain: list[Any] = [Plain(text=text_body)]
+            if use_group_at and index == 0:
+                at_segs = [
+                    At(qq=int(uid) if uid.isdigit() else uid)
+                    for uid in clean_ats
+                ]
+                chain = [*at_segs, *chain]
             if quote_id and index == 0:
                 # 引用段必须排在前面，平台才认得出"这条是在回哪一句"
                 chain.insert(0, Reply(id=quote_id))
@@ -10186,6 +10221,34 @@ class VirtualWorldPlugin(Star):
         self._note_meme_collect_seen(
             session_id, sources=sources, media_ids=media_ids
         )
+        # v3.1.0 接龙/复读快通道：群里多人连续刷同一句或连发图时，后台异步判是否跟/打断/潜水
+        if event.get_group_id() and not self._should_expect_reply(event):
+            task = asyncio.create_task(self._maybe_handle_echo_fast_path(session_id))
+            self._reaction_tasks.add(task)
+            task.add_done_callback(self._reaction_tasks.discard)
+
+    async def _maybe_handle_echo_fast_path(self, session_id: str) -> None:
+        """群聊接龙/复读快通道的宿主触发封装：睡着/忙碌/冷却中静默跳过。"""
+
+        try:
+            if await self._she_is_asleep(session_id):
+                return
+            if self._reply_lock(session_id).locked():
+                return
+            if self.messenger.blocked(session_id):
+                return
+            decision = await self.engine.evaluate_echo_fast_path(session_id)
+            if not decision:
+                return
+            text = str(decision.get("text") or "").strip()
+            images = list(decision.get("images") or [])
+            if text:
+                await self.messenger.send_text(session_id, [text])
+            if images:
+                await self.messenger.send_images(session_id, images)
+        except Exception as exc:  # noqa: BLE001 - 快通道失败不连累旁观记录
+            if self.debug:
+                self.logger.debug(f"[virtual_world] 接龙快通道跳过：{exc}")
 
     GROUP_ROLES_TTL = 1800.0
 
@@ -16377,6 +16440,8 @@ class VirtualWorldPlugin(Star):
             "tool_result_reply",
             "remote_action_travel",
             "echo_types",
+            "echo_reply",
+            "cold_accounting",
         ),
         "agent": ("agent",),
     }

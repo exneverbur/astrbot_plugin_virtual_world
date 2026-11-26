@@ -942,21 +942,44 @@ def _echo_key(text: str) -> str:
     return core[:ECHO_TEXT_CHARS]
 
 
+def _is_image_echo_row(item: dict[str, Any], text: str) -> bool:
+    """这一行是不是纯图片/表情包（没有独立文字正文）的发言。"""
+
+    if not _row_has_pictures(item):
+        return False
+    raw = str(item.get("text") or "").strip()
+    if not raw:
+        return True
+    stripped = re.sub(
+        r"（(?:发了\s*\d*\s*张图|发了一张图|见图[^）]*|图片：[^）]*)）", "", raw
+    ).strip()
+    stripped = re.sub(r"［[^］]*(?:图|表情包)[^］]*］", "", stripped).strip()
+    return not stripped
+
+
 def collapse_echo_chains(
     rendered: list[tuple[dict[str, Any], str]],
     *,
     window: float = ECHO_WINDOW_SECONDS,
+    min_count: int = ECHO_MIN_COUNT,
+    min_senders: int = ECHO_MIN_SENDERS,
+    image_echo_enabled: bool = True,
+    image_echo_threshold: int = ECHO_MIN_COUNT,
 ) -> tuple[list[tuple[dict[str, Any], str]], list[str]]:
-    """把"接龙/复读"折成一行，并给出一句说明（用户 2026-11-14）。
+    """把"接龙/复读"折成一行，并给出一句说明（用户 2026-11-14，v3.1.0 扩展图片接龙）。
 
-    群聊里同一句话被几个人连着刷，是集体玩法而不是"好几个人分别说了同样的话"。
-    原样逐条列出来，模型会当成信息量，逐条回应——那是当前最明显的读错场景。
+    群聊里同一句话（或连着发图/斗图）被几个人连着刷，是集体玩法而不是
+    "好几个人分别说了同样的话"。原样逐条列出来，模型会当成信息量，逐条回应——
+    那是当前最明显的读错场景。
 
     返回 ``(折叠后的行, 需要追加到聊天记录末尾的说明)``：
 
-    - 折叠：连续（时间窗内、彼此相邻）的同一句、至少 ``ECHO_MIN_COUNT`` 条、
-      至少 ``ECHO_MIN_SENDERS`` 个不同的人 → 合成一行
+    - 文字接龙：连续（时间窗内、彼此相邻）的同一句、至少 ``min_count`` 条、
+      至少 ``min_senders`` 个不同的人 → 合成一行
       ``- [12:04] 小明、小红、阿杰: （接龙）「哈哈哈哈」×5``；
+    - 图片接龙：开启 ``image_echo_enabled`` 时，连续纯图片/表情包达到
+      ``image_echo_threshold`` 张且至少 ``min_senders`` 人 → 合成一行
+      ``- [12:04] 小明、小红、阿杰: （图片接龙，最后：…）×3``；
     - 说明只写一句，讲清"他们在接龙、可以跟一句或不接"，不重复正文。
 
     她自己说的话不参与接龙：她连说两句同一句话是重复，不是群里的玩法。
@@ -964,14 +987,22 @@ def collapse_echo_chains(
 
     if not rendered:
         return rendered, []
+    min_c = max(2, int(min_count or ECHO_MIN_COUNT))
+    min_s = max(1, int(min_senders or ECHO_MIN_SENDERS))
+    img_c = max(2, int(image_echo_threshold or min_c))
     kept: list[tuple[dict[str, Any], str]] = []
     notes: list[str] = []
     index = 0
     total = len(rendered)
     while index < total:
         item, text = rendered[index]
-        key = _echo_key(text)
-        if not key or item.get("is_self") or item.get("internal"):
+        if item.get("is_self") or item.get("internal"):
+            kept.append(rendered[index])
+            index += 1
+            continue
+        is_img = bool(image_echo_enabled and _is_image_echo_row(item, text))
+        key = "" if is_img else _echo_key(text)
+        if not key and not is_img:
             kept.append(rendered[index])
             index += 1
             continue
@@ -983,8 +1014,12 @@ def collapse_echo_chains(
             nxt_item, nxt_text = rendered[cursor]
             if nxt_item.get("is_self") or nxt_item.get("internal"):
                 break
-            if _echo_key(nxt_text) != key:
-                break
+            if is_img:
+                if not _is_image_echo_row(nxt_item, nxt_text):
+                    break
+            else:
+                if _is_image_echo_row(nxt_item, nxt_text) or _echo_key(nxt_text) != key:
+                    break
             nxt_at = float(nxt_item.get("at", 0) or 0.0)
             # 窗口按**第一句**算，不是相邻两句的间隔：否则"每两分钟一句"能一路串下去，
             # 把半小时里零散的重复都当成一次接龙。
@@ -993,7 +1028,8 @@ def collapse_echo_chains(
             run.append(rendered[cursor])
             senders.add(str(nxt_item.get("user_id") or nxt_item.get("name") or ""))
             cursor += 1
-        if len(run) < ECHO_MIN_COUNT or len(senders) < ECHO_MIN_SENDERS:
+        threshold = img_c if is_img else min_c
+        if len(run) < threshold or len(senders) < min_s:
             kept.extend(run)
             index = cursor
             continue
@@ -1003,27 +1039,42 @@ def collapse_echo_chains(
             if name and name not in names:
                 names.append(name)
         head, _t = run[0]
+        tail_item, _tail_t = run[-1]
         who = "、".join(names[:4]) + ("等" if len(names) > 4 else "")
         merged = {
             "name": who,
             "user_id": "",
-            "at": float(run[-1][0].get("at", 0) or 0.0),
+            "at": float(tail_item.get("at", 0) or 0.0),
             "origin": head.get("origin"),
             "internal": False,
             "is_self": False,
             "echo": True,
+            "echo_kind": "image" if is_img else "text",
         }
-        body = (
-            f"（接龙）「{clip_line(str(head.get('text') or ''), ECHO_TEXT_CHARS)}」"
-            f"×{len(run)}"
-        )
+        if is_img:
+            caps = [
+                str(v).strip()
+                for v in image_captions_of(tail_item).values()
+                if str(v).strip()
+            ]
+            tail_desc = clip_line(caps[0], ECHO_TEXT_CHARS) if caps else "发了一张图"
+            body = f"（图片接龙，最后：{tail_desc}）×{len(run)}"
+            notes.append(
+                f"（他们在图片接龙/斗图：{len(names)} 个人连发了 {len(run)} 张图——"
+                f"可以跟着来一张、接一句，也可以不接；不用逐张回应）"
+            )
+        else:
+            body = (
+                f"（接龙）「{clip_line(str(head.get('text') or ''), ECHO_TEXT_CHARS)}」"
+                f"×{len(run)}"
+            )
+            notes.append(
+                f"（他们在接龙：同一句「"
+                f"{clip_line(str(head.get('text') or ''), ECHO_TEXT_CHARS)}"
+                f"」被 {len(names)} 个人刷了 {len(run)} 次——可以跟着来一句、"
+                f"发个表情包，也可以不接；不用逐条回应）"
+            )
         kept.append((merged, body))
-        notes.append(
-            f"（他们在接龙：同一句「"
-            f"{clip_line(str(head.get('text') or ''), ECHO_TEXT_CHARS)}"
-            f"」被 {len(names)} 个人刷了 {len(run)} 次——可以跟着来一句、"
-            f"发个表情包，也可以不接；不用逐条回应）"
-        )
         index = cursor
     return kept, notes[:2]
 
@@ -2716,9 +2767,16 @@ class PromptBuilder:
             kept_at[fingerprint] = len(rendered)
             rendered.append((item, text))
 
-        # 接龙/复读：同一句被几个人连着刷，折成一行（用户 2026-11-14）。
-        # 放在分组渲染之前：折叠后的行还要按"同一个人 + 同一会话 + 5 分钟"并一次。
-        rendered, echo_notes = collapse_echo_chains(rendered)
+        # 接龙/复读：同一句（或连发图片）被几个人连着刷，折成一行。
+        echo_cfg = getattr(self.world, "echo_reply", None)
+        rendered, echo_notes = collapse_echo_chains(
+            rendered,
+            window=float(getattr(echo_cfg, "window_seconds", ECHO_WINDOW_SECONDS) or ECHO_WINDOW_SECONDS),
+            min_count=int(getattr(echo_cfg, "trigger_threshold", ECHO_MIN_COUNT) or ECHO_MIN_COUNT),
+            min_senders=int(getattr(echo_cfg, "min_senders", ECHO_MIN_SENDERS) or ECHO_MIN_SENDERS),
+            image_echo_enabled=bool(getattr(echo_cfg, "image_echo_enabled", True)),
+            image_echo_threshold=int(getattr(echo_cfg, "image_echo_threshold", ECHO_MIN_COUNT) or ECHO_MIN_COUNT),
+        )
         out: list[str] = []
         texts = {id(row_item): row_text for row_item, row_text in rendered}
         # 分组规则和"算几条"完全一致（见 core/state.py 的 group_chat_items）：
@@ -3367,6 +3425,12 @@ class PromptBuilder:
 
         return bool(getattr(getattr(self.world, "reply_schema", None), "legacy", True))
 
+    def cold_accounting_enabled(self) -> bool:
+        """是否启用热冷路径记账拆分（v3.1.0）：热路径保留 intent 与核心动作，事后记账走冷路径。"""
+
+        cfg = getattr(self.world, "cold_accounting", None)
+        return bool(getattr(cfg, "enabled", True)) if cfg is not None else False
+
     def format_layer(
         self,
         *,
@@ -3379,6 +3443,7 @@ class PromptBuilder:
         answering: bool = False,
         tease: bool = False,
         topic: bool = False,
+        cold_split: bool | None = None,
     ) -> str:
         """输出格式约束。
 
@@ -3417,6 +3482,12 @@ class PromptBuilder:
         """
 
         legacy = self.legacy_reply_schema()
+        use_cold_split = (
+            self.cold_accounting_enabled()
+            if cold_split is None
+            else bool(cold_split)
+        )
+        cold_split = bool(answering and use_cold_split)
 
         reasoning_block = ""
         # 计划模式只解析 plan，没有 reasoning/memory，就别在提示里写这两段
@@ -3445,12 +3516,16 @@ class PromptBuilder:
                     else '    "intent": "你打算怎么回应（20 字以内）"\n'
                 )
                 + "  },\n"
-                '  "memory": "这一轮你自己会记住的一句话（20 字以内，以你的视角）",\n'
-                '  "sensitivity": "那句 memory 能跟谁说：normal | person | private | locked",\n'
-                '  "persons": ["上面那句 memory 涉及的人（写 id 或昵称；只有 sensitivity 是 '
-                'person 时才需要填，私事不涉及别人就留空数组）"],\n'
-                '  "chat_note": "刚才你们在聊什么（20 字以内，只在这条消息带群聊背景时才写）",\n'
-                '  "open_topic": "他还没说完、你之后能接着问的事（20 字以内，写具体日期；没有留空）",\n'
+                + (
+                    '  "memory": "这一轮你自己会记住的一句话（20 字以内，以你的视角）",\n'
+                    '  "sensitivity": "那句 memory 能跟谁说：normal | person | private | locked",\n'
+                    '  "persons": ["上面那句 memory 涉及的人（写 id 或昵称；只有 sensitivity 是 '
+                    'person 时才需要填，私事不涉及别人就留空数组）"],\n'
+                    '  "chat_note": "刚才你们在聊什么（20 字以内，只在这条消息带群聊背景时才写）",\n'
+                    '  "open_topic": "他还没说完、你之后能接着问的事（20 字以内，写具体日期；没有留空）",\n'
+                    if not cold_split
+                    else ""
+                )
                 + (
                     '  "share": "这一轮你听到、或者想到的一件以后能当谈资的事'
                     '（40 字以内，写清了谁做了什么/结果，例如「阿岚家的猫把花盆打翻了」；'
@@ -3458,12 +3533,16 @@ class PromptBuilder:
                     if not legacy
                     else ""
                 )
-                + '  "heart_knot": "你心里搁着的一件事（20 字以内；没有就留空）",\n'
-                '  "grudge": "他做了什么让你现在还气着（20 字以内；没有留空）",\n'
-                '  "forgive": false,\n'
-                '  "own_topic": "你自己打算做、或者答应过别人的一件事（20 字以内，'
-                '写清对谁；没有就留空）",\n'
-                '  "own_topic_done": false,\n'
+                + (
+                    '  "heart_knot": "你心里搁着的一件事（20 字以内；没有就留空）",\n'
+                    '  "grudge": "他做了什么让你现在还气着（20 字以内；没有留空）",\n'
+                    '  "forgive": false,\n'
+                    '  "own_topic": "你自己打算做、或者答应过别人的一件事（20 字以内，'
+                    '写清对谁；没有就留空）",\n'
+                    '  "own_topic_done": false,\n'
+                    if not cold_split
+                    else ""
+                )
                 + (
                     '  "intent": "**顶层**这个 intent（不是 reasoning 里那个）：你自己**真的打算去做**的'
                     '一件事，40 字以内；闲聊、客套、只是随口想想就留空——别为了填而编",\n'
@@ -3486,7 +3565,7 @@ class PromptBuilder:
                 + '  "valence_delta": 0,\n'
                 + (
                     '  "affinity_delta": 0.1,\n'
-                    if bool(getattr(self.world.profile, "enabled", True))
+                    if (not cold_split and bool(getattr(self.world.profile, "enabled", True)))
                     else ""
                 )
                 + (
@@ -3544,48 +3623,52 @@ class PromptBuilder:
                     if answering
                     else ""
                 )
-                + "关于 memory：\n"
-                + "- 一句话总结这次对话，会并进你在这个地方的记忆；纯寒暄、复读给空字符串。\n"
-                + "- **记事实必须写绝对日期**（如 2026-10-28），不许写『明天/昨天/下周』——第二天再读就成了假的。\n"
-                + "- 它不是回复，不会发到群里。\n\n"
-                "关于 sensitivity / persons（那句 memory 的**传播范围**）：\n"
-                "- normal=大家眼前的事；person=只跟某人有关的私事（persons 写 id 或昵称）；private=你自己的私事或私聊里说的话；locked=明确不许往外提。\n"
-                "- **只能往严里写**：拿不准就 private；「他跟你说的」「只有你们俩知道的」一律不要给 normal。\n\n"
-                "关于 chat_note：\n"
-                "- 它是给下一轮的**话题背景**：一句话说清「刚才这段在聊什么」；\n"
-                "- 下一轮你会看到它，并且**已经回应过的内容不会再重复出现**，"
-                "所以写清楚才不会重复回应老话题；\n"
-                "- 没有群聊背景、或者纯寒暄时留空。\n\n"
-                "关于 open_topic：\n"
-                "- 它记的是**对方还没说完的事**（他说明天要去体检、他在纠结要不要换工作、"
-                "他说等结果出来再说）——留着以后自然地接一句；\n"
-                "- **时间写成具体日期**（「9 月 29 号要去体检」），别写「明天」「下周」——"
-                "隔两天再看就不知道是哪天了，你会去问一件早就过完的事；\n"
-                "- 只写**别人**的事，不写你自己的动作或安排（那些有事件和日程管）；\n"
-                "- 说完就有结果的小事不用记（「他问现在几点」这种）；\n"
-                "- 没有就留空字符串，**大多数轮次都应该是空的**。\n\n"
-                "关于 heart_knot：\n"
-                "- 它记的是**你自己心里搁着的一件事**（他上次那句话让你到现在还别扭、"
-                "你有点在意他刚才那个反应、你还在想白天那件事）——不推进、不用解决，"
-                "先挂着，之后你说话时会自然带出来；\n"
-                "- 它**只会在跟这个人说话的时候**想起来，所以直接用「他」写就行；\n"
-                "- 只写**一遍就够**：已经挂着的那件事，不要每轮重复写；\n"
-                "- 一句话、第一人称，别写成决心或计划；\n"
-                "- 大多数轮次都该留空，**一次对话里最多冒出来一两件**。\n\n"
-                "关于 grudge / forgive：\n"
-                "- grudge 是**他在你这儿记的一笔账**：他答应的事又没做、放你鸽子、"
-                "当众让你下不来台、骗了你——写清是哪件事，20 字以内；\n"
-                "- 记了账你就会**对他冷一档**，而且只在跟他说话时提，所以**门槛要高**："
-                "他只是说了句你不爱听的、或者你不确定他是不是故意的，就**不要记**；\n"
-                "- 一天最多记一笔，同一件事不要重复写；\n"
-                "- 他**道歉了 / 补上了 / 解释清楚了** → `forgive` 写 true，那笔账就划掉；\n"
-                "- 大多数轮次这两个字段都该是空的 / false。\n\n"
-                "关于 own_topic / own_topic_done：\n"
-                "- own_topic 记的是**你自己**的事：你答应过别人的（答应给他看照片）、"
-                "你自己想做的（想做顿饭）——写清对谁，20 字以内；\n"
-                "- 只写**没做完**的；做完的那一刻用 `own_topic_done: true` 划掉它；\n"
-                "- 别人的事用 open_topic，**别写在这儿**；\n"
-                "- 同时最多留两件，没有就留空。\n\n"
+                + (
+                    "关于 memory：\n"
+                    "- 一句话总结这次对话，会并进你在这个地方的记忆；纯寒暄、复读给空字符串。\n"
+                    "- **记事实必须写绝对日期**（如 2026-10-28），不许写『明天/昨天/下周』——第二天再读就成了假的。\n"
+                    "- 它不是回复，不会发到群里。\n\n"
+                    "关于 sensitivity / persons（那句 memory 的**传播范围**）：\n"
+                    "- normal=大家眼前的事；person=只跟某人有关的私事（persons 写 id 或昵称）；private=你自己的私事或私聊里说的话；locked=明确不许往外提。\n"
+                    "- **只能往严里写**：拿不准就 private；「他跟你说的」「只有你们俩知道的」一律不要给 normal。\n\n"
+                    "关于 chat_note：\n"
+                    "- 它是给下一轮的**话题背景**：一句话说清「刚才这段在聊什么」；\n"
+                    "- 下一轮你会看到它，并且**已经回应过的内容不会再重复出现**，"
+                    "所以写清楚才不会重复回应老话题；\n"
+                    "- 没有群聊背景、或者纯寒暄时留空。\n\n"
+                    "关于 open_topic：\n"
+                    "- 它记的是**对方还没说完的事**（他说明天要去体检、他在纠结要不要换工作、"
+                    "他说等结果出来再说）——留着以后自然地接一句；\n"
+                    "- **时间写成具体日期**（「9 月 29 号要去体检」），别写「明天」「下周」——"
+                    "隔两天再看就不知道是哪天了，你会去问一件早就过完的事；\n"
+                    "- 只写**别人**的事，不写你自己的动作或安排（那些有事件和日程管）；\n"
+                    "- 说完就有结果的小事不用记（「他问现在几点」这种）；\n"
+                    "- 没有就留空字符串，**大多数轮次都应该是空的**。\n\n"
+                    "关于 heart_knot：\n"
+                    "- 它记的是**你自己心里搁着的一件事**（他上次那句话让你到现在还别扭、"
+                    "你有点在意他刚才那个反应、你还在想白天那件事）——不推进、不用解决，"
+                    "先挂着，之后你说话时会自然带出来；\n"
+                    "- 它**只会在跟这个人说话的时候**想起来，所以直接用「他」写就行；\n"
+                    "- 只写**一遍就够**：已经挂着的那件事，不要每轮重复写；\n"
+                    "- 一句话、第一人称，别写成决心或计划；\n"
+                    "- 大多数轮次都该留空，**一次对话里最多冒出来一两件**。\n\n"
+                    "关于 grudge / forgive：\n"
+                    "- grudge 是**他在你这儿记的一笔账**：他答应的事又没做、放你鸽子、"
+                    "当众让你下不来台、骗了你——写清是哪件事，20 字以内；\n"
+                    "- 记了账你就会**对他冷一档**，而且只在跟他说话时提，所以**门槛要高**："
+                    "他只是说了句你不爱听的、或者你不确定他是不是故意的，就**不要记**；\n"
+                    "- 一天最多记一笔，同一件事不要重复写；\n"
+                    "- 他**道歉了 / 补上了 / 解释清楚了** → `forgive` 写 true，那笔账就划掉；\n"
+                    "- 大多数轮次这两个字段都该是空的 / false。\n\n"
+                    "关于 own_topic / own_topic_done：\n"
+                    "- own_topic 记的是**你自己**的事：你答应过别人的（答应给他看照片）、"
+                    "你自己想做的（想做顿饭）——写清对谁，20 字以内；\n"
+                    "- 只写**没做完**的；做完的那一刻用 `own_topic_done: true` 划掉它；\n"
+                    "- 别人的事用 open_topic，**别写在这儿**；\n"
+                    "- 同时最多留两件，没有就留空。\n\n"
+                    if not cold_split
+                    else ""
+                )
                 + (
                     "关于 intent（顶层的那个，不是 reasoning.intent）：\n"
                     "- 只有**你真的打算去做**某件事时才写：一句话，40 字以内，写清做什么；\n"
@@ -3635,7 +3718,7 @@ class PromptBuilder:
                     "  被冷落、被怼、被反复冒犯 → -0.1 ~ -0.4；\n"
                     "  普普通通的闲聊写 0 或者不写这一项——**这一项不是「聊得越多涨得越快」**；\n"
                     "- 只有这一轮真的让你更近/更远时才写；系统还会按每轮上限和每天额度再削一次。\n\n"
-                    if bool(getattr(self.world.profile, "enabled", True))
+                    if (not cold_split and bool(getattr(self.world.profile, "enabled", True)))
                     else ""
                 )
                 + (
@@ -3840,6 +3923,9 @@ class PromptBuilder:
                 "\n14. 想在群里引用某一句，就在那条 say 里加一个 \"quote\""
                 "（和 messages 并排，别套进 params），**只能写前面方括号里的编号**（[3] 就写 3）。"
                 "不写就不引用——不会自动引用最新的那条；写了编号、这一批里没有那个号，这条也不引用。"
+                "\n   想在群里直接 @ 某个人，可以在 say 里加 \"at\": [\"对方ID\"]"
+                "（和 messages 并排，填聊天记录里名字后面括号里的号码）；"
+                "普通闲聊别乱 @，只有点名回答问题、或多人同时说话需要点清对谁说时再用。"
                 if answering
                 else ""
             )
@@ -4303,6 +4389,7 @@ class PromptBuilder:
         answering: bool = False,
         tease: bool = False,
         topic: bool = False,
+        cold_split: bool | None = None,
         runtime_in_user: bool = False,
     ) -> str:
         """接管模式：完整五层，含 JSON 输出约束。
@@ -4352,6 +4439,7 @@ class PromptBuilder:
                 answering=answering,
                 tease=tease,
                 topic=topic,
+                cold_split=cold_split,
             )
         )
         layers.append(
@@ -7087,6 +7175,140 @@ class PromptBuilder:
             f"# 你手上这件事\n{event_line}\n\n"
             f"# 日程到点了\n{schedule_text}\n\n"
             + (f"# 你此刻\n{state_line}\n\n" if state_line else "")
+            + "只输出 JSON。"
+        )
+        return system, prompt
+
+    def build_echo_judge_prompt(
+        self,
+        *,
+        persona_brief: str,
+        state: WorldState,
+        chain_kind: str,
+        chain_summary: str,
+        chain_count: int,
+        senders: list[str],
+        consecutive_joins: int,
+        join_allowed: bool,
+        break_allowed: bool,
+        pronoun: str = "她",
+    ) -> tuple[str, str]:
+        """接龙/复读快通道的快速判断提示词（v3.1.0）：传简短人设与当前状态，判 join/break/lurk。"""
+
+        options = []
+        if join_allowed:
+            options.append("join（跟着接龙/复读一句）")
+        if break_allowed:
+            options.append("break（按人设和当前心情/无聊度说一句别的打断队形、搞点事）")
+        options.append("lurk（潜水不理）")
+        allowed_modes = [
+            mode
+            for mode, ok in (("join", join_allowed), ("break", break_allowed), ("lurk", True))
+            if ok
+        ]
+        system = (
+            f"你在替一个群聊角色做**接龙/复读瞬时反应**判断。\n"
+            "根据她的简短人设、此刻状态（精力/无聊/情绪）和群里的队形，"
+            "决定她现在是跟着接、顺手打断搞事，还是继续潜水。\n"
+            "只输出一个 JSON 对象，不要解释、不要 Markdown 代码块：\n"
+            f'{{"mode": "{"|".join(allowed_modes)}", "text": "如果选 join 或 break，写要发到群里的简短一句；选 lurk 留空"}}\n'
+            "规则：\n"
+            "- 无聊度高、爱折腾、话唠或人设偏皮时，可以选 break 用符合她口吻的一小句打断队形；\n"
+            "- 没兴趣或正在累着/心情低时优先 lurk；\n"
+            "- 选 join 时，如果是文字复读通常就跟着复制或微调那句，图片复读则说句短梗或「我也来」之类。\n"
+            "- **绝对不许**选不在可选列表里的 mode；台词要极短（1~15 字），像真实群友随手敲的，不加句号。"
+        )
+        kind_label = "图片/表情包连续复读" if chain_kind == "image" else "文字连续复读/接龙"
+        persona_short = clip_line(str(persona_brief or "").strip(), 180) or "（无额外人设）"
+        state_lines = [
+            f"心情：{state.mood}（心潮 {float(state.affect):.2f} / 效价 {float(state.valence):.2f}）",
+            f"精力：{float(state.energy):.2f}｜无聊度：{float(state.boredom):.2f}｜孤独感：{float(state.loneliness):.2f}",
+            f"近期连续跟复读次数：{consecutive_joins}",
+        ]
+        who = "、".join(senders[:5]) if senders else "群友"
+        prompt = (
+            f"# {pronoun}的人设摘要\n{persona_short}\n\n"
+            f"# {pronoun}此刻状态\n" + "\n".join(state_lines) + "\n\n"
+            f"# 群里刚发生\n"
+            f"类型：{kind_label}｜连发 {chain_count} 条｜参与者：{who}\n"
+            f"内容：{chain_summary}\n\n"
+            f"# 本次可选决定\n" + "、".join(options) + "\n\n只输出 JSON。"
+        )
+        return system, prompt
+
+    def build_cold_accounting_prompt(
+        self,
+        *,
+        user_id: str,
+        user_name: str,
+        is_private: bool,
+        user_text: str,
+        bot_messages: list[str],
+        now: datetime | None = None,
+        persona_brief: str = "",
+        existing_open_topics: list[str] | None = None,
+        existing_own_topics: list[str] | None = None,
+        existing_grudge: str = "",
+        hot_tone: str = "",
+        hot_valence_delta: float = 0.0,
+        profile_enabled: bool = True,
+        mood_refine_enabled: bool = True,
+        pronoun: str = "她",
+    ) -> tuple[str, str]:
+        """冷路径异步记账提示词（v3.1.0）：主回复发完后由辅助模型抽出记忆/关系/话题账目。"""
+
+        date_str = now.strftime("%Y-%m-%d") if now is not None else ""
+        system = (
+            f"你在做一次对话后的**冷路径记账**（用户完全不感知）。\n"
+            f"根据{pronoun}刚刚和用户的对话，抽出值得记账的信息。\n"
+            "注意：**不要替她编对话内容**，**不要规划新的行动（没有 actions / intent 字段）**。\n"
+            "大多数普通闲聊不需要记账，拿不准一律留空 / false / 0。\n"
+            "只输出一个 JSON 对象，不要解释、不要 Markdown 代码块：\n"
+            "{\n"
+            '  "memory": "一句话总结这次对话（20 字以内，以第一人称视角；纯寒暄留空）",\n'
+            '  "sensitivity": "normal | person | private | locked",\n'
+            '  "persons": ["memory 涉及的人（写 id 或昵称，只有 sensitivity=person 才填）"],\n'
+            '  "chat_note": "刚才在聊什么（20 字以内；纯寒暄或私聊不需要背景时留空）",\n'
+            '  "open_topic": "对方还没说完、之后能接着问的事（20 字以内，时间写具体日期如 '
+            + (date_str or "2026-10-28")
+            + '；没有留空）",\n'
+            '  "heart_knot": "心里搁着的一件事（20 字以内，第一人称；没有留空）",\n'
+            '  "grudge": "对方明确放鸽子/爽约/冒犯导致记仇（20 字以内，门槛要高；没有留空）",\n'
+            '  "forgive": false,\n'
+            '  "own_topic": "自己答应对方或想做的事（20 字以内；没有留空）",\n'
+            '  "own_topic_done": false,\n'
+            + ('  "affinity_delta": 0.0,\n' if profile_enabled else "")
+            + (
+                '  "valence_refine": 0.0\n'
+                if mood_refine_enabled
+                else '  "note": ""\n'
+            )
+            + "}\n"
+            "口径要求：\n"
+            f"- 绝对日期优先：今天日期是 {date_str or '未知'}，open_topic 和 memory 不写『明天/下周』。\n"
+            "- sensitivity 只能往严里写（privateChat 默认 private 或 locked）。\n"
+            "- open_topic / heart_knot / grudge / own_topic 已有同类记录就别重复写。\n"
+            "- affinity_delta 取 -0.4 ~ +0.4，普通闲聊写 0。\n"
+            "- valence_refine 只在热路径漏算明显情绪起伏时补 -0.3 ~ +0.3，通常写 0。"
+        )
+        bot_said = "\n".join(f"- {m}" for m in bot_messages if str(m).strip()) or "（未发言）"
+        ctx_lines = [
+            f"会话类型：{'私聊' if is_private else '群聊'}",
+            f"说话人：{user_name or user_id}（{user_id or '未知ID'}）",
+            f"热路径口吻判断：{hot_tone or 'normal'}｜热路径效价变化：{hot_valence_delta:+.2f}",
+        ]
+        if existing_open_topics:
+            ctx_lines.append("已挂着的对方话题：" + "；".join(existing_open_topics[:4]))
+        if existing_own_topics:
+            ctx_lines.append("已挂着的自己待办：" + "；".join(existing_own_topics[:4]))
+        if existing_grudge:
+            ctx_lines.append(f"当前对该人的记仇：{existing_grudge}")
+        persona_short = clip_line(str(persona_brief or "").strip(), 150)
+        prompt = (
+            (f"# 角色摘要\n{persona_short}\n\n" if persona_short else "")
+            + "# 对话现场\n" + "\n".join(ctx_lines) + "\n\n"
+            + f"# 对方说\n{clip_line(user_text, 400)}\n\n"
+            + f"# {pronoun}回的\n{bot_said}\n\n"
             + "只输出 JSON。"
         )
         return system, prompt

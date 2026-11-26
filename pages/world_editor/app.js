@@ -13726,6 +13726,8 @@ const SETTINGS_TABS = [
       "私聊",
       "表达变奏",
       "回复格式（精简/完整）",
+      "接龙与复读",
+      "热冷路径记账",
       "谈资",
       // 语义检索（向量索引）属于"怎么翻旧事"，归这一档；以前它不在任何分类里，
       // 于是被兜底到「基础」页（复核报告 P2-5）。
@@ -15760,6 +15762,72 @@ function renderSettings() {
       },
     ),
   );
+  style._fields.appendChild(el("div", "sub-title", "随机打错字与自纠"));
+  style._fields.appendChild(
+    checkboxField(
+      "开启随机打错字并直接发正字",
+      world.reply_style.typo_enabled !== false,
+      (value) => (world.reply_style.typo_enabled = value),
+      {
+        hint: "按概率把消息里某个常见字换成错字，再立刻补发正字，并写入聊天记录。",
+      },
+    ),
+  );
+  style._fields.appendChild(
+    inputField(
+      "平时打错字概率",
+      num(world.reply_style.typo_base_probability, 0.03),
+      (value) => (world.reply_style.typo_base_probability = num(value, 0.03)),
+      {
+        hint: "日常状态下每轮触发随机打错字的概率（0~1，默认 0.03）。",
+        type: "number",
+        min: 0,
+        max: 1,
+        step: "0.01",
+      },
+    ),
+  );
+  style._fields.appendChild(
+    inputField(
+      "激动时打错字概率",
+      num(world.reply_style.typo_high_arousal_probability, 0.08),
+      (value) => (world.reply_style.typo_high_arousal_probability = num(value, 0.08)),
+      {
+        hint: "心潮较高（>=0.7）时的错字概率（0~1，默认 0.08）。",
+        type: "number",
+        min: 0,
+        max: 1,
+        step: "0.01",
+      },
+    ),
+  );
+  style._fields.appendChild(
+    inputField(
+      "触发错字的最短字数",
+      num(world.reply_style.typo_min_message_length, 6),
+      (value) => (world.reply_style.typo_min_message_length = num(value, 6)),
+      {
+        hint: "只有不少于该字数的消息才会抽样打错字（默认 6 字）。",
+        type: "number",
+        min: 2,
+        step: "1",
+      },
+    ),
+  );
+  style._fields.appendChild(
+    inputField(
+      "单轮最多触发错字次数",
+      num(world.reply_style.typo_max_per_conversation, 1),
+      (value) => (world.reply_style.typo_max_per_conversation = num(value, 1)),
+      {
+        hint: "单次回复最多触发几次打错字自纠（默认 1 次）。",
+        type: "number",
+        min: 0,
+        max: 3,
+        step: "1",
+      },
+    ),
+  );
   form.appendChild(style);
 
   /* --- 追问 --- */
@@ -15990,6 +16058,122 @@ function renderSettings() {
     ),
   );
   form.appendChild(replySchema);
+
+  /* --- 接龙与复读 --- */
+  world.echo_reply = world.echo_reply || {};
+  const echoReply = settingsSection(
+    "接龙与复读",
+    "群聊连续刷屏或斗图时，由辅助/裁判模型结合人设与当前状态快速决定跟着接、打断队形或潜水。",
+    "支持文字复读和图片接龙检测，可独立调节冷却时间与连续参与次数上限，防止机械刷屏。",
+    "接龙与复读",
+  );
+  echoReply._fields.appendChild(
+    checkboxField(
+      "启用接龙与复读快通道",
+      world.echo_reply.enabled !== false,
+      (value) => (world.echo_reply.enabled = value),
+      { hint: "开启后群里刷复读或接龙时快速判断是否跟一句或打断。" },
+    ),
+  );
+  echoReply._fields.appendChild(
+    checkboxField(
+      "识别图片与表情包复读",
+      world.echo_reply.image_echo_enabled !== false,
+      (value) => (world.echo_reply.image_echo_enabled = value),
+      { hint: "连续多张图片或斗图也会识别为接龙并在提示词中折叠。" },
+    ),
+  );
+  echoReply._fields.appendChild(
+    inputField(
+      "文字复读触发条数",
+      num(world.echo_reply.trigger_threshold, 3),
+      (value) => (world.echo_reply.trigger_threshold = num(value, 3)),
+      { hint: "同一句连续出现几条算作文字复读（至少 2 条，默认 3）。", type: "number", min: 2, max: 20, step: "1" },
+    ),
+  );
+  echoReply._fields.appendChild(
+    inputField(
+      "图片复读触发张数",
+      num(world.echo_reply.image_echo_threshold, 3),
+      (value) => (world.echo_reply.image_echo_threshold = num(value, 3)),
+      { hint: "连续几张图片算作图片接龙（至少 2 张，默认 3）。", type: "number", min: 2, max: 20, step: "1" },
+    ),
+  );
+  echoReply._fields.appendChild(
+    inputField(
+      "至少几人参与复读",
+      num(world.echo_reply.min_senders, 2),
+      (value) => (world.echo_reply.min_senders = num(value, 2)),
+      { hint: "需要多少个不同发言人才算集体复读（默认 2 人）。", type: "number", min: 1, max: 10, step: "1" },
+    ),
+  );
+  echoReply._fields.appendChild(
+    inputField(
+      "复读判定时间窗（秒）",
+      num(world.echo_reply.window_seconds, 120),
+      (value) => (world.echo_reply.window_seconds = num(value, 120)),
+      { hint: "连续复读必须在多少秒窗口内完成（默认 120 秒）。", type: "number", min: 10, max: 3600, step: "10" },
+    ),
+  );
+  echoReply._fields.appendChild(
+    inputField(
+      "接龙冷却时间（秒）",
+      num(world.echo_reply.join_cooldown_seconds, 180),
+      (value) => (world.echo_reply.join_cooldown_seconds = num(value, 180)),
+      { hint: "跟着接一句后的最小冷却秒数（默认 180 秒）。", type: "number", min: 0, max: 86400, step: "10" },
+    ),
+  );
+  echoReply._fields.appendChild(
+    inputField(
+      "最多连续接龙次数",
+      num(world.echo_reply.max_consecutive_joins, 2),
+      (value) => (world.echo_reply.max_consecutive_joins = num(value, 2)),
+      { hint: "最多连续跟着复读几次，超出则潜水或打断（默认 2）。", type: "number", min: 0, max: 10, step: "1" },
+    ),
+  );
+  echoReply._fields.appendChild(
+    inputField(
+      "打断队形冷却（秒）",
+      num(world.echo_reply.break_cooldown_seconds, 300),
+      (value) => (world.echo_reply.break_cooldown_seconds = num(value, 300)),
+      { hint: "吐槽或打断队形后的最小冷却秒数（默认 300 秒）。", type: "number", min: 0, max: 86400, step: "10" },
+    ),
+  );
+  form.appendChild(echoReply);
+
+  /* --- 热冷路径记账 --- */
+  world.cold_accounting = world.cold_accounting || {};
+  const coldAccounting = settingsSection(
+    "热冷路径记账",
+    "热路径只保留说话与动作意图，记忆/好感/话题等事后记账在回复发出后异步交给辅助模型完成。",
+    "减少主回复提示词体积与 JSON 负担，提升响应速度；情绪精修写入前会校验乐观锁版本。",
+    "热冷路径记账",
+  );
+  coldAccounting._fields.appendChild(
+    checkboxField(
+      "启用热冷路径拆分",
+      world.cold_accounting.enabled !== false,
+      (value) => (world.cold_accounting.enabled = value),
+      { hint: "开启后主回复跳过事后记账字段，发言后由辅助模型异步结算。" },
+    ),
+  );
+  coldAccounting._fields.appendChild(
+    checkboxField(
+      "冷路径情绪精修（带乐观锁）",
+      world.cold_accounting.mood_refine_enabled !== false,
+      (value) => (world.cold_accounting.mood_refine_enabled = value),
+      { hint: "辅助模型可微调效价，期间有新消息产生冲突则自动丢弃。" },
+    ),
+  );
+  coldAccounting._fields.appendChild(
+    checkboxField(
+      "无打杂模型时借主模型拆冷路径",
+      Boolean(world.cold_accounting.allow_shared_llm),
+      (value) => (world.cold_accounting.allow_shared_llm = value),
+      { hint: "未配打杂模型时默认保留热路径记账；开启则仍拆给主模型异步补记。" },
+    ),
+  );
+  form.appendChild(coldAccounting);
 
   /* --- 谈资 --- */
   world.topics = world.topics || {};
@@ -20078,6 +20262,8 @@ const WIZARD_FEATURE_SWITCHES = [
   ["storage", "存储维护", "世界文件太大时自动整理（真空回收、留一份快照），出问题会告诉你。"],
   ["temp_session", "临时会话接管", "她主动私聊出去的人，先由她接管一阵子，到期自动交回默认路由。"],
   ["meme_send_scale", "表情发送缩放", "发出去的表情长边缩到 320（动图保真）并转成 GIF，QQ 里尺寸更舒服。"],
+  ["echo_reply", "接龙与复读快通道", "群聊连续文字刷屏或斗图时，带人设与当前状态快速判断跟接、打断或潜水。"],
+  ["cold_accounting", "热冷路径异步记账", "热路径只管说话和动作，记忆/好感/话题等事后记账在回复后异步交给打杂模型完成。"],
 ];
 
 /** 审批档位：新字段留空时按旧布尔开关折算（与引擎 ``owner_approval_mode()`` 同口径）。 */
