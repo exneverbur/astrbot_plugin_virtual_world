@@ -310,7 +310,8 @@ class StateLogsController(BaseController):
                 # 用 shield：等不到就把它留在后台跑完，**不中途取消**
                 # （取消会把这一轮砍在半路，日志和状态都会变得莫名其妙）。
                 await asyncio.wait_for(
-                    asyncio.shield(tick_task), timeout=STATE_TICK_WAIT_SECONDS
+                    asyncio.shield(tick_task),
+                    timeout=_main_override("STATE_TICK_WAIT_SECONDS", STATE_TICK_WAIT_SECONDS),
                 )
             except asyncio.TimeoutError:
                 return json_response(
