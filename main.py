@@ -673,8 +673,10 @@ class VirtualWorldPlugin(Star):
                 "notes": "",
             }
 
-    def __init__(self, context: Context, config: AstrBotConfig) -> None:
+    def __init__(self, context: Context, config: AstrBotConfig | None = None) -> None:
         super().__init__(context, config)
+        if config is None:
+            config = {}
         self.config = config
 
         self.enabled = _cfg_bool(config.get("enabled"), True)

@@ -1,0 +1,885 @@
+/* ================================================================== */
+/* 11. 弹层：选择器 / 表单弹窗 / 历史事件                                */
+/* ================================================================== */
+
+.modal {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--scrim);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+}
+
+.modal-card {
+  display: flex;
+  flex-direction: column;
+  width: min(720px, 100%);
+  max-height: 86vh;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--panel);
+  box-shadow: var(--shadow-3);
+}
+
+.modal-card.narrow {
+  width: min(560px, 100%);
+}
+
+.modal-card.wide {
+  width: min(1040px, 96vw);
+}
+
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.modal-head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.modal-hint {
+  margin: 12px 18px 0;
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.modal-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+}
+
+.modal-toolbar input {
+  flex: 1;
+  min-width: 160px;
+}
+
+.modal-toolbar select {
+  max-width: 200px;
+}
+
+.modal-body {
+  flex: 1;
+  overflow: auto;
+  padding: 0 18px 6px;
+}
+
+.modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.pick-head,
+.pick-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) minmax(0, 1.4fr);
+  gap: 12px;
+  align-items: center;
+}
+
+.pick-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.pick-row {
+  padding: 8px 6px;
+  border-radius: var(--r-sm);
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+  transition: background var(--dur-1) var(--ease);
+}
+
+.pick-row:hover {
+  background: var(--bg-inset);
+}
+
+.pick-row.cursor {
+  background: var(--accent-soft);
+  outline: 1px solid rgba(79, 107, 245, 0.35);
+}
+
+.pick-row .pick-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.pick-row .pick-desc {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+  word-break: break-word;
+}
+
+.pick-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 4px 4px;
+  border-top: 1px solid var(--line);
+}
+
+.pick-group-toggle {
+  height: auto;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.pick-group-toggle:hover:not(:disabled) {
+  border: none;
+  background: transparent;
+  color: var(--accent-ink);
+}
+
+/* ---- 表单弹窗 ---- */
+
+.dialog-body {
+  padding: 14px 18px 18px;
+}
+
+.dialog-body .field {
+  margin-bottom: 12px;
+}
+
+.dialog-body textarea {
+  width: 100%;
+}
+
+.dialog-body .row-item {
+  gap: 8px;
+}
+
+.dialog-wide {
+  width: min(760px, 94vw);
+}
+
+.dialog-error {
+  min-height: 16px;
+  margin-top: 6px;
+  color: var(--danger);
+  font-size: 12px;
+}
+
+/* ---- 生成预览的行 ---- */
+
+.draft-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 46vh;
+  overflow: auto;
+}
+
+.draft-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg-inset);
+}
+
+.draft-row input[type="text"],
+.draft-row input:not([type]) {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.draft-desc {
+  flex: 1 1 100%;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--muted);
+  white-space: pre-wrap;
+}
+
+/* ================================================================== */
+/* 12. 登录页 / 提示条                                                  */
+/* ================================================================== */
+
+.login {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  padding: 24px;
+  background: radial-gradient(120% 120% at 50% 0%, var(--accent-soft), var(--bg) 62%);
+}
+
+.login-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 340px;
+  padding: 28px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--panel);
+  box-shadow: var(--shadow-2);
+  animation: card-in var(--dur-3) var(--ease-out);
+}
+
+.login-card h1 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+}
+
+.login-card button {
+  height: 34px;
+}
+
+.error {
+  min-height: 18px;
+  margin: 0;
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 26px;
+  z-index: 120;
+  max-width: min(620px, 88vw);
+  padding: 10px 16px;
+  line-height: 1.5;
+  /* 多行提示（配置提醒、保存失败摘要）用 12px 圆角；999px 的胶囊会把两行切成椭圆 */
+  border-radius: 12px;
+  background: rgba(20, 23, 29, 0.94);
+  color: #fff;
+  font-size: 12.5px;
+  box-shadow: var(--shadow-2);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  /* 关键帧里用 translate(-50%, …) 做居中，这里必须留一份静态位移：
+     否则动画一结束（没有 fill-mode）元素就横跳半个身位 */
+  transform: translateX(-50%);
+  animation: toast-in var(--dur-3) var(--ease-out) forwards;
+}
+
+/* 旧配置升级弹窗（T17）：一屏看清楚"哪一项、从什么改成什么、默认勾没勾" */
+.migration-lead {
+  margin: 0 0 10px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.migration-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 52vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.migration-group {
+  margin: 10px 0 4px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+}
+
+.migration-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.migration-row:hover {
+  border-color: var(--accent);
+}
+
+.migration-box {
+  margin-top: 2px;
+  flex: 0 0 auto;
+}
+
+.migration-text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.migration-label {
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.migration-values {
+  color: var(--text-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.migration-note {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.migration-later {
+  flex: 0 0 auto;
+  align-self: center;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.migration-later:hover {
+  background: var(--line);
+  color: var(--text);
+}
+
+.migration-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.migration-foot-note {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.migration-skip {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.migration-skip:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+/* ================================================================== */
+/* 13. 动效                                                            */
+/* ================================================================== */
+
+/* 切页：整页淡入 + 轻微上移，够短，不会在快速点标签时拖后腿 */
+@keyframes tab-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes card-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes modal-pop {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes drawer-in {
+  from {
+    opacity: 0.4;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 10px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+@keyframes radar-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes dot-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(23, 160, 107, 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgba(23, 160, 107, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(23, 160, 107, 0);
+  }
+}
+
+/* 卡片入场：同一屏里的卡片依次出现，最多错开 3 档 */
+.tab.active > .card,
+.dash-col > .card,
+.settings .card-section,
+.map-layout > .card,
+.log-layout > .card {
+  animation: card-in var(--dur-3) var(--ease-out) backwards;
+}
+
+.dash-col:nth-child(2) > .card:first-child,
+.map-layout > .card:nth-child(2),
+.log-layout > .card:nth-child(2),
+.settings .card-section:nth-child(2),
+.tab.active > .card:nth-child(2) {
+  animation-delay: 45ms;
+}
+
+.dash-col:nth-child(2) > .card:nth-child(2),
+.settings .card-section:nth-child(3),
+.tab.active > .card:nth-child(3) {
+  animation-delay: 90ms;
+}
+
+.tab.active > .card:nth-child(4) {
+  animation-delay: 135ms;
+}
+
+.modal:not(.hidden) {
+  animation: fade-in var(--dur-2) var(--ease);
+}
+
+.modal:not(.hidden) .modal-card {
+  animation: modal-pop var(--dur-3) var(--ease-out);
+}
+
+/* 用户要求减少动效时：全部关掉，包括补间 */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-delay: 0ms !important;
+    transition-duration: 0.001ms !important;
+  }
+}
+
+/* ================================================================== */
+/* 14. 响应式                                                          */
+/* ================================================================== */
+
+@media (max-width: 1280px) {
+  .dash,
+  .grid.two,
+  .map-layout,
+  .log-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .event-panel {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .side {
+    max-height: none;
+  }
+}
+
+@media (max-width: 900px) {
+  main {
+    padding: 14px 12px 40px;
+  }
+
+  .topbar {
+    gap: 10px;
+    padding: 8px 12px;
+  }
+
+  .brand span:not(.dot) {
+    display: none;
+  }
+
+  .settings-bar {
+    top: 58px;
+  }
+
+  .canvas {
+    height: 380px;
+  }
+
+  .action-grid {
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  }
+
+  /* 窄屏：分组菜单挪到上面一排，卡片墙占满 */
+  .action-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .action-menu {
+    position: static;
+    max-height: none;
+  }
+
+  .action-menu-list {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .action-menu-list .menu-title {
+    width: 100%;
+  }
+
+  .log-item {
+    grid-template-columns: 16px 22px minmax(0, 1fr);
+  }
+
+  .log-item .log-time {
+    grid-column: 2 / -1;
+    display: flex;
+    gap: 8px;
+  }
+}
+
+@media (max-width: 620px) {
+  .page-head {
+    align-items: stretch;
+  }
+
+  /* 手机宽度下固定列会剩一大截空白，这里让选项铺满一行 */
+  .echo-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .page-head .toolbar {
+    padding-left: 0;
+    border-left: none;
+  }
+
+  .status-line {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+
+  .status-note {
+    max-width: 100%;
+  }
+
+  .map-weather {
+    flex-wrap: wrap;
+  }
+}
+
+/* ---------------- 通讯录（她认识的人） ---------------- */
+
+.contacts-layout {
+  display: grid;
+  grid-template-columns: minmax(260px, 1fr) minmax(360px, 1.6fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.contacts-list-card input[type="text"],
+.contacts-list-card > input {
+  width: 100%;
+  margin: 6px 0 10px;
+}
+
+.contact-row {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.contact-row:hover {
+  background: rgba(127, 178, 229, 0.10);
+}
+
+.contact-row.active {
+  background: rgba(127, 178, 229, 0.16);
+  border-color: rgba(127, 178, 229, 0.45);
+}
+
+.contact-row-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 通讯录小头像（用户 m13421）：先出头字，QQ 头像取到再盖上去 */
+.contact-avatar-box {
+  position: relative;
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: #2a2f3a;
+}
+
+.contact-avatar-initial {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.contact-avatar {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.contact-avatar.loaded {
+  opacity: 1;
+}
+
+.contact-row-meta,
+.contact-row-digest {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  opacity: 0.75;
+}
+
+/* 同一个人在几个地方各叫什么（用户 m14014） */
+.contact-row-cards {
+  display: block;
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--accent);
+  opacity: 0.85;
+  overflow-wrap: anywhere;
+}
+
+.pill-bond {
+  background: rgba(127, 178, 229, 0.22);
+}
+
+.pill-claim {
+  background: rgba(229, 178, 127, 0.22);
+}
+
+.pill-past {
+  background: rgba(150, 150, 150, 0.18);
+  opacity: 0.8;
+}
+
+.contact-section {
+  margin-bottom: 16px;
+}
+
+.contact-section > h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  letter-spacing: 0.04em;
+  opacity: 0.8;
+}
+
+.contact-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 4px 0;
+  font-size: 13px;
+}
+
+.contact-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.contact-inline input[type="range"] {
+  flex: 1 1 160px;
+}
+
+.contacts-detail input[type="text"],
+.contacts-detail > input,
+.contacts-detail .contact-section > input {
+  width: 100%;
+  margin-bottom: 6px;
+}
+
+.contact-place {
+  font-size: 12px;
+  opacity: 0.75;
+  padding: 2px 0;
+}
+
+.contact-preview {
+  border: 1px solid rgba(127, 178, 229, 0.35);
+  border-radius: 10px;
+  padding: 10px;
+  background: rgba(127, 178, 229, 0.06);
+}
+
+.contact-preview-raw {
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.5;
+  background: rgba(0, 0, 0, 0.18);
+  border-radius: 8px;
+  padding: 8px;
+  margin: 6px 0;
+}
+
+.contact-preview-prompt summary {
+  cursor: pointer;
+  font-size: 12px;
+  opacity: 0.8;
+}
+
+button.tiny {
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+@media (max-width: 900px) {
+  .contacts-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 通讯录里"还能展开"的折叠块（历史关系 / 更多事实）：默认收起，页面别越滚越长 */
+.contact-more {
+  margin: 6px 0 0;
+}
+
+.contact-more > summary {
+  cursor: pointer;
+  font-size: 12px;
+  opacity: 0.75;
+  padding: 2px 0;
+}
+
+.contact-more > summary:hover {
+  opacity: 1;
+}
+

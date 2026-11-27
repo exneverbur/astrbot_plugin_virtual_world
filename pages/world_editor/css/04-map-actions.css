@@ -1,0 +1,564 @@
+/* ================================================================== */
+/* 7. 地图页                                                            */
+/* ================================================================== */
+
+.crumbs {
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.crumbs button,
+.crumbs .crumb-text {
+  white-space: nowrap;
+}
+
+.crumb-text {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text-2);
+}
+
+/* 「← 世界地图」跟着地图走：浮在画布左上角，不用把视线拉回页头 */
+#map-back {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 6;
+  background: var(--topbar);
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-2);
+  backdrop-filter: blur(8px) saturate(1.4);
+  -webkit-backdrop-filter: blur(8px) saturate(1.4);
+}
+
+#map-back:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--panel);
+  color: var(--accent);
+}
+
+.map-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 348px;
+  gap: 16px;
+  align-items: stretch;
+}
+
+.map-layout > .card {
+  margin-bottom: 0;
+}
+
+/* 宽屏下：画布吃掉这一页剩下的高度，右侧属性面板同高、自己滚动 */
+@media (min-width: 1281px) {
+  .map-layout {
+    height: calc(100vh - 172px);
+    min-height: 560px;
+  }
+
+  .map-layout > .card {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .map-layout > .card > .canvas {
+    flex: 1 1 auto;
+    height: auto;
+    min-height: 300px;
+    /* 内容可以比画布宽，但画布本身不许撑破这一列 */
+    min-width: 0;
+    width: 100%;
+  }
+
+  .map-layout > .card.side {
+    height: 100%;
+    overflow: auto;
+  }
+}
+
+/* 地图两列都不许被内容顶宽（节点拉远时最容易踩到） */
+.map-layout > .card {
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* 地图画布：点阵底，节点拖动时才出现的网格感 */
+.canvas {
+  position: relative;
+  height: 440px;
+  margin-top: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  overflow: auto;
+  background-color: var(--panel-2);
+  background-image: radial-gradient(var(--line-strong) 1px, transparent 1px);
+  background-size: 22px 22px;
+  background-position: -1px -1px;
+  transition: border-color var(--dur-1) var(--ease);
+}
+
+.canvas:hover {
+  border-color: var(--line-strong);
+}
+
+.canvas svg {
+  position: absolute;
+  /* 尺寸由 JS 按内容给（width/height 属性），跟着内容一起滚动 */
+  top: 0;
+  left: 0;
+  pointer-events: none;
+}
+
+/* 内容层：定宽定高，节点以它为定位基准，比画布宽时由画布滚动 */
+#canvas-nodes {
+  position: relative;
+}
+
+.edge-ticks {
+  font-size: 10px;
+  fill: var(--muted);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 天气条：地图卡里的一条信息栏，不再压在画布上挡节点 */
+.map-weather {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-inset);
+  font-size: 12.5px;
+}
+
+.map-weather .weather-icon {
+  font-size: 16px;
+  line-height: 1;
+}
+
+.map-weather .weather-main {
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.map-weather .weather-age {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.map-weather .weather-line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 46vw;
+}
+
+.map-weather button {
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+/* ---- 节点 ---- */
+
+.node {
+  position: absolute;
+  width: 104px;
+  padding: 9px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--panel);
+  box-shadow: var(--shadow-1);
+  text-align: center;
+  font-size: 12px;
+  cursor: grab;
+  user-select: none;
+  transition: box-shadow var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease),
+    transform var(--dur-1) var(--ease);
+}
+
+.node:hover {
+  border-color: var(--accent);
+  box-shadow: var(--shadow-2);
+  transform: translateY(-1px);
+}
+
+.node:active {
+  cursor: grabbing;
+}
+
+.node .node-name {
+  font-weight: 650;
+  color: var(--text);
+}
+
+.node .node-id {
+  margin-top: 1px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+/* 名字 / id 再长也只占一行，超出显示省略号：节点尺寸对所有节点必须一致 */
+.node .node-name,
+.node .node-id {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.node.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 3px var(--accent-ring), var(--shadow-2);
+  transform: translateY(-1px);
+}
+
+.node.here {
+  box-shadow: 0 0 0 3px var(--ok-soft), var(--shadow-2);
+}
+
+.node.selected.here {
+  box-shadow: 0 0 0 3px var(--accent-ring), var(--shadow-2);
+}
+
+.node .node-here {
+  position: absolute;
+  top: -10px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 8px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 4px 10px -4px rgba(79, 107, 245, 1);
+}
+
+.node.other {
+  border-style: dashed;
+  border-color: var(--line);
+  box-shadow: none;
+  opacity: 0.9;
+}
+
+.node.other .node-here {
+  background: var(--line);
+  color: var(--muted);
+  box-shadow: none;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#map-session {
+  max-width: 240px;
+}
+
+.portal-chip {
+  position: absolute;
+  max-width: 260px;
+  padding: 3px 9px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-pill);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: border-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+
+.portal-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.edge-editor {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.edge-editor select,
+.edge-editor input {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.edge-editor select {
+  flex: 1 1 128px;
+}
+
+.edge-editor input[type="number"] {
+  flex: 0 0 64px;
+}
+
+/* 「走过去 N tick」这一小段整体不能被压扁 */
+.edge-editor .row-item {
+  flex: 0 0 auto;
+  gap: 5px;
+}
+
+.edge-line {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg-inset);
+}
+
+/* ================================================================== */
+/* 8. 动作库 + 编辑抽屉                                                  */
+/* ================================================================== */
+
+/* 左边一组一组的筛选菜单；右边还是卡片墙 */
+.action-layout {
+  display: grid;
+  grid-template-columns: minmax(180px, 220px) 1fr;
+  gap: 12px;
+  align-items: start;
+}
+
+.action-menu {
+  position: sticky;
+  top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: calc(100vh - 160px);
+  overflow: auto;
+}
+
+.action-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.action-menu-list .menu-title {
+  padding: 8px 4px 2px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.action-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.action-menu-item:hover {
+  background: var(--bg-inset);
+}
+
+.action-menu-item.active {
+  border-color: rgba(79, 107, 245, 0.38);
+  background: var(--bg-inset);
+  color: var(--accent-ink);
+}
+
+.action-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 12px;
+}
+
+.action-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 13px 14px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--panel);
+  box-shadow: var(--shadow-1);
+  cursor: pointer;
+  transition: border-color var(--dur-1) var(--ease), box-shadow var(--dur-2) var(--ease),
+    transform var(--dur-2) var(--ease-out);
+}
+
+.action-card:hover {
+  border-color: rgba(79, 107, 245, 0.38);
+  box-shadow: var(--shadow-2);
+  transform: translateY(-2px);
+}
+
+.action-card.off {
+  opacity: 0.55;
+}
+
+.action-card .card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.action-card .card-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.action-card .card-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.action-card .card-desc {
+  min-height: 34px;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--muted);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.action-card .card-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+  opacity: 0.9;
+  transition: opacity var(--dur-1) var(--ease);
+}
+
+.action-card:hover .card-actions {
+  opacity: 1;
+}
+
+/* 动作开 / 停用：方框勾选在这里读不出"开还是关"，换成开关 */
+.action-card .card-head input[type="checkbox"] {
+  appearance: none;
+  position: relative;
+  width: 30px;
+  height: 17px;
+  border-radius: var(--r-pill);
+  background: var(--line-strong);
+  transition: background var(--dur-2) var(--ease);
+}
+
+.action-card .card-head input[type="checkbox"]::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.3);
+  transition: transform var(--dur-2) var(--ease-out);
+}
+
+.action-card .card-head input[type="checkbox"]:checked {
+  background: var(--accent);
+}
+
+.action-card .card-head input[type="checkbox"]:checked::after {
+  transform: translateX(13px);
+}
+
+.action-pick {
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- 抽屉 ---- */
+
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: var(--scrim);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+  animation: fade-in var(--dur-2) var(--ease);
+}
+
+.drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 41;
+  display: flex;
+  flex-direction: column;
+  width: min(560px, 94vw);
+  background: var(--bg);
+  border-left: 1px solid var(--line);
+  box-shadow: var(--shadow-3);
+  animation: drawer-in var(--dur-3) var(--ease-out);
+}
+
+.drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.drawer-head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.drawer-body {
+  flex: 1;
+  overflow: auto;
+  padding: 16px 18px 24px;
+}
+
+.drawer-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+}
+
