@@ -14454,17 +14454,57 @@ function extensionsCard() {
     list.appendChild(el("p", "muted", text));
   };
 
-  const extensionCard = (item) => {
+  const extensionCard = (item, meta = {}, panelMap = {}) => {
     const card = el("div", "card");
     const head = el("h2", "", String(item.title || item.name || "扩展"));
     const version = String(item.version || "").trim();
     if (version) head.appendChild(el("span", "muted", `v${version}`));
     card.appendChild(head);
+    const desc = String(item.description || "").trim();
+    if (desc) card.appendChild(el("p", "muted", desc));
+
+    const panelInfo = panelMap && item.name ? panelMap[item.name] : null;
+    if (panelInfo && typeof panelInfo === "object" && Object.keys(panelInfo).length) {
+      const pRow = el("p", "muted");
+      pRow.textContent = Object.entries(panelInfo)
+        .map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`)
+        .join(" ｜ ");
+      card.appendChild(pRow);
+    }
 
     // 只改这一张卡自己的副本：点「保存」时才拼成 {values: {扩展名: {...}}}
     const values = Object.assign({}, item.values || {});
     const fields = el("div", "fields");
     const specs = Array.isArray(item.settings) ? item.settings : [];
+    const resolveChoices = (spec, kind) => {
+      if (kind === "session_select") {
+        return [{ value: "", label: "（未指定）" }].concat(
+          ((meta && meta.sessions) || []).map((s) => ({
+            value: String(s.session_id || ""),
+            label: String(s.label || s.session_id || ""),
+          })),
+        );
+      }
+      if (kind === "node_multiselect") {
+        return ((meta && meta.nodes) || []).map((n) => ({
+          value: String(n.id || ""),
+          label: String(n.name || n.id || ""),
+        }));
+      }
+      if (kind === "model_slot") {
+        const slots = (meta && meta.model_slots) || {};
+        return ["helper", "creator", "llm", "event", "judge", "consolidate"].map((sk) => ({
+          value: sk,
+          label: slots[sk] ? `${sk} (${slots[sk]})` : sk,
+        }));
+      }
+      return (Array.isArray(spec.choices) ? spec.choices : []).map((c) =>
+        typeof c === "object" && c !== null
+          ? { value: String(c.value ?? c.id ?? ""), label: String(c.label ?? c.value ?? "") }
+          : { value: String(c), label: String(c) },
+      );
+    };
+
     specs.forEach((spec) => {
       const key = String((spec && spec.key) || "");
       if (!key) return;
@@ -14478,8 +14518,8 @@ function extensionsCard() {
         );
         return;
       }
-      if (kind === "number") {
-        const opts = { hint, type: "number" };
+      if (kind === "number" || kind === "slider") {
+        const opts = { hint, type: kind === "slider" ? "range" : "number" };
         if (spec.min !== undefined && spec.min !== null) opts.min = String(spec.min);
         if (spec.max !== undefined && spec.max !== null) opts.max = String(spec.max);
         if (spec.step !== undefined && spec.step !== null) opts.step = String(spec.step);
@@ -14493,7 +14533,56 @@ function extensionsCard() {
         );
         return;
       }
-      // string 与将来才有的未知 kind：一律单行文本，不替扩展猜控件
+      if (kind === "textarea") {
+        const wrap = el("label", "field");
+        wrap.appendChild(el("span", "", label));
+        const ta = el("textarea");
+        ta.rows = 3;
+        ta.value = raw === undefined || raw === null ? "" : String(raw);
+        ta.addEventListener("input", () => { values[key] = ta.value; });
+        wrap.appendChild(ta);
+        if (hint) wrap.appendChild(el("small", "muted", hint));
+        fields.appendChild(wrap);
+        return;
+      }
+      if (kind === "select" || kind === "session_select" || kind === "model_slot") {
+        const wrap = el("label", "field");
+        wrap.appendChild(el("span", "", label));
+        const sel = el("select");
+        const choices = resolveChoices(spec, kind);
+        const cur = raw === undefined || raw === null ? "" : String(raw);
+        choices.forEach((ch) => {
+          const opt = el("option", "", ch.label);
+          opt.value = ch.value;
+          if (ch.value === cur) opt.selected = true;
+          sel.appendChild(opt);
+        });
+        sel.addEventListener("change", () => { values[key] = sel.value; });
+        wrap.appendChild(sel);
+        if (hint) wrap.appendChild(el("small", "muted", hint));
+        fields.appendChild(wrap);
+        return;
+      }
+      if (kind === "multiselect" || kind === "node_multiselect") {
+        const wrap = el("div", "field");
+        wrap.appendChild(el("span", "", label));
+        const chosen = new Set(Array.isArray(raw) ? raw.map(String) : []);
+        const box = el("div", "row-item");
+        resolveChoices(spec, kind).forEach((ch) => {
+          box.appendChild(
+            checkboxField(ch.label, chosen.has(ch.value), (checked) => {
+              if (checked) chosen.add(ch.value);
+              else chosen.delete(ch.value);
+              values[key] = Array.from(chosen);
+            }),
+          );
+        });
+        wrap.appendChild(box);
+        if (hint) wrap.appendChild(el("small", "muted", hint));
+        fields.appendChild(wrap);
+        return;
+      }
+      // string 与未知 kind：单行文本
       fields.appendChild(
         inputField(
           label,
@@ -14542,7 +14631,9 @@ function extensionsCard() {
         return;
       }
       list.innerHTML = "";
-      items.forEach((item) => list.appendChild(extensionCard(item)));
+      const meta = (data && data.meta) || {};
+      const panelMap = (data && data.panel) || {};
+      items.forEach((item) => list.appendChild(extensionCard(item, meta, panelMap)));
     } catch (error) {
       showNote(`暂时读不到扩展：${error && error.message ? error.message : error}`);
     } finally {

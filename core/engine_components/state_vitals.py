@@ -1165,8 +1165,7 @@ class StateVitalsSubsystem(EngineComponent):
                         samples=self.voice_sample_lines(
                             state, session_id, preview=True
                         ),
-                        # 测评也要跟实跑完全一致：该有的字段一个都不能少
-                        wants_touch=self.extensions.wants("touch"),
+                        # 测评也要跟实跑完全一致：扩展声明的输出字段原样带上
                         json_fields=self.extensions.json_fields(),
                         hidden_actions=self.exhausted_actions(state),
                         **await self.runtime_notes(

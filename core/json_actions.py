@@ -1567,7 +1567,6 @@ _BUILTIN_JSON_KEYS = frozenset(
         "share",
         "tone",
         "addressing",
-        "touch",
         "tease",
         "topic",
         "valence_delta",
@@ -1583,6 +1582,7 @@ _BUILTIN_JSON_KEYS = frozenset(
 
 _JSON_KEY_WHITELIST = _BUILTIN_JSON_KEYS | frozenset(REASONING_KEYS) | frozenset(
     {
+        "touch",
         # 顶层里不在 _BUILTIN_JSON_KEYS 的那几个（沉默 / 话题提案 / 谈资用过的条目）
         "response",
         "response_reason",

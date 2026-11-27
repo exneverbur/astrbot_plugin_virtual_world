@@ -66,7 +66,17 @@ from .core.engine import (
     MessageContext,
     VirtualWorldEngine,
 )
-from .core.extensions import ExtensionHost, ExtensionSpec
+from .extensions import (
+    ExtensionHost,
+    ExtensionManager,
+    OutputField,
+    SettingField,
+    WorldExtension,
+    action as ext_action,
+    get_solis_ext_bus,
+    on_event as ext_on_event,
+    web_route as ext_web_route,
+)
 from .core.experience import (
     ExperienceError,
     TopicNotFound,
@@ -230,6 +240,7 @@ BUILD_STAMP_DIRS = (
     ("protocol", (".py",)),
     ("adapters", (".py",)),
     ("web", (".py",)),
+    ("extensions", (".py",)),
     ("pages", ()),
 )
 # 明确排除：缓存、版本库、运行时数据、测试与文档、工具、本机测试残留、
@@ -855,6 +866,7 @@ class VirtualWorldPlugin(Star):
         self.engine.plugin_installer = self._install_forged_plugin
         # 正在处理「推进 tick」的会话：连点时只认第一次，别攒成一串 tick
         self._advancing: set[str] = set()
+        self.extension_host.bind_bus()
 
         # 一次性种子迁移：老插件配置里的 agent_* 值搬进世界配置（幂等、只搬一次）。
         # 放在引擎装配之后：引擎的 world 就是迁移的"看板"，写盘后按需热加载一次。
@@ -893,6 +905,7 @@ class VirtualWorldPlugin(Star):
         if not self.enabled:
             self.logger.info("[virtual_world] 插件已禁用（enabled=false）")
             return
+        self.extension_host.bind_bus()
         started = time.perf_counter()
         stamp = self.build_stamp()
         elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -976,6 +989,10 @@ class VirtualWorldPlugin(Star):
         # 宿主重载插件时是「先调 terminate()，再解绑事件处理器」，
         # 这个窗口里进来的消息还会走到这个实例上。标记一下，让所有入口直接装死。
         self._retired = True
+        try:
+            self.extension_host.unbind_bus()
+        except Exception:
+            pass
         task, self._tick_task = self._tick_task, None
         if task is not None:
             task.cancel()
@@ -4158,6 +4175,9 @@ class VirtualWorldPlugin(Star):
 
     async def api_extensions(self):
         return await web_for(self).extensions.api_extensions()
+
+    async def api_ext_gateway(self, ext_id: str = "", subpath: str = ""):
+        return await web_for(self).extensions.api_ext_gateway(ext_id=ext_id, subpath=subpath)
 
     def _raw_world_for_migrations(self) -> dict:
         return web_for(self).world._raw_world_for_migrations()

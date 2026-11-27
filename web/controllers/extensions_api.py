@@ -1,20 +1,16 @@
-"""扩展包配置面板接口与未来 Extension v2 子路由网关控制器。"""
+"""扩展包配置面板接口与 SOLIS Extension v2 子路由网关控制器。"""
 
 from __future__ import annotations
 
 from typing import Any
-from astrbot.api.web import json_response
-from astrbot.api.web import request
+from astrbot.api.web import json_response, request
 
-from .base import BaseController, _main_override
+from .base import BaseController
 
 
 class ExtensionsController(BaseController):
     async def api_extensions(self):
-        """扩展包：读设置与数据 / 保存设置。
-
-        插件自己不认识任何扩展；这里只是把挂上来的扩展的字段定义和值原样交给设置页。
-        """
+        """扩展包：读设置与面板数据 / 保存设置。"""
 
         guard = self._guard()
         if guard is not None:
@@ -26,7 +22,6 @@ class ExtensionsController(BaseController):
                 dict(payload.get("values") or {}), errors=problems
             )
             if problems:
-                # 口径和别的接口一样：失败也是 HTTP 200，错误放在 body 里
                 return json_response(
                     {"ok": False, "error": "；".join(problems), "saved": saved}
                 )
@@ -39,3 +34,36 @@ class ExtensionsController(BaseController):
             except Exception:
                 state = None
         return json_response(self.extension_host.snapshot(state))
+
+    async def api_ext_gateway(self, ext_id: str = "", subpath: str = ""):
+        """统一鉴权的扩展子路由网关：``/{PLUGIN_NAME}/ext/<ext_id>/<subpath>``。"""
+
+        method = str(getattr(request, "method", "GET") or "GET").upper()
+        body: dict[str, Any] = {}
+        if method in ("POST", "PUT", "PATCH", "DELETE"):
+            raw_body = await request.json(default={})
+            if isinstance(raw_body, dict):
+                body = raw_body
+        guard = self._guard(body if body else None)
+        if guard is not None:
+            return guard
+        raw_q = getattr(request, "query", None)
+        if raw_q is None:
+            query: dict[str, Any] = {}
+        elif hasattr(raw_q, "items"):
+            query = dict(raw_q.items())
+        else:
+            query = dict(getattr(raw_q, "_data", {}) or {})
+        status, payload = await self.extension_host.dispatch_web(
+            ext_id,
+            subpath,
+            method=method,
+            query=query,
+            body=body,
+        )
+        if status == 200:
+            return json_response(payload)
+        try:
+            return json_response(payload, status_code=status)
+        except TypeError:
+            return json_response(payload)

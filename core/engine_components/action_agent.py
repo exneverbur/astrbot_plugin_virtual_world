@@ -7786,9 +7786,25 @@ class ActionAgentSubsystem(EngineComponent):
             return
         # 扩展想在"这件事真的做起来"时记一笔（返回的话顺口说出去）
         try:
-            note = self.extensions.action_note(definition, state, target_session)
+            act_params = getattr(planned, "params", None)
+            try:
+                note = self.extensions.action_note(
+                    definition, state, target_session, act_params
+                )
+            except TypeError:
+                note = self.extensions.action_note(definition, state, target_session)
         except Exception:
             note = ""
+        emit_fn = getattr(self.extensions, "emit_event", None)
+        if callable(emit_fn):
+            try:
+                await emit_fn(
+                    "action.started",
+                    session_id=target_session,
+                    payload={"action_id": str(definition.id), "node_id": str(state.node_id)},
+                )
+            except Exception:
+                pass
         # 一个动作一行（debug）：下次"卡发错地方"能一眼看出扩展拿到的是哪个 umo
         if self.extensions.installed():
             self._log(
@@ -11936,8 +11952,7 @@ class ActionAgentSubsystem(EngineComponent):
             profile_text=self.profile_block(state),
             # 声音样例也要一致：预览里看不到，用户就没法确认挑中的那几句到底进没进
             samples=self.voice_sample_lines(state, session_id, preview=True),
-            # 预览要跟实跑一致：有扩展声明要"他碰了她哪儿"时，这里也得带上那个字段
-            wants_touch=self.extensions.wants("touch"),
+            # 预览要跟实跑一致：扩展声明的输出字段原样带上
             json_fields=self.extensions.json_fields(),
             # 预览要跟实跑一致：实跑会带上「好奇心」那一段，这里也要带
             extra_notes=[

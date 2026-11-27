@@ -17,6 +17,13 @@ class AuthController(BaseController):
         token = request.query.get("token", "") or ""
         if not token and isinstance(payload, dict):
             token = str(payload.get("token", "") or "")
+        if not token:
+            headers = getattr(request, "headers", None) or {}
+            auth_hdr = str(headers.get("Authorization") or headers.get("authorization") or "").strip()
+            if auth_hdr.lower().startswith("bearer "):
+                token = auth_hdr[7:].strip()
+            elif headers.get("X-VW-Token"):
+                token = str(headers.get("X-VW-Token") or "").strip()
         if self.auth.check(token):
             return None
         return error_response("需要先登录编辑器", status_code=401)

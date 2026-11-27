@@ -257,6 +257,18 @@ def _register_web_apis(self) -> None:
     )
     register(f"/{p}/profile/consolidate", self.api_profile_consolidate, ["POST"], "立刻整理一次（记忆 + 画像）")
     register(f"/{p}/extensions", self.api_extensions, ["GET", "POST"], "扩展包：设置与数据")
+    register(
+        f"/{p}/ext/<ext_id>",
+        self.api_ext_gateway,
+        ["GET", "POST", "PUT", "DELETE"],
+        "扩展包：v2 鉴权网关根入口",
+    )
+    register(
+        f"/{p}/ext/<ext_id>/<path:subpath>",
+        self.api_ext_gateway,
+        ["GET", "POST", "PUT", "DELETE"],
+        "扩展包：v2 鉴权子路由网关",
+    )
     register(f"/{p}/topics", self.api_topics, ["GET"], "谈资列表")
     register(f"/{p}/topics/item", self.api_topic_detail, ["GET"], "一条谈资")
     register(f"/{p}/topics/create", self.api_topic_create, ["POST"], "手工加一条谈资")

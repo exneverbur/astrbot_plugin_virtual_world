@@ -1970,7 +1970,6 @@ class ReplySubsystem(EngineComponent):
                     samples=self.voice_sample_lines(
                         state, ctx.session_id, signal=self.tone_signal(state, ctx.text)
                     ),
-                    wants_touch=self.extensions.wants("touch"),
                     json_fields=self.extensions.json_fields(),
                     # 用户 m21391：第 5 层（时间/天气/地点/手上/心情/记忆/最近的事）挪到
                     # user 消息最前面——每轮都变的东西留在 system 里，等于把最贵的部分
@@ -2606,11 +2605,35 @@ class ReplySubsystem(EngineComponent):
                         live_sent=bool(outcome.live_messages),
                         debug_messages=self.take_pending_echo(ctx.session_id),
                     )
-            # 扩展要补的一段（例如叙述/正文）：接在她这一轮说完之后、同一个发送批次。
-            # 直接塞进 outcome.messages，所以不占"一次最多说几条"的额度。
-            extra_text = await self.extensions.reply_extra(
-                state, parsed.extra, session_id=str(getattr(ctx, "session_id", "") or "")
-            )
+            # 扩展声明的结构化输出字段（v2 OutputField）：主插件不解释具体语义，
+            # 只按声明形状清洗后统一转交；若扩展返回追加段落，接在本轮消息末尾（进留档、不占条数上限）。
+            extra_text = ""
+            if parsed.extra:
+                here_sid = str(getattr(ctx, "session_id", "") or "")
+                try:
+                    ext_res = await self.extensions.extra(
+                        state, parsed.extra, session_id=here_sid
+                    )
+                except TypeError:
+                    ext_res = await self.extensions.extra(state, parsed.extra)
+                if isinstance(ext_res, tuple):
+                    handled, extra_text = bool(ext_res[0]), str(ext_res[1] or "")
+                else:
+                    handled = bool(ext_res)
+                if handled:
+                    await self._log_event(
+                        state,
+                        "ext_fields",
+                        {
+                            "fields": dict(parsed.extra),
+                            "by": ctx.user_name or ctx.user_id,
+                        },
+                        outcome=outcome,
+                    )
+                if not extra_text and hasattr(self.extensions, "reply_extra"):
+                    extra_text = await self.extensions.reply_extra(
+                        state, parsed.extra, session_id=here_sid
+                    )
             if extra_text:
                 outcome.messages.append(extra_text)
                 await self._log_event(
@@ -2720,44 +2743,6 @@ class ReplySubsystem(EngineComponent):
             dropped = self._company_relief(state, ctx, parsed)
             if dropped > 0:
                 outcome.notes.append(f"有人陪着说话：孤独感 -{dropped:.3f}")
-            # 「他这一轮碰了她哪儿」：主插件不解释这些词，只转给声明要它的扩展
-            # （没人声明时 parsed.touch 一定是空的，这里什么都不做）
-            if parsed.touch:
-                # 连"这一轮在哪个会话里"一起给：留档是整组共用的，扩展要凭它
-                # 认这句话是不是这会儿、在这儿说的（见 extensions.on_touch 契约）
-                handled = await self.extensions.touch(
-                    state,
-                    parsed.touch,
-                    session_id=str(getattr(ctx, "session_id", "") or ""),
-                )
-                if handled:
-                    await self._log_event(
-                        state,
-                        "touch",
-                        {"parts": list(parsed.touch), "by": ctx.user_name or ctx.user_id},
-                        outcome=outcome,
-                    )
-                    # 被碰一碰（亲密接触）也把困意压下去：当场有人在跟她亲热，
-                    # 不该因为困意到了阈值就把她送进睡眠——这是"亲密优先"那条。
-                    self.relieve_sleep_pressure(
-                        state,
-                        getattr(self.world.sleep, "pressure_touch_relief", 0.2),
-                        reason="touch",
-                    )
-            # 扩展**自己声明**的字段：主插件同样不解释，只按声明的形状转交
-            # （没人声明时 parsed.extra 一定是空的，这里什么都不做）
-            if parsed.extra:
-                handled = await self.extensions.extra(state, parsed.extra)
-                if handled:
-                    await self._log_event(
-                        state,
-                        "ext_fields",
-                        {
-                            "fields": dict(parsed.extra),
-                            "by": ctx.user_name or ctx.user_id,
-                        },
-                        outcome=outcome,
-                    )
             # 记下来给下一轮抽声音样例用：模型判的口吻比关键词表准得多
             state.last_user_tone = str(parsed.tone or "")
             # 主模型判的"这句在跟谁说话"：它比结构化信息看得多（没有 @ 的一句
@@ -2929,6 +2914,26 @@ class ReplySubsystem(EngineComponent):
         await self.db.call("finish_decision", decision_id,
             "decided_silent" if silenced and not (self._group_images(outcome) or outcome.routed_images or outcome.routed or outcome.live_messages or outcome.messages) else "ready_to_send",
             now=self._now())
+        flush_fn = getattr(self.extensions, "flush_post_turn", None)
+        if callable(flush_fn):
+            try:
+                await flush_fn(str(ctx.session_id or ""))
+            except Exception:
+                pass
+        emit_fn = getattr(self.extensions, "emit_event", None)
+        if callable(emit_fn):
+            try:
+                await emit_fn(
+                    "reply.sent",
+                    session_id=str(ctx.session_id or ""),
+                    payload={
+                        "messages": list(outcome.messages),
+                        "silenced": bool(silenced),
+                        "user_id": str(ctx.user_id or ""),
+                    },
+                )
+            except Exception:
+                pass
         allowed_topic_ids = {str(row.get("topic_id") or "") for row in topic_snapshot}
         validated_used_ids = [key for key in parsed.used_topic_ids if key in allowed_topic_ids]
         return ReplyOutcome(
