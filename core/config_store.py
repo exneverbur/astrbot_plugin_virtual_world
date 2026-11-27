@@ -1032,6 +1032,18 @@ class ConfigStore:
                 "temp_source": temp_source if temporary else "",
             }
         )
+        # 首次添加正式会话且尚未建过任何会话组时，同步建一个默认会话组（1 人组无跨群隐私风险，
+        # 后续在编辑器里勾选第 2 个及以上成员时再弹隐私须知确认）
+        groups = raw.setdefault("groups", [])
+        if not temporary and not groups:
+            groups.append(
+                {
+                    "id": "default",
+                    "name": "默认会话组",
+                    "main_session": session_id,
+                    "sessions": [session_id],
+                }
+            )
         self.save_sessions(raw, snapshot=snapshot)
         return True
 

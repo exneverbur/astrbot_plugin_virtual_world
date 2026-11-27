@@ -1668,7 +1668,7 @@ function renderSettings() {
           key: "scenes",
           label: "场景",
           type: "checkboxes",
-          value: ["tease", "snapped", "ignored", "night", "cant", "boundary"].filter(
+          value: ["daily", "tease", "snap", "ignored", "boundary", "night"].filter(
             (key) => ui.voiceScenes.some((one) => one.id === key),
           ),
           options: ui.voiceScenes.map((one) => ({ value: one.id, label: one.label })),

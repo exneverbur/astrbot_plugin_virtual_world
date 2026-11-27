@@ -1535,9 +1535,11 @@ class StateVitalsSubsystem(EngineComponent):
         payload = extract_json_object(raw)
         scenes_out: list[dict[str, Any]] = []
         known = {key: label for key, label in self.prompts.VOICE_SCENES}
-        # 模型可能只回「被撩」这样的短名：用标签开头那一段当别名来认
-        alias_to_key = {}
+        requested = {str(s).strip() for s in (scenes or []) if str(s).strip() in known}
+        # 同时认英文 id 与中文短名，避免模型回英文 id 时反而匹配失败
+        alias_to_key: dict[str, str] = {}
         for key, label in known.items():
+            alias_to_key[key.lower()] = key
             head = label.split("：")[0].split("，")[0].strip()
             if head:
                 alias_to_key[head] = key
@@ -1546,15 +1548,22 @@ class StateVitalsSubsystem(EngineComponent):
             for item in payload.get("scenes") or []:
                 if not isinstance(item, dict):
                     continue
-                scene_label = " ".join(str(item.get("scene") or "").split())
-                key = next(
-                    (
-                        value
-                        for alias, value in alias_to_key.items()
-                        if alias and (alias in scene_label or scene_label in alias)
-                    ),
-                    "",
-                )
+                scene_raw = " ".join(str(item.get("scene") or "").split())
+                scene_low = scene_raw.lower()
+                if scene_low in alias_to_key:
+                    key = alias_to_key[scene_low]
+                else:
+                    key = next(
+                        (
+                            value
+                            for alias, value in alias_to_key.items()
+                            if alias and (alias in scene_raw or scene_raw in alias)
+                        ),
+                        "",
+                    )
+                # 严格尊重用户勾选的场景列表，滤掉模型顺手多生成的未勾选场景
+                if requested and key not in requested:
+                    continue
                 candidates = []
                 for cand in item.get("candidates") or []:
                     if not isinstance(cand, dict):
@@ -1570,10 +1579,11 @@ class StateVitalsSubsystem(EngineComponent):
                         }
                     )
                 if candidates:
+                    label_head = known.get(key, "").split("：")[0].strip()
                     scenes_out.append(
                         {
                             "scene": key,
-                            "label": scene_label or known.get(key, ""),
+                            "label": label_head or scene_raw or known.get(key, ""),
                             "candidates": candidates[:4],
                         }
                     )

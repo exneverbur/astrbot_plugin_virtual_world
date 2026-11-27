@@ -1091,7 +1091,15 @@ function buildGroupEditor(group) {
     const box = document.createElement("input");
     box.type = "checkbox";
     box.checked = picked.has(session.session_id);
-    box.addEventListener("change", () => {
+    box.addEventListener("change", async () => {
+      // 往会话组里新加成员且将导致多个会话共享记忆时，先弹隐私风险确认
+      if (box.checked && picked.size >= 1) {
+        const agreed = await confirmGroupPrivacyNotice("往会话组添加成员前，请先读这一段", "确认添加成员");
+        if (!agreed) {
+          box.checked = false;
+          return;
+        }
+      }
       if (box.checked) picked.add(session.session_id);
       else picked.delete(session.session_id);
       group.sessions = ui.sessions
@@ -1154,7 +1162,7 @@ function privacyNoticeBody() {
  * 必须**主动勾选**再点「继续创建会话组」才 resolve(true)；Esc、点右上角 ✕、
  * 点遮罩、点「取消」都按 false 处理（onDismiss），调用方据此不创建。
  */
-function confirmGroupPrivacyNotice() {
+function confirmGroupPrivacyNotice(titleText, okText) {
   return new Promise((resolve) => {
     let settled = false;
     let stopGuard = null;
@@ -1165,7 +1173,7 @@ function confirmGroupPrivacyNotice() {
       resolve(answer);
     };
     openCustomDialog({
-      title: "创建会话组前，请先读这一段",
+      title: titleText || "创建会话组前，请先读这一段",
       build: (body) => {
         body.appendChild(privacyNoticeBody());
         const row = el("label", "picker-row privacy-ack");
@@ -1188,7 +1196,7 @@ function confirmGroupPrivacyNotice() {
         document.addEventListener("keydown", onKey);
         stopGuard = () => document.removeEventListener("keydown", onKey);
       },
-      confirmText: "继续创建会话组",
+      confirmText: okText || "继续创建会话组",
       onSubmit: () => {
         settle(true);
         return true;
