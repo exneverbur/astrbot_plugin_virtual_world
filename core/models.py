@@ -3886,6 +3886,17 @@ class WorldConfig(Permissive):
             return True
         return self.is_night_time(hour)
 
+    def nap_allowed_now(self, hour: int) -> bool:
+        """这个小时能不能写「小睡」这个动作：开启仅夜晚睡觉且已到夜晚、且「睡觉」启用时，不再小睡。"""
+
+        night = self.night
+        if not bool(getattr(night, "sleep_only_at_night", True)):
+            return True
+        sleep_def = self.action_map().get("sleep")
+        if sleep_def is None or not bool(getattr(sleep_def, "enabled", True)):
+            return True
+        return not self.is_night_time(hour)
+
     def node_map(self) -> dict[str, NodeDef]:
         return {node.id: node for node in self.nodes}
 

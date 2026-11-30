@@ -92,8 +92,22 @@ class ExtensionManager:
             except Exception:
                 pass
 
+    @staticmethod
+    def _is_world_extension(ext: Any) -> bool:
+        """Accept both live ``WorldExtension`` instances and hot-reloaded instances."""
+        if isinstance(ext, WorldExtension):
+            return True
+        return (
+            ext is not None
+            and isinstance(getattr(ext, "ext_id", None), str)
+            and callable(getattr(ext, "on_attach", None))
+            and callable(getattr(ext, "on_detach", None))
+            and callable(getattr(ext, "collect_actions", None))
+            and callable(getattr(ext, "collect_event_handlers", None))
+        )
+
     def register(self, ext: WorldExtension, *, sync_bus: bool = False) -> WorldExtension:
-        if not isinstance(ext, WorldExtension):
+        if not self._is_world_extension(ext):
             raise TypeError(
                 f"ExtensionManager v2 requires a WorldExtension instance, got {type(ext).__name__}"
             )
@@ -200,6 +214,8 @@ class ExtensionManager:
         out: list[dict[str, Any]] = []
         for item in ext.settings_schema or ():
             if isinstance(item, SettingField):
+                out.append(item.to_dict())
+            elif callable(getattr(item, "to_dict", None)) and str(getattr(item, "key", "") or ""):
                 out.append(item.to_dict())
             elif isinstance(item, dict) and str(item.get("key") or ""):
                 out.append(dict(item))
@@ -574,6 +590,18 @@ class ExtensionManager:
         for item in ext.debug_events or ():
             if isinstance(item, DebugEventDef) and item.type:
                 defs.append(item)
+            elif not isinstance(item, dict) and str(getattr(item, "type", "") or "").strip():
+                t = str(getattr(item, "type", "")).strip()
+                render_fn = getattr(item, "render", None)
+                defs.append(
+                    DebugEventDef(
+                        type=t,
+                        label=str(getattr(item, "label", "") or t),
+                        icon=str(getattr(item, "icon", "") or "•"),
+                        hint=str(getattr(item, "hint", "") or ""),
+                        render=render_fn if callable(render_fn) else None,
+                    )
+                )
             elif isinstance(item, dict) and str(item.get("type") or "").strip():
                 defs.append(
                     DebugEventDef(

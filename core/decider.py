@@ -310,29 +310,37 @@ class Decider:
             and not state.sleep_delayed
         ):
             steps = self._travel_then(node_id, home, graph)
-            if weary and not sleepy:
-                if self.can_nap():
+            is_night = self.is_night()
+            sleep_ok = self.action_usable("sleep") and self.world.sleep_allowed_now(
+                self.local_hour()
+            )
+            if is_night:
+                if sleep_ok:
+                    steps.append({"action": "sleep", "duration": self._action_duration("sleep")})
+                    reason = "困得撑不住了，该睡了" if sleepy else "夜深了也没什么力气，早点睡吧"
+                elif self.can_nap():
                     steps.append({"action": "nap", "duration": self.nap_seconds(state)})
                     reason = "没什么力气了，先歇一会儿"
                 else:
-                    # 小睡不可用（动作停用 / 不回精力）：只能按老办法睡下
-                    steps.append(
-                        {"action": "sleep", "duration": self._action_duration("sleep")}
-                    )
-                    reason = "没力气了，先睡下"
-            elif self.is_night() or not self.can_nap():
-                steps.append({"action": "sleep", "duration": self._action_duration("sleep")})
-                reason = "困得撑不住了，该睡了"
-            else:
+                    steps = []
+            elif self.can_nap():
                 steps.append({"action": "nap", "duration": self.nap_seconds(state)})
-                reason = "困得撑不住了，先眯一会儿"
-            return create_plan(
-                steps=steps,
-                world_time=state.world_time,
-                valid_for=self._plan_valid(),
-                reason=reason,
-                source="rule",
-            )
+                reason = "没什么力气了，先歇一会儿" if not sleepy else "困得撑不住了，先眯一会儿"
+            elif sleep_ok:
+                # 小睡不可用且允许白天睡整觉时，才退回睡整觉
+                steps.append({"action": "sleep", "duration": self._action_duration("sleep")})
+                reason = "困得撑不住了，该睡了" if sleepy else "没力气了，先睡下"
+            else:
+                # 白天禁用了小睡且开启了「仅夜晚睡觉」：不强行在白天睡 8 小时整觉
+                steps = []
+            if steps:
+                return create_plan(
+                    steps=steps,
+                    world_time=state.world_time,
+                    valid_for=self._plan_valid(),
+                    reason=reason,
+                    source="rule",
+                )
 
         # 2~5) 剩下的几件事都**不是**非做不可的：各自先判断"够不够格"，
         #      再由今天的基调给它们拨权重，从够格的里面挑一件。

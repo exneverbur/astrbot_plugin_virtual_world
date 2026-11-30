@@ -34,7 +34,7 @@ from ..meme_store import (
     SEND_ACTION_ID,
 )
 
-from ._base import PromptLayerComponent, _prompt_builder_cls, AGENT_PLAN_SYSTEM_PROMPT, ANSWERED_CHAT_MAX, CAPABILITY_INDEX_AGENT_HEADING, CAPABILITY_INDEX_HEADING, CAPABILITY_INDEX_MAX_CHARS, CAPABILITY_INDEX_MAX_CONSTRAINTS, CAPABILITY_INDEX_TRUNCATED_NOTE, CHATTY_EVENT_ACTIONS, CHAT_LINE_CHARS, CHAT_THOUGHT_PREFIX, CHAT_THOUGHT_RULE, CONSTRAINT_MERGE_MIN_HITS, CapabilityIndex, ECHO_MIN_COUNT, ECHO_MIN_SENDERS, ECHO_TEXT_CHARS, ECHO_WINDOW_SECONDS, ELSEWHERE_CHAT_MAX, FORWARD_LINE_CHARS, GROUP_NORMS_DEFAULT, INSPECT_CAPABILITY_ACTION_ID, MEME_DESC_CHARS, MINE_LINE_CHARS, NEWLINE, NOTABLE_EVENT_KINDS, NO_MEMORY_TEXT, PERIOD_RANGES, REPLY_BATCH_LINE_CHARS, UNLIMITED_BUDGET, WEEKDAY_NAMES, _CAPTION_BLIND_MARKERS, _CONSTRAINT_BUCKETS, _PARAM_KEY_WORDS, _REASONING_LABELS, _REASONING_ORDER, _SENTENCE_TAILS, _TOOL_CATEGORY_ORDER, _TOOL_CATEGORY_WORDS, _addressing_hint, _addressing_labels, _affect_hint, _constraint_bucket, _duration_text, _dwell_text, _echo_key, _field, _fingerprint, _is_image_echo_row, _mentions_me, _one_line, _router_hint, _row_has_pictures, _short, _tool_category, _valence_hint, approx_tokens, clip_line, clock_line, clock_text, collapse_echo_chains, image_captions_of, lean_prompt, merge_repeated_constraints, period_of, prompt_section_index, readable_caption, render_capability_index, render_grouped_capability_index
+from ._base import PromptLayerComponent, _prompt_builder_cls, AGENT_PLAN_SYSTEM_PROMPT, ANSWERED_CHAT_MAX, CAPABILITY_INDEX_AGENT_HEADING, CAPABILITY_INDEX_HEADING, CAPABILITY_INDEX_MAX_CHARS, CAPABILITY_INDEX_MAX_CONSTRAINTS, CAPABILITY_INDEX_TRUNCATED_NOTE, CHATTY_EVENT_ACTIONS, CHAT_LINE_CHARS, CHAT_THOUGHT_PREFIX, CHAT_THOUGHT_RULE, CONSTRAINT_MERGE_MIN_HITS, CapabilityIndex, ECHO_MIN_COUNT, ECHO_MIN_SENDERS, ECHO_TEXT_CHARS, ECHO_WINDOW_SECONDS, ELSEWHERE_CHAT_MAX, FORWARD_LINE_CHARS, GROUP_NORMS_DEFAULT, INSPECT_CAPABILITY_ACTION_ID, MEME_DESC_CHARS, MINE_LINE_CHARS, NEWLINE, NOTABLE_EVENT_KINDS, NO_MEMORY_TEXT, PERIOD_RANGES, REPLY_BATCH_LINE_CHARS, UNLIMITED_BUDGET, WEEKDAY_NAMES, _CAPTION_BLIND_MARKERS, _CONSTRAINT_BUCKETS, _PARAM_KEY_WORDS, _REASONING_LABELS, _REASONING_ORDER, _SENTENCE_TAILS, _TOOL_CATEGORY_ORDER, _TOOL_CATEGORY_WORDS, _addressing_hint, _addressing_labels, _affect_hint, _boredom_hint, _constraint_bucket, _curiosity_hint, _duration_text, _dwell_text, _echo_key, _energy_hint, _field, _fingerprint, _is_image_echo_row, _loneliness_hint, _mentions_me, _one_line, _router_hint, _row_has_pictures, _short, _tool_category, _valence_hint, approx_tokens, clip_line, clock_line, clock_text, collapse_echo_chains, image_captions_of, lean_prompt, merge_repeated_constraints, period_of, prompt_section_index, readable_caption, render_capability_index, render_grouped_capability_index
 
 
 class RuntimeContextLayer(PromptLayerComponent):
@@ -349,11 +349,9 @@ class RuntimeContextLayer(PromptLayerComponent):
                 "（这是今天一整天的底子，不用刻意说破，让它自然渗进你的反应和选择里）"
             )
         lines.extend([
-            f"- 精力 {state.energy:.2f}：这是「还剩多少劲」，**不是困不困**——低于 0.25 就是没劲了："
-            "动作慢下来、话少一点、只想做点轻的（靠着、躺着、发呆、听人说话），"
-            "折腾人的事不想干；白天歇一会儿（10~60 分钟）就能缓过来，高于 0.8 很有精神",
-            f"- 孤独感 {state.loneliness:.2f}：超过 0.7 会很想找人说话，低于 0.3 觉得一个人也挺好",
-            f"- 好奇心 {state.curiosity:.2f}：超过 0.7 想找点新鲜事做",
+            f"- 精力 {state.energy:.2f}（活动劲头，**不是困不困**）：{_energy_hint(state.energy)}。",
+            f"- 孤独感 {state.loneliness:.2f}：{_loneliness_hint(state.loneliness)}。",
+            f"- 好奇心 {state.curiosity:.2f}：{_curiosity_hint(state.curiosity)}。",
             f"- 心潮 {state.affect:.2f}：情绪被激起的强度（不是开心程度），"
             f"现在是「{_affect_hint(state.affect)}」；"
             "越高，内心活动越翻涌、说出来的感情越浓、越容易做亲昵或冲动的举动",
@@ -361,7 +359,7 @@ class RuntimeContextLayer(PromptLayerComponent):
             f"现在是「{_valence_hint(state.valence)}」；"
             "它管的是情绪朝哪个方向，和心潮一起决定你这一轮的表达形态——"
             "两者都只是内部感受，不要报数字。",
-            f"- 无聊 {state.boredom:.2f}：超过 0.8 待不住，想换个地方；超过 0.45 想找点事做",
+            f"- 无聊 {state.boredom:.2f}：{_boredom_hint(state.boredom)}。",
             f"- 欲求 {float(getattr(state, 'desire', 0.0) or 0.0):.2f}："
             f"现在是「{desire_text(getattr(state, 'desire', 0.0))}」；"
             "它要的是**实实在在的接触**：光是被抱一下、摸个头、蹭一蹭只会更想要，"

@@ -3067,6 +3067,27 @@ class StateVitalsSubsystem(EngineComponent):
                 current["state"] = action
                 if action == "fulfilled":
                     current["fulfilled_at"] = stamp
+                    # 兑现了自己的小打算：给轻正反馈（带每日最多 3 次防刷分上限）与完成余韵
+                    day_key = self.world_day_key(stamp)
+                    recent_done = sum(
+                        1
+                        for item in (getattr(state, "recent_events", None) or ())
+                        if isinstance(item, dict)
+                        and item.get("kind") == "intention_done"
+                        and str((item.get("detail") or {}).get("day") or "") == day_key
+                    )
+                    if recent_done < 3:
+                        self.dynamics.apply_event(state, "intention_done", now=stamp)
+                        state.add_event(
+                            "intention_done",
+                            {"day": day_key, "text": str(current.get("text") or "")[:40]},
+                        )
+                    done_text = " ".join(str(current.get("text") or "").split())[:30]
+                    if done_text:
+                        state.event_digest = [
+                            *list(getattr(state, "event_digest", None) or []),
+                            f"刚把「{done_text}」做完了，心里挺踏实。",
+                        ][-6:]
                 state.intention = {}
                 record = await self._note_intention_state(
                     state, current, previous=previous, to=action, reason=reason, now=stamp
@@ -3562,7 +3583,8 @@ class StateVitalsSubsystem(EngineComponent):
         outcome.session_id = self._freeze_plan_target(
             state, outcome, plan, fallback=state.session_id
         )
-        await self._apply_plan(state, node, outcome, plan)
+        # 说晚安只是睡前告别，不能撤销刚揣进临睡期的那一觉
+        await self._apply_plan(state, node, outcome, plan, preserve_drowsy=True)
         state.goodnight_day = self.world_day_key(self._now())
         await self._tick_plan(state, node, outcome, depth=0)
         await self._log_event(

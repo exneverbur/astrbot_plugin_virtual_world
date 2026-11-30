@@ -135,16 +135,21 @@ JsonField = OutputField
 
 
 def normalize_output_field(raw: Any) -> OutputField | None:
-    if isinstance(raw, OutputField):
+    if isinstance(raw, OutputField) or (
+        not isinstance(raw, dict)
+        and hasattr(raw, "name")
+        and hasattr(raw, "kind")
+        and hasattr(raw, "prompt")
+    ):
         data: dict[str, Any] = {
-            "name": raw.name,
-            "kind": raw.kind,
-            "prompt": raw.prompt,
-            "empty": raw.empty,
-            "max_items": raw.max_items,
-            "max_chars": raw.max_chars,
-            "example": raw.example,
-            "relieve_sleep": raw.relieve_sleep,
+            "name": getattr(raw, "name", ""),
+            "kind": getattr(raw, "kind", "list"),
+            "prompt": getattr(raw, "prompt", ""),
+            "empty": getattr(raw, "empty", False),
+            "max_items": getattr(raw, "max_items", MAX_JSON_FIELD_ITEMS),
+            "max_chars": getattr(raw, "max_chars", MAX_JSON_FIELD_CHARS),
+            "example": getattr(raw, "example", ""),
+            "relieve_sleep": getattr(raw, "relieve_sleep", 0.0),
         }
     elif isinstance(raw, dict):
         data = dict(raw)

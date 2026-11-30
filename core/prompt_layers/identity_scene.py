@@ -409,16 +409,19 @@ class IdentitySceneLayer(PromptLayerComponent):
     def _action_usable_now(self, action: Any) -> bool:
         """这个动作在当前时段能不能列进提示词。
 
-        目前只管一条：没到夜里就不给「睡觉」——不然她下午三点也能写睡觉，
-        一觉醒来正好是半夜，作息就乱了。时段在「作息与夜晚」里配。
+        - 没到夜里不给「睡觉」；
+        - 到了夜里且「睡觉」启用时不给「小睡」，避免模型在深夜低精力时优先选小睡。
         """
 
-        if str(getattr(action, "id", "")) != "sleep":
+        aid = str(getattr(action, "id", ""))
+        if aid not in ("sleep", "nap"):
             return True
         now = self._now()
         if now is None:
             return True  # 拿不到钟点时不在这里拦，交给引擎的解析白名单
-        return self.world.sleep_allowed_now(now.hour)
+        if aid == "sleep":
+            return self.world.sleep_allowed_now(now.hour)
+        return self.world.nap_allowed_now(now.hour)
 
     @staticmethod
     def _looks_like_lookup(action: Any) -> bool:

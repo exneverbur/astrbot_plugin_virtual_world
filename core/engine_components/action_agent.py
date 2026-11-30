@@ -503,13 +503,17 @@ class ActionAgentSubsystem(EngineComponent):
     def _action_usable_now(self, action: Any) -> bool:
         """这个动作现在这个时段能不能用。
 
-        目前只有一条：非夜晚不给「睡觉」（提示词不提供、解析也拒掉）。
+        - 非夜晚不给「睡觉」（提示词不提供、解析也拒掉）；
+        - 夜晚不给「小睡」（该睡整觉时不再优先小睡）。
         日程 / 手动投递这类明确指令不受影响——那是用户自己安排的。
         """
 
-        if str(getattr(action, "id", "")) != "sleep":
-            return True
-        return self.world.sleep_allowed_now(self.local_now().hour)
+        aid = str(getattr(action, "id", ""))
+        if aid == "sleep":
+            return self.world.sleep_allowed_now(self.local_now().hour)
+        if aid == "nap":
+            return self.world.nap_allowed_now(self.local_now().hour)
+        return True
 
     def _nearest_node_with_action(self, node_id: str, definition: ActionDef) -> str:
         """哪个可达地点能做这个动作（挑最近的）。"""

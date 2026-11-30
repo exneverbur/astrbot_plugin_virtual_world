@@ -1035,33 +1035,88 @@ def _short(detail: Any, limit: int = 60) -> str:
 
 
 def _affect_hint(affect: float) -> str:
-    """把心潮数值翻译成给大模型看的程度描述。"""
+    """把心潮数值翻译成给大模型看的程度描述（边界与 mood.BAND_CUTS 对齐）。"""
 
     value = float(affect or 0.0)
     if value >= 0.8:
         return "情绪翻涌，几乎压不住"
-    if value >= 0.6:
+    if value >= 0.62:
         return "明显被勾起情绪"
-    if value >= 0.4:
+    if value >= 0.45:
         return "心里有点起伏"
-    if value >= 0.2:
+    if value >= 0.25:
         return "比较平静"
     return "情绪很淡，不太想表达"
 
 
 def _valence_hint(valence: float) -> str:
-    """把效价数值翻译成给大模型看的方向描述。"""
+    """把效价数值翻译成给大模型看的方向描述（边界与 mood.BAND_CUTS 对齐）。"""
 
     value = float(valence if valence is not None else 0.5)
-    if value >= 0.7:
+    if value >= 0.8:
         return "心情很好"
-    if value >= 0.58:
+    if value >= 0.62:
         return "心情偏好"
-    if value > 0.42:
+    if value >= 0.45:
         return "心情一般"
-    if value > 0.3:
+    if value >= 0.25:
         return "心情有点差"
     return "心情很差"
+
+
+def _energy_hint(energy: float) -> str:
+    """把精力（活动劲头，不等于困不困）翻译成当下体感与表达/行动倾向。"""
+
+    value = float(energy if energy is not None else 0.5)
+    if value < 0.25:
+        return (
+            "身上发沉、提不起劲——说话慢半拍、简短省力，"
+            "只想找个舒服的地方靠着或躺下，折腾人的事一概不想动"
+        )
+    if value < 0.45:
+        return "有点累了，劲头不太足——聊得动但懒得长篇大论，更愿意做点不费神的轻动作（窝着、听歌、发呆）"
+    if value < 0.75:
+        return "精力够用、状态松弛——说话自然，手头空闲时顺着兴致挑件喜欢的小事做会挺舒坦"
+    return "精神头很足、手痒想动——语气可以轻快一点，愿意主动折腾点事、出门走走或接长一点的话题"
+
+
+def _loneliness_hint(loneliness: float) -> str:
+    """把孤独感翻译成当下体感与社交倾向。"""
+
+    value = float(loneliness if loneliness is not None else 0.3)
+    if value < 0.30:
+        return "一个人待着挺自在，不急着找人——有人搭话就自然接，没人找也能安心干自己的事"
+    if value < 0.55:
+        return "不算孤单，但有人聊两句也不错——看到有意思的事可以顺手分享，不强求回应"
+    if value < 0.75:
+        return "有点安静过头、心里挂念着人——语气会比平时更愿意留住话题，或者想主动戳一下熟悉的人说句话"
+    return "很想有人搭理自己——容易主动找话头、凑到人多的地方，或者直接跟在意的人表达想聊一会"
+
+
+def _curiosity_hint(curiosity: float) -> str:
+    """把好奇心翻译成当下体感与探索倾向。"""
+
+    value = float(curiosity if curiosity is not None else 0.5)
+    if value < 0.30:
+        return "现在对新东西没什么兴致，更偏向熟悉、省心的日常动作或随便聊点近况"
+    if value < 0.55:
+        return "心态开放——平时不刻意找事，但如果话题勾起兴趣或手头有空，愿意顺手看一眼、试一下"
+    if value < 0.75:
+        return "心里冒出不少小念头——聊天时容易追问细节，独处时想搜点感兴趣的东西或换件新鲜事做"
+    return "对新鲜事劲头很足——特别想查资料、琢磨新话题，或者把刚发现的有意思的事分享出去"
+
+
+def _boredom_hint(boredom: float) -> str:
+    """把无聊感翻译成当下体感与换境/找事倾向。"""
+
+    value = float(boredom if boredom is not None else 0.3)
+    if value < 0.30:
+        return "手头和心里都不空，能踏实待在原地，不需要刻意找乐子"
+    if value < 0.50:
+        return "稍微有点空下来了——可以顺手找件轻松的事打发时间，或者跟人闲扯两句"
+    if value < 0.75:
+        return "已经有点坐不住了——容易叹气、吐槽无聊，很想立刻找点具体的事干或去别的房间转转"
+    return "在原地实在待不下去了——优先换个地方、出门透气，或者主动挑起个新动静把这股闷劲破掉"
 
 
 def _prompt_builder_cls() -> type | None:

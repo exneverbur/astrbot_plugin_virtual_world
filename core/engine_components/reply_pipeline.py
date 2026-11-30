@@ -1365,6 +1365,7 @@ class ReplySubsystem(EngineComponent):
         if raw and text.strip() == str(raw).strip():
             return
         outcome.messages = [text]
+        outcome.keep_single_message = True
         home = str(session_id or "")
         if home:
             outcome.pending_speech_bindings.pop(home, None)
@@ -2651,7 +2652,7 @@ class ReplySubsystem(EngineComponent):
             said_thought = _thought_text(parsed.reasoning)
             # v3.1.0 随机打错字 + 正字自纠：直接注入到待发送与待记账的发言序列中，
             # 下面 note_chat 会连错字和纠正字一起写入聊天记录，让她在后续回合知道自己刚才打错了字。
-            self._maybe_inject_typo(state, outcome)
+            # 错字注入移至扩展 reply_replace 之后，避免把错字带入扩展扩写正文
             at_records_for_chat = [
                 {
                     "id": str(uid),
@@ -2906,6 +2907,9 @@ class ReplySubsystem(EngineComponent):
                     outcome.routed_images = {}
                     outcome.live_messages = []
                     silenced = True
+            else:
+                # 仅在未被扩展接管改写时，才对日常短回复按概率注入错字 + 正字自纠
+                self._maybe_inject_typo(state, outcome)
         if by_model:
             # 她自己说了这一轮不开口：要说的话在解析时已经丢掉（别的动作上面照常跑完了），
             # 这里只把这一轮标成"回过话但不发声"。交给调用方的语义和扩展静默一样

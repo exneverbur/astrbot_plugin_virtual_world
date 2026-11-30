@@ -2755,6 +2755,11 @@ class VirtualWorldPlugin(Star):
         她的话前面。没有回显时就是普通的分段回复。
         """
 
+        if getattr(outcome, "keep_single_message", False):
+            kept = [str(item).strip() for item in bridged if str(item or "").strip()]
+            if not echo:
+                return kept
+            return list(echo) + kept
         if not echo:
             return self.split_messages(bridged)
         raw = list(getattr(outcome, "messages", []) or [])

@@ -89,6 +89,7 @@ EVENT_EFFECTS: dict[str, dict[str, float]] = {
     "tool_failed": {"affect": 0.07, "valence": -0.05, "_tone": -1.0},
     "interrupted": {"affect": 0.08, "valence": -0.06, "_tone": -1.0},
     "schedule_done": {"affect": 0.02, "valence": 0.03, "_tone": 1.0},
+    "intention_done": {"affect": 0.02, "valence": 0.04, "boredom": -0.10, "_tone": 1.0},
     "send_failed": {"affect": 0.04, "valence": -0.03, "_tone": -1.0},
 }
 
@@ -103,6 +104,7 @@ MOOD_CAUSE_TEXT: dict[str, str] = {
     "tool_failed": "手上的活没做成",
     "interrupted": "手上的事被打断了",
     "schedule_done": "安排的事做成了",
+    "intention_done": "刚才打算做的事做成了",
     "send_failed": "消息没发出去",
 }
 """这类事件推动情绪时，顺手记一句来源（提示词里会写"因为：…"）。"""

@@ -6596,29 +6596,39 @@ class TickScheduleSubsystem(EngineComponent):
                     outcome.session_id = home
                 # 解析不出来也不在这里拦：miss_push / follow_up 还会按"那个人"再解析一次；
                 # 真到投递那一步还没有能收的地方，`_deliver` 会拦下并写 delivery_skipped。
-            # T20：冷却期不该连「一个人找点事做」一起拦——池子里只有不冲人开口的
-            # 动作（见 ``is_solo_action``），做这些不会变成变相搭话。先把独处活动
-            # 试完；池子没备好（返回 False）就照原样走 engagement 分支，行为不变。
-            solo = await self._idle_during_cooldown(state, node, outcome, session_id)
-            if solo:
-                # 已经按正常落地路径排好这一拍，不再走 engagement 分支。
-                pass
-            elif not self.engagement.can_speak(state):
-                outcome.notes.append("处于冷却期，跳过自主行为")
-            elif not self._within_hourly_limit(state):
-                outcome.notes.append("达到每小时自主行为上限")
+            # 生理兜底优先：不开口的规则睡觉（困意/深夜低精力）不受发言冷却与每小时自主上限阻挡。
+            sleep_plan = self.decider.rule_plan(
+                state,
+                group_chatting=False,
+                interject_allowed=False,
+                deterministic_only=True,
+            )
+            if sleep_plan is not None and not self.plan_speaks(sleep_plan):
+                await self._commit_plan(state, node, outcome, sleep_plan, session_id)
             else:
-                # 长期低落会关掉「想被注意到」这条动机（带最小关闭时长）
-                self._refresh_interject_closed(state)
-                # 先看"是不是想他想得不行了"：软推她自己去找他一次（在哪说由她决定）
-                pushed = await self._maybe_miss_push(state, node, outcome, session_id)
-                if not pushed:
-                    # 想被碰一碰：同样是"交给她自己决定"，但要排在"想他"后面
-                    pushed = await self._maybe_desire_push(
-                        state, node, outcome, session_id
-                    )
-                if not pushed:
-                    await self._decide_normally(state, node, outcome, session_id)
+                # T20：冷却期不该连「一个人找点事做」一起拦——池子里只有不冲人开口的
+                # 动作（见 ``is_solo_action``），做这些不会变成变相搭话。先把独处活动
+                # 试完；池子没备好（返回 False）就照原样走 engagement 分支，行为不变。
+                solo = await self._idle_during_cooldown(state, node, outcome, session_id)
+                if solo:
+                    # 已经按正常落地路径排好这一拍，不再走 engagement 分支。
+                    pass
+                elif not self.engagement.can_speak(state):
+                    outcome.notes.append("处于冷却期，跳过自主行为")
+                elif not self._within_hourly_limit(state):
+                    outcome.notes.append("达到每小时自主行为上限")
+                else:
+                    # 长期低落会关掉「想被注意到」这条动机（带最小关闭时长）
+                    self._refresh_interject_closed(state)
+                    # 先看"是不是想他想得不行了"：软推她自己去找他一次（在哪说由她决定）
+                    pushed = await self._maybe_miss_push(state, node, outcome, session_id)
+                    if not pushed:
+                        # 想被碰一碰：同样是"交给她自己决定"，但要排在"想他"后面
+                        pushed = await self._maybe_desire_push(
+                            state, node, outcome, session_id
+                        )
+                    if not pushed:
+                        await self._decide_normally(state, node, outcome, session_id)
             if not (outcome.messages or outcome.routed or outcome.live_messages
                     or outcome.debug_messages or outcome.narration):
                 # ③（自主流）：空拍必须留下原因，不然"这一拍为什么没说"查不出来。
@@ -6711,8 +6721,8 @@ class TickScheduleSubsystem(EngineComponent):
                 state, node, session_id, gate=gate
             )
         # 要不要交给大模型，由「决策意愿」算出的概率决定；
-        # 规则决策不受影响，命中就直接执行。
-        if self.decider.should_ask_llm(state):
+        # 规则决策不受影响（plan 非空且非分层抽样候选时），命中就直接执行，不被大模型覆盖。
+        if (plan is None or chosen is not None) and self.decider.should_ask_llm(state):
             hint = self._selection_refine_hint(chosen) if chosen is not None else ""
             llm_plan = await self._ask_llm_for_plan(state, node, outcome, hint=hint)
             if llm_plan is not None and chosen is not None and not self._refine_keeps_direction(
@@ -7687,6 +7697,8 @@ class TickScheduleSubsystem(EngineComponent):
         node: NodeDef | None,
         outcome: TickOutcome,
         plan: dict[str, Any],
+        *,
+        preserve_drowsy: bool = False,
     ) -> None:
         """把一份计划挂到状态上并记日志（自主决策与「抵达新地点」共用）。"""
 
@@ -7696,7 +7708,8 @@ class TickScheduleSubsystem(EngineComponent):
         # 就该按计划走——不然那一步会一直揣着，计划一步都不推进，最后照样睡满一整觉。
         # 2026-10-21 实机：清晨她说「再赖十分钟」，计划里是 say → think → nap(600s) → walk，
         # 结果临睡期把整份计划挡在门外，4 分钟后照样睡了 8 小时，那句话也没发出去。
-        if str(state.state) == STATE_DROWSY and state.drowsy_sleep_step:
+        # 例外：睡前说「晚安」走 preserve_drowsy=True，不撤销临睡期里攒好的那一觉。
+        if not preserve_drowsy and str(state.state) == STATE_DROWSY and state.drowsy_sleep_step:
             wanted = {
                 str(step.get("action") or "") for step in plan.get("steps", [])
                 if isinstance(step, dict)

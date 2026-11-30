@@ -1154,6 +1154,9 @@ class VirtualWorldEngine:
         # 扩展说"这个会话里不让做"的动作，连名字都不该出现——
         # 直接用它的 gate 判一遍，不指望扩展再单独维护一份隐藏名单
         for definition in getattr(self.world, "actions", []) or []:
+            if not self._action_usable_now(definition):
+                picked.add(str(definition.id))
+                continue
             try:
                 if self.extensions.gate_reason(definition, state, sid):
                     picked.add(str(definition.id))
@@ -5055,8 +5058,8 @@ class VirtualWorldEngine:
     async def _layered_action_plan(self, state: WorldState, node: NodeDef | None, session_id: str, *, gate: str='') -> tuple[dict[str, Any] | None, Any]:
         return await subsystems_for(self).tick_schedule._layered_action_plan(state, node, session_id, gate=gate)
 
-    async def _apply_plan(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, plan: dict[str, Any]) -> None:
-        return await subsystems_for(self).tick_schedule._apply_plan(state, node, outcome, plan)
+    async def _apply_plan(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, plan: dict[str, Any], *, preserve_drowsy: bool = False) -> None:
+        return await subsystems_for(self).tick_schedule._apply_plan(state, node, outcome, plan, preserve_drowsy=preserve_drowsy)
 
     async def decide_after_arrival(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome) -> None:
         return await subsystems_for(self).tick_schedule.decide_after_arrival(state, node, outcome)
