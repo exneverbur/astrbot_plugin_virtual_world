@@ -57,6 +57,7 @@ class RuntimeContextLayer(PromptLayerComponent):
         weather: str = "",
         recent_search: str = "",
         abilities_line: str = "",
+        aftermath_block: str = "",
         pending_event: str = "",
         event_journal: str = "",
         daily_overview: str = "",
@@ -176,6 +177,9 @@ class RuntimeContextLayer(PromptLayerComponent):
         if abilities_line:
             # 能力值只给人话，不给数字：她自己知道手稳不稳，不知道 0.62
             blocks.append(abilities_line)
+        if aftermath_block:
+            # 现实后遗症放中段（abilities_line 之后、pending_event 之前）：不动前面缓存前缀，也不贴聊天末尾防复读
+            blocks.append(aftermath_block)
         if pending_event:
             # 心里挂着的事：按需注入——没挂着事时这一整段都不存在
             blocks.append(pending_event)
@@ -792,6 +796,15 @@ class RuntimeContextLayer(PromptLayerComponent):
                     # 一条消息里可能有好几句（同一个人连发），箭头要跟着自己那一句
                     piece = f"→ {labels}：{piece}"
                 piece += _addressing_hint(one) or _router_hint(one)
+                if one.get("recalled"):
+                    if one.get("recalled_unseen"):
+                        piece = "（发了一条消息又火速撤回了，你没看清）"
+                    elif one.get("recalled_by_admin"):
+                        piece = f"{piece}（已被管理员撤回）"
+                    elif one.get("recalled_fast"):
+                        piece = f"{piece}（刚发出来就撤回了）"
+                    else:
+                        piece = f"{piece}（已撤回）"
                 pieces.append(piece)
             # 同一个人连着说的分几行写：拼成一行（「a / b / c」）时模型会
             # 误读成"他把同一件事重复说了好几遍"（真机上回过「A9 Plus 连发三遍」）。
@@ -1372,6 +1385,7 @@ class RuntimeContextLayer(PromptLayerComponent):
         limit_others: int = 5,
         date_text: str = "",
         trust_rows: list[dict[str, Any]] | None = None,
+        group_ignore_receipt: dict[str, Any] | None = None,
     ) -> str:
         """「你在跟谁说话」：当前说话人的画像全文 + 其他人的缩略版一行。
 
@@ -1387,7 +1401,8 @@ class RuntimeContextLayer(PromptLayerComponent):
         if person is not None:
             lines: list[str] = []
             label = str(_field(person, "name") or _field(person, "user_id") or "")
-            header = f"- {label}（QQ {_field(person, 'user_id', '')}）"
+            uid = str(_field(person, "user_id", "") or "").strip()
+            header = f"- {label}（QQ {uid}）" if uid else f"- {label}"
             bonds = [str(item) for item in (_field(person, "affinities") or []) if str(item)]
             if bonds:
                 header += "——" + "、".join(bonds)
@@ -1496,10 +1511,30 @@ class RuntimeContextLayer(PromptLayerComponent):
             digest = str(_field(person, "digest", "") or "")
             if digest and not lines:
                 lines.append(f"- 你记得他：{digest}")
+            receipt = _field(person, "social_receipt", None)
+            if isinstance(receipt, dict) and str(receipt.get("summary") or "").strip():
+                r_kind = str(receipt.get("kind") or "")
+                r_sum = str(receipt.get("summary") or "").strip()
+                if r_kind == "rescue":
+                    lines.append(f"- 这人最近帮过你一把（{r_sum}）：对他说话和听他主意时可以偏心、热情点。")
+                else:
+                    lines.append(f"- 你还记着他最近一次的账（{r_sum}）：他再出主意可以反着听或顺嘴阴阳翻旧账。")
+            group_ign = (
+                group_ignore_receipt
+                if isinstance(group_ignore_receipt, dict)
+                else _field(person, "group_ignore_receipt", None)
+            )
+            if isinstance(group_ign, dict) and str(group_ign.get("summary") or "").strip():
+                lines.append(f"- 顺便记着群里之前没人搭理你这茬（{str(group_ign.get('summary')).strip()}）：合适的时候可以顺嘴扎一句，不用刻意。")
             lines.append(
                 "- 这些是你早就知道的事：不用问、不用复述，合适的时候自然带出来。"
             )
             blocks.append("# 你在跟谁说话\n" + "\n".join(lines))
+        elif isinstance(group_ignore_receipt, dict) and str(group_ignore_receipt.get("summary") or "").strip():
+            blocks.append(
+                "# 群里最近的小茬\n"
+                + f"- 顺便记着群里之前没人搭理你这茬（{str(group_ignore_receipt.get('summary')).strip()}）：合适的时候可以顺嘴扎一句，不用刻意。"
+            )
         if others:
             rows: list[str] = []
             for item in list(others)[: max(0, int(limit_others))]:

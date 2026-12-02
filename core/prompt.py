@@ -276,6 +276,7 @@ class PromptBuilder:
         weather: str = "",
         recent_search: str = "",
         abilities_line: str = "",
+        aftermath_block: str = "",
         pending_event: str = "",
         event_journal: str = "",
         daily_overview: str = "",
@@ -386,6 +387,7 @@ class PromptBuilder:
                 weather=weather,
                 recent_search=recent_search,
                 abilities_line=abilities_line,
+                aftermath_block=aftermath_block,
                 pending_event=pending_event,
                 event_journal=event_journal,
                 daily_overview=daily_overview,
@@ -544,8 +546,8 @@ class PromptBuilder:
     def global_tool_lines(self, available_tools: dict[str, str]) -> str:
         return layers_for(self).identity_scene.global_tool_lines(available_tools)
 
-    def runtime_layer(self, state: WorldState, *, node: NodeDef | None, memories: list[RecalledMemory] | None=None, engagement_hint: str='', other_context: str='', extra_notes: list[str] | None=None, generic_memories: list[str] | None=None, focus_user: str='', recent_chat: list[dict[str, Any]] | None=None, style_block: str='', weather: str='', recent_search: str='', abilities_line: str='', pending_event: str='', event_journal: str='', daily_overview: str='', experiences_block: str='', skills_block: str='', manual_block: str='', group_norms: str='', group_block: str='', situation_block: str='', hidden_actions: set[str] | None=None, current_session: str='', session_labels: dict[str, str] | None=None, chat_images: dict[str, str] | None=None, meme_images: list[dict[str, Any]] | None=None, meme_actions: set[str] | None=None, profile_text: str='') -> str:
-        return layers_for(self).runtime_context.runtime_layer(state, node=node, memories=memories, engagement_hint=engagement_hint, other_context=other_context, extra_notes=extra_notes, generic_memories=generic_memories, focus_user=focus_user, recent_chat=recent_chat, style_block=style_block, weather=weather, recent_search=recent_search, abilities_line=abilities_line, pending_event=pending_event, event_journal=event_journal, daily_overview=daily_overview, experiences_block=experiences_block, skills_block=skills_block, manual_block=manual_block, group_norms=group_norms, group_block=group_block, situation_block=situation_block, hidden_actions=hidden_actions, current_session=current_session, session_labels=session_labels, chat_images=chat_images, meme_images=meme_images, meme_actions=meme_actions, profile_text=profile_text)
+    def runtime_layer(self, state: WorldState, *, node: NodeDef | None, memories: list[RecalledMemory] | None=None, engagement_hint: str='', other_context: str='', extra_notes: list[str] | None=None, generic_memories: list[str] | None=None, focus_user: str='', recent_chat: list[dict[str, Any]] | None=None, style_block: str='', weather: str='', recent_search: str='', abilities_line: str='', aftermath_block: str='', pending_event: str='', event_journal: str='', daily_overview: str='', experiences_block: str='', skills_block: str='', manual_block: str='', group_norms: str='', group_block: str='', situation_block: str='', hidden_actions: set[str] | None=None, current_session: str='', session_labels: dict[str, str] | None=None, chat_images: dict[str, str] | None=None, meme_images: list[dict[str, Any]] | None=None, meme_actions: set[str] | None=None, profile_text: str='') -> str:
+        return layers_for(self).runtime_context.runtime_layer(state, node=node, memories=memories, engagement_hint=engagement_hint, other_context=other_context, extra_notes=extra_notes, generic_memories=generic_memories, focus_user=focus_user, recent_chat=recent_chat, style_block=style_block, weather=weather, recent_search=recent_search, abilities_line=abilities_line, aftermath_block=aftermath_block, pending_event=pending_event, event_journal=event_journal, daily_overview=daily_overview, experiences_block=experiences_block, skills_block=skills_block, manual_block=manual_block, group_norms=group_norms, group_block=group_block, situation_block=situation_block, hidden_actions=hidden_actions, current_session=current_session, session_labels=session_labels, chat_images=chat_images, meme_images=meme_images, meme_actions=meme_actions, profile_text=profile_text)
 
     def _due_open_topics(self, state: WorldState, session_key: str, *, focus_user: str='') -> list[dict[str, Any]]:
         return layers_for(self).runtime_context._due_open_topics(state, session_key, focus_user=focus_user)
@@ -629,8 +631,8 @@ class PromptBuilder:
     def _place_reminder(multi_session: bool) -> str:
         return OutputFormatLayer._place_reminder(multi_session)
 
-    def profile_block(self, person: Any, others: list[dict[str, Any]] | None=None, *, limit_others: int=5, date_text: str='', trust_rows: list[dict[str, Any]] | None=None) -> str:
-        return layers_for(self).runtime_context.profile_block(person, others, limit_others=limit_others, date_text=date_text, trust_rows=trust_rows)
+    def profile_block(self, person: Any, others: list[dict[str, Any]] | None=None, *, limit_others: int=5, date_text: str='', trust_rows: list[dict[str, Any]] | None=None, group_ignore_receipt: dict[str, Any] | None=None) -> str:
+        return layers_for(self).runtime_context.profile_block(person, others, limit_others=limit_others, date_text=date_text, trust_rows=trust_rows, group_ignore_receipt=group_ignore_receipt)
 
     @classmethod
     def _trust_phrase(cls, value: Any) -> str:

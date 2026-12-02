@@ -271,7 +271,7 @@ from ..prompt import (
     render_capability_index,
     render_grouped_capability_index,
 )
-from ..typo import apply_typo_to_messages
+from ..typo import apply_liveliness_quirks, apply_typo_to_messages
 from ..timeline import render_event
 from ..topic_prefetch import (
     DEFAULT_PREFETCH_INTERVAL_SECONDS,
@@ -1164,6 +1164,7 @@ class TickOutcome:
     pending_speech_bindings: dict[str, list[GeneratedSpeechSegment | None]] = field(default_factory=dict)
     requires_generation_bindings: bool = False
     trusted_delivery: bool = False
+    recall_quirks: dict[int, dict[str, Any]] = field(default_factory=dict)
 
     image_media: dict[str, str] = field(default_factory=dict)
     """图片地址 → 本机资产库的 media id（阶段 B3）。
@@ -1500,6 +1501,7 @@ class ReplyOutcome:
     pending_speech_bindings: dict[str, list[GeneratedSpeechSegment | None]] = field(default_factory=dict)
     requires_generation_bindings: bool = False
     trusted_delivery: bool = False
+    recall_quirks: dict[int, dict[str, Any]] = field(default_factory=dict)
     replied_sessions: list[str] = field(default_factory=list)
     """这一轮算"回过话"的会话（静默时用：水位线按它推进）。"""
 

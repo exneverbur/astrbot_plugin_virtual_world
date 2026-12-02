@@ -1466,6 +1466,56 @@ class Settlement:
     模型写 ``new_method: true`` 才给 +0.01；没写就当没学到，失败一分经验都不涨。
     """
 
+    aftermath: dict[str, Any] = field(default_factory=dict)
+    """本次结算附带的可选现实后遗症 ``{kind, hours, label}``（Module 3）。"""
+
+
+AFTERMATH_LOCK_SEARCH = "lock_search"
+AFTERMATH_LOCK_PHOTO = "lock_photo"
+AFTERMATH_LOCK_MOVE = "lock_move"
+AFTERMATH_SHAKY_TYPING = "shaky_typing"
+AFTERMATH_VISIBLE_SCAR = "visible_scar"
+
+AFTERMATH_LOCK_KINDS: tuple[str, ...] = (
+    AFTERMATH_LOCK_SEARCH,
+    AFTERMATH_LOCK_PHOTO,
+    AFTERMATH_LOCK_MOVE,
+    AFTERMATH_SHAKY_TYPING,
+)
+AFTERMATH_KINDS: tuple[str, ...] = (
+    *AFTERMATH_LOCK_KINDS,
+    AFTERMATH_VISIBLE_SCAR,
+)
+AFTERMATH_MAX_HOURS: dict[str, float] = {
+    AFTERMATH_LOCK_SEARCH: 3.0,
+    AFTERMATH_LOCK_PHOTO: 3.0,
+    AFTERMATH_LOCK_MOVE: 2.0,
+    AFTERMATH_SHAKY_TYPING: 1.5,
+    AFTERMATH_VISIBLE_SCAR: 48.0,
+}
+
+
+def normalize_aftermath(raw: Any) -> dict[str, Any]:
+    """收敛结算返回的后遗症对象；非白名单 ``kind``（如 ``none``）返回空字典。"""
+
+    if not isinstance(raw, dict):
+        return {}
+    kind = str(raw.get("kind") or "").strip().lower()
+    if kind not in AFTERMATH_KINDS:
+        return {}
+    label = _as_text(raw.get("label") or raw.get("reason"), 40)
+    if not label:
+        return {}
+    cap = AFTERMATH_MAX_HOURS.get(kind, 2.0)
+    try:
+        hours = float(raw.get("hours") or 0.0)
+    except (TypeError, ValueError):
+        hours = 0.0
+    if hours <= 0:
+        hours = min(cap, 2.0 if kind in AFTERMATH_LOCK_KINDS else 24.0)
+    hours = round(max(0.25, min(cap, hours)), 2)
+    return {"kind": kind, "hours": hours, "label": label}
+
 
 _STATE_FIELDS = ("affect", "valence", "energy", "loneliness", "curiosity", "boredom")
 
@@ -1492,6 +1542,7 @@ def parse_settlement(text: str) -> Settlement | None:
     new_method = str(
         payload.get("new_method") or payload.get("learned_method") or ""
     ).strip().lower() in ("1", "true", "yes", "on", "是")
+    aftermath = normalize_aftermath(payload.get("aftermath"))
     try:
         next_gap = max(0.0, float(payload.get("next_gap") or 0.0))
     except (TypeError, ValueError):
@@ -1506,6 +1557,7 @@ def parse_settlement(text: str) -> Settlement | None:
         memory=memory,
         next_gap_minutes=min(next_gap, 360.0),
         new_method=new_method,
+        aftermath=aftermath,
     )
 
 

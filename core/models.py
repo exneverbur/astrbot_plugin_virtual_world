@@ -2658,6 +2658,14 @@ class ReplyStyle(Permissive):
     """每个字停顿多少秒（0.16 ≈ 一秒六个字，像真人拿手机敲）。"""
 
     typing_delay_max: float = 5.0
+    typo_pinyin_enabled: bool = True
+    """是否允许手滑打出拼音片段（如误按回车未选词）后撤回重发或补字。"""
+    typo_split_enabled: bool = True
+    """是否允许较长单句偶尔手快劈成前后两半连发。"""
+    typo_recall_enabled: bool = True
+    """平台支持撤回时，是否允许手滑后先发后撤再重发正常版本。"""
+    typo_shaky_probability: float = 0.14
+    """处于手忙脚乱（``shaky_typing``）后遗症期间的临时手滑触发概率。"""
     """单条消息最多停顿多少秒（不设上限的话长句子会等到天荒地老）。"""
 
     dense_window_minutes: int = 10

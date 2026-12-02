@@ -1526,6 +1526,7 @@ class TaskPromptsLayer(PromptLayerComponent):
                 "- abilities 只能从 stamina（体力）/ wits（智力）/ dexterity（灵巧）/ "
                 "composure（心性）里选；\n"
                 + escape_note
+                + "- **少写卖惨，多写生活翻车/荒诞两难**：与其写「好冷好可怜」，不如写「盐放多了半袋」「多找了二十块钱懒得走回去」「键盘进水不知道还能不能开机」这类接地气、群友会乐呵接茬的事；\n"
                 + "- difficulty 是这件事本身的难度：0.2 很轻松，0.5 得费点劲，0.8 相当棘手；\n"
                 f"- critical 只有在这件事**危险、突发失控或紧急、{p}得马上处理**时才填 true"
                 "（例如水杯打翻撒到电脑上、锅烧糊冒烟、东西掉水沟或碎了一地、被人跟着、正在下大雨回不去、屋里进了一只大虫子）；\n"
@@ -1850,7 +1851,8 @@ class TaskPromptsLayer(PromptLayerComponent):
             '  "state_delta": {"valence": -0.03, "affect": 0.05},\n'
             '  "new_method": false,\n'
             '  "followup": "如果还有下一步，一句话说明；没有就留空字符串",\n'
-            f'  "memory": "{p}以第一人称记下的这件事（可以留空）"\n'
+            f'  "memory": "{p}以第一人称记下的这件事（可以留空）",\n'
+            '  "aftermath": {"kind": "lock_search|lock_photo|lock_move|shaky_typing|visible_scar|none", "hours": 2, "label": "若留下了具体影响才填；没有就写 none"}\n'
             "}\n"
             "规则：\n"
             f"- outcome 必须和「{p}选的做法 + 判定档位」对得上：大成功要写出超预期的好，"
@@ -1868,6 +1870,12 @@ class TaskPromptsLayer(PromptLayerComponent):
             "loneliness（孤独感）、curiosity（好奇心）、boredom（无聊）；\n"
             "- followup 只在真的还有下文时才写（例如手烫着了得处理一下）；"
             "已经了结就留空；\n"
+            "- aftermath 只有在结果真的造成**短时物理限制或显眼痕迹**时才填，没有就写 kind=\"none\"："
+            "lock_search=电脑/手机进水断网停电暂不能查资料（≤3h）；"
+            "lock_photo=狼狈/镜头坏了暂不方便拍照（≤3h）；"
+            "lock_move=下雨被困/东西散了暂走不开（≤2h）；"
+            "shaky_typing=烫手/冷手/边收拾边单手打字（≤1.5h）；"
+            "visible_scar=创可贴/晾着的电脑/战利品等显眼痕迹（≤48h）；\n"
             "- 不要写台词、不要写旁白、不要提到「判定」「概率」「选项」。"
         )
         blocks = [f"# 这件事\n{title}：{hook}", f"# {p}最后选的做法\n{desc}"]
@@ -2031,6 +2039,8 @@ class TaskPromptsLayer(PromptLayerComponent):
             "- 至少有一句要让群里听懂**发生了什么**（别只写「有人吗」这种空话），"
             "而且要能听懂**这事是怎么来的**（提一句你刚才在做什么 / 什么东西先出的问题）；\n"
             + chat_rule
+            + "- **禁止主持人投票口吻**：绝对不要总结「你们说选 A 还是选 B」「帮我投票决定」，"
+            "就像真人在群里碎嘴吐槽一样，直接甩出你刚干蠢事的现状或半句牢骚（如「水全倒键盘上了」「空格键卡死了」），让群友自己接话；\n"
             + "- 用你自己的语气，可以带一点情绪，但别客套、别解释设定、别提「事件」「选项」。"
         )
         where = " ".join(str(lead or "").split())

@@ -920,3 +920,21 @@ class AstrBotMessenger:
         else:
             errors.append("拿不到协议端连接（这条会话还没收到过消息）")
         return PokeResult(False, "；".join(errors) or "没有可用的戳一戳通道")
+
+    async def recall_message(self, session_id: str, message_id: str) -> bool:
+        """尝试撤回机器人刚发出的一条消息（OneBot delete_msg；不支持时返回 False）。"""
+
+        mid = str(message_id or "").strip()
+        if not mid:
+            return False
+        event = self.plugin.last_event(session_id) or self.plugin.last_event_any()
+        bot = getattr(event, "bot", None) if event is not None else None
+        if bot is None or not hasattr(bot, "call_action"):
+            return False
+        try:
+            payload_id: Any = int(mid) if mid.isdigit() else mid
+            await bot.call_action("delete_msg", message_id=payload_id)
+            return True
+        except Exception as exc:
+            self.plugin.logger.debug(f"[virtual_world] 撤回消息失败：{exc}")
+            return False

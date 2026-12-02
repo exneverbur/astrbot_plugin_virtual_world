@@ -1304,6 +1304,34 @@ class ActionAgentSubsystem(EngineComponent):
                     outcome=outcome,
                 )
                 continue
+            has_am_fn = getattr(self, "has_aftermath", None)
+            get_am_fn = getattr(self, "active_aftermath", None)
+            if callable(has_am_fn) and callable(get_am_fn):
+                if definition.id in ("walk_to", "teleport") and has_am_fn(state, "lock_move"):
+                    am = get_am_fn(state, "lock_move") or {}
+                    reason = str(am.get("label") or "眼下走不开")
+                    outcome.notes.append(f"走不开（{reason}），这次移动跳过")
+                    await self._log_event(
+                        state,
+                        "skip",
+                        {"action": action.type, "note": f"滞留状态（{reason}）：取消移动"},
+                        outcome=outcome,
+                    )
+                    continue
+                photo_act = getattr(self, "_photo_action_id", lambda: "")()
+                if has_am_fn(state, "lock_photo") and definition.id in {
+                    x for x in (photo_act, "take_photo", "selfie", "photo") if x
+                }:
+                    am = get_am_fn(state, "lock_photo") or {}
+                    reason = str(am.get("label") or "这会儿没法拍照")
+                    outcome.notes.append(f"没法拍照（{reason}）")
+                    await self._log_event(
+                        state,
+                        "skip",
+                        {"action": action.type, "note": f"拍照受限（{reason}）"},
+                        outcome=outcome,
+                    )
+                    continue
             if (
                 definition.id in self.DEDUPE_ACTION_IDS
                 and str(state.state) == STATE_DROWSY
@@ -8984,6 +9012,44 @@ class ActionAgentSubsystem(EngineComponent):
                 self._log("warning", f"知识卡没记下来：{type(exc).__name__}: {exc}")
             return call
 
+        has_am_fn = getattr(self, "has_aftermath", None)
+        get_am_fn = getattr(self, "active_aftermath", None)
+        if callable(has_am_fn) and callable(get_am_fn) and has_am_fn(state, "lock_search"):
+            probe = f"{action_id} {tool_name}".lower()
+            if (
+                action_id in ("search_web", "read_web_page")
+                or knowledge_card.is_search_tool(str(tool_name or ""))
+                or any(
+                    tok in probe
+                    for tok in (
+                        "web_search",
+                        "search_web",
+                        "web_fetch",
+                        "fetch_url",
+                        "read_web",
+                        "browse",
+                        "tavily",
+                        "duckduckgo",
+                        "google_search",
+                        "bing_search",
+                        "serp",
+                        "http_get",
+                    )
+                )
+            ):
+                am = get_am_fn(state, "lock_search") or {}
+                reason = str(am.get("label") or "眼下上不了网")
+                return await record(
+                    ToolCallResult(
+                        ok=False,
+                        error=f"现在没法上网查资料（{reason}）",
+                        tool=str(tool_name or action_id),
+                        params=dict(params or {}),
+                        infrastructure=True,
+                    ),
+                    tool=str(tool_name or action_id),
+                    note_infrastructure=False,
+                )
         if self.tools is None:
             return await record(ToolCallResult(ok=False, error="没有可用的工具通道"))
         chosen = self.resolve_tool(action_id, state.node_id, tool_name)

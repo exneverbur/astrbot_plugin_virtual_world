@@ -2775,6 +2775,33 @@ class VirtualWorldEngine:
     def _event_time(self) -> float:
         return subsystems_for(self).events_engine._event_time()
 
+    def prune_aftermaths(self, state: WorldState, *, now: float | None=None) -> list[dict[str, Any]]:
+        return subsystems_for(self).events_engine.prune_aftermaths(state, now=now)
+
+    def record_aftermath(self, state: WorldState, aftermath: dict[str, Any] | None=None, *, kind: str='', hours: float=0.0, label: str='', source_title: str='', now: float | None=None) -> dict[str, Any] | None:
+        return subsystems_for(self).events_engine.record_aftermath(state, aftermath, kind=kind, hours=hours, label=label, source_title=source_title, now=now)
+
+    def active_aftermath(self, state: WorldState, kind: str='', *, now: float | None=None) -> dict[str, Any] | None:
+        return subsystems_for(self).events_engine.active_aftermath(state, kind, now=now)
+
+    def has_aftermath(self, state: WorldState, kind: str, *, now: float | None=None) -> bool:
+        return subsystems_for(self).events_engine.has_aftermath(state, kind, now=now)
+
+    def visible_scar_note(self, state: WorldState, *, now: float | None=None) -> str:
+        return subsystems_for(self).events_engine.visible_scar_note(state, now=now)
+
+    def aftermath_prompt_block(self, state: WorldState, *, now: float | None=None) -> str:
+        return subsystems_for(self).events_engine.aftermath_prompt_block(state, now=now)
+
+    def prune_social_receipts(self, state: WorldState, *, now: float | None=None) -> list[dict[str, Any]]:
+        return subsystems_for(self).events_engine.prune_social_receipts(state, now=now)
+
+    def record_social_receipt(self, state: WorldState, *, user_id: str, user_name: str='', kind: str, summary: str, ttl_hours: float=36.0, now: float | None=None) -> dict[str, Any] | None:
+        return subsystems_for(self).events_engine.record_social_receipt(state, user_id=user_id, user_name=user_name, kind=kind, summary=summary, ttl_hours=ttl_hours, now=now)
+
+    def social_receipt_for(self, state: WorldState, user_id: str, *, now: float | None=None) -> dict[str, Any] | None:
+        return subsystems_for(self).events_engine.social_receipt_for(state, user_id, now=now)
+
     def _interrupt_pending(self) -> bool:
         return subsystems_for(self).events_engine._interrupt_pending()
 
@@ -4005,6 +4032,12 @@ class VirtualWorldEngine:
 
     async def note_presence(self, ctx: MessageContext) -> None:
         return await subsystems_for(self).reply_pipeline.note_presence(ctx)
+
+    def is_incoming_recalled(self, session_id: str, message_id: str) -> bool:
+        return subsystems_for(self).reply_pipeline.is_incoming_recalled(session_id, message_id)
+
+    async def note_message_recalled(self, session_id: str, message_id: str, *, user_id: str='', operator_id: str='', now: float | None=None) -> bool:
+        return await subsystems_for(self).reply_pipeline.note_message_recalled(session_id, message_id, user_id=user_id, operator_id=operator_id, now=now)
 
     def _resolve_say_at_targets(self, state: WorldState, raw_targets: Sequence[str]) -> list[str]:
         return subsystems_for(self).reply_pipeline._resolve_say_at_targets(state, raw_targets)

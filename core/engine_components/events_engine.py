@@ -103,7 +103,13 @@ from ..engagement import EngagementTracker
 from ..events import (
     ABILITIES,
     ABILITY_LABELS,
+    AFTERMATH_KINDS,
+    AFTERMATH_LOCK_KINDS,
+    AFTERMATH_LOCK_PHOTO,
+    AFTERMATH_MAX_HOURS,
+    AFTERMATH_VISIBLE_SCAR,
     CONTRIBUTION_LABELS,
+    normalize_aftermath,
     EVENT_COST_DAY_LIMIT,
     EVENT_COST_ENERGY_FLOOR,
     EVENT_FAIL_METHOD_GAIN,
@@ -583,6 +589,179 @@ class EventsSubsystem(EngineComponent):
 
     def _event_time(self) -> float:
         return self._now()
+
+    def prune_aftermaths(self, state: WorldState, *, now: float | None = None) -> list[dict[str, Any]]:
+        """清理已经过期的事件后遗症，返回仍有效的列表。"""
+
+        stamp = float(now if now is not None else self._event_time())
+        raw = list(getattr(state, "active_aftermaths", []) or [])
+        kept: list[dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "").strip().lower()
+            if kind not in AFTERMATH_KINDS:
+                continue
+            exp = float(item.get("expires_at") or 0.0)
+            if exp > 0.0 and stamp >= exp:
+                continue
+            kept.append(item)
+        if len(kept) != len(raw):
+            state.active_aftermaths = kept
+        return kept
+
+    def record_aftermath(
+        self,
+        state: WorldState,
+        aftermath: dict[str, Any] | None = None,
+        *,
+        kind: str = "",
+        hours: float = 0.0,
+        label: str = "",
+        source_title: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """写入一条事件后遗症：最多保留 1 个能力/手滑锁 + 1 个战损/余波标签（同类新替旧）。"""
+
+        stamp = float(now if now is not None else self._event_time())
+        kept = list(self.prune_aftermaths(state, now=stamp))
+        payload = aftermath if isinstance(aftermath, dict) else {"kind": kind, "hours": hours, "label": label}
+        norm = normalize_aftermath(payload)
+        if not norm:
+            return None
+        k = norm["kind"]
+        ttl_hours = float(norm["hours"])
+        expires_at = stamp + ttl_hours * 3600.0
+        entry = {
+            "kind": k,
+            "label": norm["label"],
+            "hours": ttl_hours,
+            "source_title": str(source_title or "")[:30],
+            "created_at": stamp,
+            "expires_at": expires_at,
+        }
+        is_lock = k in AFTERMATH_LOCK_KINDS
+        filtered: list[dict[str, Any]] = []
+        for existing in kept:
+            ek = str(existing.get("kind") or "")
+            if is_lock and ek in AFTERMATH_LOCK_KINDS:
+                continue
+            if (not is_lock) and ek == AFTERMATH_VISIBLE_SCAR:
+                continue
+            filtered.append(existing)
+        filtered.append(entry)
+        state.active_aftermaths = filtered[-6:]
+        return entry
+
+    def active_aftermath(
+        self, state: WorldState, kind: str = "", *, now: float | None = None
+    ) -> dict[str, Any] | None:
+        """返回某类仍生效的事件后遗症；不存在或已过期返回 ``None``。"""
+
+        target = str(kind or "").strip().lower()
+        for item in self.prune_aftermaths(state, now=now):
+            if not target or str(item.get("kind") or "") == target:
+                return item
+        return None
+
+    def has_aftermath(self, state: WorldState, kind: str, *, now: float | None = None) -> bool:
+        return self.active_aftermath(state, kind, now=now) is not None
+
+    def visible_scar_note(self, state: WorldState, *, now: float | None = None) -> str:
+        item = self.active_aftermath(state, AFTERMATH_VISIBLE_SCAR, now=now)
+        return str((item or {}).get("label") or "").strip()
+
+    def aftermath_prompt_block(self, state: WorldState, *, now: float | None = None) -> str:
+        """中段「你此刻手边与身体状况」提示块（仅在有生效后遗症时出现）。"""
+
+        items = self.prune_aftermaths(state, now=now)
+        if not items:
+            return ""
+        desc_map = {
+            "lock_search": "这会儿没法上网查东西",
+            "lock_photo": "这会儿不方便拍照发图",
+            "lock_move": "这会儿暂时走不开、得留在原地",
+            "shaky_typing": "手边正忙着或手抖，打字偏短、容易按错",
+            "visible_scar": "身上/手边带着显眼痕迹",
+        }
+        lines = []
+        for item in items[:2]:
+            k = str(item.get("kind") or "")
+            label = str(item.get("label") or "").strip()
+            hint = desc_map.get(k, "眼下还有点小状况")
+            lines.append(f"- {hint}：{label}" if label else f"- {hint}")
+        return (
+            "# 你此刻手边与身体状况\n"
+            + "\n".join(lines)
+            + "\n- 只在别人问到、用到这项能力、或顺嘴能带上时自然提一句；"
+            "平时闲聊别每句话都硬扯上来复读。"
+        )
+
+    def prune_social_receipts(self, state: WorldState, *, now: float | None = None) -> list[dict[str, Any]]:
+        """清理过期的群友短期战绩账本。"""
+
+        stamp = float(now if now is not None else self._event_time())
+        raw = list(getattr(state, "social_receipts", []) or [])
+        kept: list[dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            exp = float(item.get("expires_at") or 0.0)
+            if exp > 0.0 and stamp >= exp:
+                continue
+            if not str(item.get("summary") or "").strip():
+                continue
+            kept.append(item)
+        if len(kept) != len(raw):
+            state.social_receipts = kept
+        return kept
+
+    def record_social_receipt(
+        self,
+        state: WorldState,
+        *,
+        user_id: str,
+        user_name: str = "",
+        kind: str,
+        summary: str,
+        ttl_hours: float = 36.0,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """登记一条 24~48h 群友战绩账本（``grudge`` / ``rescue`` / ``group_ignore``），每人仅留最新一条。"""
+
+        uid = str(user_id or "").strip()
+        text = " ".join(str(summary or "").split())[:80]
+        if not uid or not text:
+            return None
+        stamp = float(now if now is not None else self._event_time())
+        ttl = max(1.0, min(72.0, float(ttl_hours or 36.0)))
+        entry = {
+            "user_id": uid,
+            "user_name": str(user_name or uid)[:24],
+            "kind": str(kind or "grudge").strip().lower(),
+            "summary": text,
+            "created_at": stamp,
+            "expires_at": stamp + ttl * 3600.0,
+        }
+        kept = [
+            item
+            for item in self.prune_social_receipts(state, now=stamp)
+            if str(item.get("user_id") or "") != uid
+        ]
+        kept.append(entry)
+        state.social_receipts = kept[-12:]
+        return entry
+
+    def social_receipt_for(
+        self, state: WorldState, user_id: str, *, now: float | None = None
+    ) -> dict[str, Any] | None:
+        uid = str(user_id or "").strip()
+        if not uid:
+            return None
+        for item in reversed(self.prune_social_receipts(state, now=now)):
+            if str(item.get("user_id") or "") == uid:
+                return item
+        return None
 
     def _interrupt_pending(self) -> bool:
         """她还在生成回复时又来了一条：是**丢弃这次生成**（默认）还是并成一次回。
@@ -2639,6 +2818,63 @@ class EventsSubsystem(EngineComponent):
             check=check,
             decision=decision,
         )
+        # Module 3：若结算返回了物理/境遇后遗症，挂载到短期现实状态槽
+        if getattr(settlement, "aftermath", None):
+            recorded_am = self.record_aftermath(
+                state,
+                settlement.aftermath,
+                source_title=package.title,
+                now=now,
+            )
+            if recorded_am is not None:
+                await self._log_event(
+                    state,
+                    "event_aftermath",
+                    {
+                        "title": package.title,
+                        "kind": recorded_am.get("kind"),
+                        "label": recorded_am.get("label"),
+                        "hours": recorded_am.get("hours"),
+                    },
+                    outcome=outcome,
+                )
+        # Module 4：求助建议真的帮上忙 / 把她带翻车时，给当事人挂 24~48h 显性战绩账本
+        if suggestions is not None and int(getattr(suggestions, "alignment", 0) or 0) > 0:
+            contrib_rows = [
+                row
+                for row in list((thread or {}).get("contributions") or [])
+                if isinstance(row, dict) and str(row.get("user") or "").strip()
+            ]
+            if contrib_rows:
+                cur_step = self._event_step_no(thread)
+                step_rows = [row for row in contrib_rows if int(row.get("step") or 0) in (0, cur_step)]
+                picked = (step_rows or contrib_rows)[-1]
+                party_uid = str(picked.get("user") or "").strip()
+                party_name = str(picked.get("who_name") or party_uid).strip()
+            else:
+                party_uid, party_name = self._event_party_id(state, thread)
+            if party_uid:
+                tier_val = str(getattr(check, "tier", "") or "")
+                if tier_val in ("fail", "narrow"):
+                    self.record_social_receipt(
+                        state,
+                        user_id=party_uid,
+                        user_name=party_name or party_uid,
+                        kind="grudge",
+                        summary=f"上次「{package.title}」听他的主意没弄成（{settlement.outcome[:28]}）",
+                        ttl_hours=36.0,
+                        now=now,
+                    )
+                elif tier_val in ("great", "success"):
+                    self.record_social_receipt(
+                        state,
+                        user_id=party_uid,
+                        user_name=party_name or party_uid,
+                        kind="rescue",
+                        summary=f"上次「{package.title}」亏他出主意顶过去了",
+                        ttl_hours=36.0,
+                        now=now,
+                    )
         if settlement.outcome:
             keep = max(1, int(getattr(config, "event_digest_lines", 12) or 12))
             state.event_digest = [
@@ -3067,7 +3303,18 @@ class EventsSubsystem(EngineComponent):
         action_id = self._photo_action_id()
         if not action_id:
             return ""
+        if self.has_aftermath(state, AFTERMATH_LOCK_PHOTO):
+            am = self.active_aftermath(state, AFTERMATH_LOCK_PHOTO) or {}
+            await self._log_event(
+                state,
+                "photo_skip",
+                {"note": f"这会儿不方便拍：{am.get('label') or '手边不方便'}"},
+            )
+            return ""
         text = str(intent or "").strip() or "拍一张现在的样子，画面里带上此刻的环境。"
+        scar = self.visible_scar_note(state)
+        if scar and scar not in text:
+            text = f"{text}（画面顺带能看出来：{scar}）"
         planned = PlannedAction(type=action_id, intent=text, content=text)
         outcome = TickOutcome(state.session_id)
         node = self.node(state.node_id) or self.node(self.default_node_id())
@@ -3155,6 +3402,8 @@ class EventsSubsystem(EngineComponent):
         if str(getattr(package, "mode", "") or "").strip().lower() == MODE_IMAGINED:
             # 想象 / 剧情 / 游戏里的事没有现实画面可拍
             return
+        if self.has_aftermath(state, AFTERMATH_LOCK_PHOTO):
+            return
         config = self.world.events
         # 新名字是 photo_tendency（每一幕各掷一次）。旧世界里写 photo_chance 的
         # 照样按它来——**看配置里到底写了哪个**，而不是"谁有值就用谁"（两者都有默认值）。
@@ -3199,6 +3448,9 @@ class EventsSubsystem(EngineComponent):
         ]
         if last.get("result"):
             bits.append(f"结果：{last.get('result')}")
+        scar = self.visible_scar_note(state)
+        if scar:
+            bits.append(f"此刻身上/手边能看出的痕迹：{scar}")
         bits.append("拍一张和这件事对得上的照片，意图里写清画面内容与此刻的环境。")
         intent = "；".join(str(item) for item in bits if str(item).strip())
         planned = PlannedAction(type=action_id, intent=intent, content=intent)
@@ -4181,6 +4433,18 @@ class EventsSubsystem(EngineComponent):
         await self._resolve_event_step(
             state, node, outcome, thread, package, decision, suggestions=None
         )
+        steps = list(thread.get("steps") or [])
+        last_step = steps[-1] if steps and isinstance(steps[-1], dict) else {}
+        if str(last_step.get("tier") or "") in ("fail", "narrow"):
+            self.record_social_receipt(
+                state,
+                user_id="__group__",
+                user_name="全群",
+                kind="group_ignore",
+                summary=f"刚才「{package.title}」在群里喊人没人搭理，最后差点没弄好",
+                ttl_hours=24.0,
+                now=now,
+            )
 
     async def _filter_suggestions(
         self,

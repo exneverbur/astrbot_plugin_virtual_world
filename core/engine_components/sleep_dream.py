@@ -666,8 +666,26 @@ class SleepDreamSubsystem(EngineComponent):
             if user_id
             else None
         )
+        receipt_fn = getattr(self, "social_receipt_for", None)
+        per_receipt = receipt_fn(state, user_id) if (user_id and callable(receipt_fn)) else None
+        is_priv = bool(getattr(ctx, "is_private", False)) or (
+            ":FriendMessage:" in session_id or ":PrivateMessage:" in session_id
+        )
+        grp_receipt = (
+            receipt_fn(state, "__group__")
+            if (not is_priv and callable(receipt_fn))
+            else None
+        )
         if person is not None:
             person = self._apply_grudge_coldness(state, user_id, person)
+        elif user_id and per_receipt is not None:
+            # 即使他还没积累出完整人物档案，只要挂了个人短期记仇/救场账本也要带出来
+            person = {
+                "user_id": user_id,
+                "name": str(getattr(ctx, "user_name", "") or user_id),
+            }
+        if person is not None and per_receipt is not None:
+            person = {**person, "social_receipt": per_receipt}
         others = self.other_people(state, session_id, exclude_user_id=user_id)
         # 谁更值得信赖（T15-S3）：取 |trust| 最大的前 3 个，排除当前说话人
         #（他自己的那一句已经写在他的画像段里了，不重复念）。
@@ -681,6 +699,7 @@ class SleepDreamSubsystem(EngineComponent):
             others,
             limit_others=int(self.world.profile.digest_limit),
             trust_rows=trust_rows,
+            group_ignore_receipt=grp_receipt,
         )
 
     def _apply_grudge_coldness(

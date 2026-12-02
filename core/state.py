@@ -789,10 +789,14 @@ class WorldState:
     pending_help: dict[str, Any] = field(default_factory=dict)
     """悬而未决的求助。
 
-    `{"thread_id", "state": "active"|"idle", "asked_at", "active_until",
+    `{"thread_id", "state": "queued"|"active"|"idle", "asked_at", "active_until",
       "idle_until", "reminder_sent", "suggestions": [...]}`。
     等待**不是冻结状态**：她照常做自己的事、照常接群聊，这件事挂在后台。
     """
+    active_aftermaths: list[dict[str, Any]] = field(default_factory=list)
+    """事件带来的短暂现实后遗症 ``[{kind, label, expires_at, created_at}]``（Module 3）。"""
+    social_receipts: list[dict[str, Any]] = field(default_factory=list)
+    """24~48 小时短期群友战绩账本（记仇 / 救场偏心 / 群冷漠），按人或 ``__group__`` 存放（Module 4）。"""
 
     boredom: float = 0.3
     desire: float = 0.2
@@ -1661,6 +1665,18 @@ class WorldState:
         self.heart_knots = knots[-4:]
         if not isinstance(self.pending_help, dict):
             self.pending_help = {}
+        if not isinstance(self.active_aftermaths, list):
+            self.active_aftermaths = []
+        else:
+            self.active_aftermaths = [
+                dict(item) for item in self.active_aftermaths if isinstance(item, dict)
+            ][-6:]
+        if not isinstance(self.social_receipts, list):
+            self.social_receipts = []
+        else:
+            self.social_receipts = [
+                dict(item) for item in self.social_receipts if isinstance(item, dict)
+            ][-16:]
         self.node_since = max(0.0, float(self.node_since or 0.0))
         if not isinstance(self.pending_memory, list):
             self.pending_memory = []
@@ -1920,10 +1936,10 @@ class WorldState:
         # 不再靠正文（正文一样的两条是两件事）。
         if key:
             item["event_key"] = key
-            if str(message_id or "").strip():
-                item["message_id"] = str(message_id).strip()
-            if str(event_id or "").strip():
-                item["event_id"] = str(event_id).strip()
+        if str(message_id or "").strip():
+            item["message_id"] = str(message_id).strip()
+        if str(event_id or "").strip():
+            item["event_id"] = str(event_id).strip()
         self.recent_chat.append(item)
         self.chat_seq = int(self.chat_seq) + 1
         if "thought" in item:
@@ -1935,6 +1951,55 @@ class WorldState:
             if wanted:
                 self.chat_dropped = [*self.chat_dropped, *dropped][-CHAT_DROPPED_KEEP:]
         return item
+
+    def mark_chat_recalled(
+        self,
+        message_id: str,
+        *,
+        now: float,
+        operator_id: str = "",
+        origin: str = "",
+        fast_threshold: float = 3.0,
+        unseen_prob: float = 0.45,
+        roll: float | None = None,
+    ) -> bool:
+        """将 ``recent_chat`` 里对应 ``message_id`` 的那一条静默标记为已撤回。"""
+
+        mid = str(message_id or "").strip()
+        if not mid:
+            return False
+        op = str(operator_id or "").strip()
+        target_origin = str(origin or "").strip()
+        for entry in reversed(self.recent_chat):
+            if not isinstance(entry, dict):
+                continue
+            if target_origin and str(entry.get("origin") or self.session_id or "") not in ("", target_origin):
+                continue
+            if str(entry.get("message_id") or "") != mid:
+                continue
+            sent_at = float(entry.get("at") or 0.0)
+            elapsed = max(0.0, float(now) - sent_at) if sent_at > 0 else 999.0
+            by_admin = bool(op and str(entry.get("user_id") or "") and op != str(entry.get("user_id") or ""))
+            is_fast = elapsed <= float(fast_threshold)
+            entry["recalled"] = True
+            entry["recalled_at"] = float(now)
+            entry["recalled_by_admin"] = by_admin
+            entry["recalled_fast"] = is_fast
+            if is_fast and not by_admin:
+                # 3 秒内秒撤：一定概率像刚好没看清，否则像恰好瞄到一眼
+                sample = float(roll) if roll is not None else 1.0
+                entry["recalled_unseen"] = sample < float(unseen_prob)
+                if entry["recalled_unseen"]:
+                    # 没看清的撤回直接抹除正文与图片标注，防止只读 raw text 的辅助链路泄密
+                    entry["text"] = "（发了一条消息又火速撤回了，你没看清）"
+                    if "images" in entry:
+                        entry["images"] = []
+                    if "image_captions" in entry:
+                        entry["image_captions"] = {}
+            else:
+                entry["recalled_unseen"] = False
+            return True
+        return False
 
     def _keep_recent_thoughts(self) -> None:
         """每个来源各留最近 :data:`THOUGHT_KEEP_PER_ORIGIN` 条带 ``thought`` 的台词。

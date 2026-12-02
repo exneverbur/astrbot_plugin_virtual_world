@@ -1497,8 +1497,10 @@ class TickScheduleSubsystem(EngineComponent):
             state = await self.load_state(session_id, cold_start=False)
         except Exception:
             return notes
-        # 能力值给的是人话；心里挂着的事按需注入（没挂着就整段不出现）
+        # 能力值给的是人话；后遗症与心里挂着的事按需注入（没有就整段不出现）
         notes["abilities_line"] = self.abilities_line(state)
+        aftermath_fn = getattr(self, "aftermath_prompt_block", None)
+        notes["aftermath_block"] = aftermath_fn(state) if callable(aftermath_fn) else ""
         notes["pending_event"] = self.pending_event_line(state)
         # 她自己的账：正在经历 / 最近发生在我身上的事 / 还挂着的（窗口外的不出现）
         notes["event_journal"] = self.event_journal(state)
@@ -8193,7 +8195,7 @@ class TickScheduleSubsystem(EngineComponent):
             )[:12]
             recent_chat.append(f"{speaker or '对方'}：{text_line}")
             chat_rows.append(dict(row))
-            if not pending_line:
+            if not pending_line and not bool(row.get("recalled")):
                 try:
                     pending_line = bool(
                         chat_item_is_fresh(

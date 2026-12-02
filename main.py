@@ -2306,6 +2306,7 @@ class VirtualWorldPlugin(Star):
                         operation_id=getattr(outcome, "decision_id", ""),
                         topic_outcome=outcome,
                         generation_bindings=payload_bindings,
+                        recall_quirks=dict(getattr(outcome, "recall_quirks", {}) or {}),
                     )
                     sent_ok = bool(receipt) and not receipt.partial
                     if payload_bindings is None:
@@ -2548,6 +2549,7 @@ class VirtualWorldPlugin(Star):
         operation_id: str = "",
         topic_outcome: Any = None,
         generation_bindings: list | None = None,
+        recall_quirks: dict[int, dict[str, Any]] | None = None,
     ) -> SendReceipt:
         """把接管产生的消息发回当前会话（逐条发送 = 天然分段回复）。
 
@@ -2586,6 +2588,58 @@ class VirtualWorldPlugin(Star):
                 # 刚发送失败过：不再往下试，免得把队列越堆越长
                 break
             text_body = f" {content}" if (use_group_at and index == 0) else content
+            quirk = (recall_quirks or {}).get(index)
+            if isinstance(quirk, dict) and quirk.get("sent_text"):
+                quirk_body = f" {quirk['sent_text']}" if (use_group_at and index == 0) else str(quirk["sent_text"])
+                quirk_chain: list[Any] = [Plain(text=quirk_body)]
+                if use_group_at and index == 0:
+                    quirk_chain = [*[At(qq=int(uid) if uid.isdigit() else uid) for uid in clean_ats], *quirk_chain]
+                if quote_id and index == 0:
+                    quirk_chain.insert(0, Reply(id=quote_id))
+                try:
+                    q_res = await event.send(MessageChain(quirk_chain))
+                    q_ids = _result_message_ids(q_res)
+                    await asyncio.sleep(max(0.6, float(quirk.get("delay_seconds", 1.8) or 1.8)))
+                    recalled_ok = bool(q_ids) and await self.messenger.recall_message(session_id, q_ids[0])
+                    if not recalled_ok and quirk.get("followup_text"):
+                        fb_text = str(quirk["followup_text"])
+                        if generation_bindings is not None and generation_bindings[index] is not None:
+                            binding = generation_bindings[index]
+                            async def phase_send_fallback():
+                                fb_res = await event.send(MessageChain([Plain(text=fb_text)]))
+                                return fb_res if isinstance(fb_res, SendReceipt) else SendReceipt(
+                                    target=session_id, status=SEND_FAILED if fb_res is False else SEND_ACCEPTED,
+                                    platform_message_ids=_result_message_ids(fb_res))
+                            try:
+                                phase_receipt = await self.engine.send_generated_speech(binding, sender=phase_send_fallback)
+                                segment_receipts[index].update(
+                                    segment_id=f'{binding.segment_id}:0',
+                                    status=phase_receipt.status,
+                                    platform_message_ids=phase_receipt.platform_message_ids or q_ids,
+                                )
+                                if phase_receipt.status in {SEND_ACCEPTED, SEND_DELIVERED}:
+                                    self.messenger.mark_sent(session_id)
+                                    if index < len(pending) - 1:
+                                        delay = self.typing_delay_for(content)
+                                        if delay > 0:
+                                            await asyncio.sleep(delay)
+                            except Exception as exc:
+                                segment_receipts[index].update(segment_id=f'{binding.segment_id}:0', status=SEND_UNKNOWN)
+                                self.messenger.mark_failed(session_id, exc)
+                            continue
+                        fb_res = await event.send(MessageChain([Plain(text=fb_text)]))
+                        fb_ids = _result_message_ids(fb_res)
+                        fb_status = fb_res.status if isinstance(fb_res, SendReceipt) else (SEND_FAILED if fb_res is False else SEND_ACCEPTED)
+                        segment_receipts[index].update(status=fb_status, platform_message_ids=fb_ids or q_ids)
+                        self.messenger.mark_sent(session_id)
+                        if index == len(pending) - 1:
+                            break
+                        delay = self.typing_delay_for(content)
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        continue
+                except Exception:
+                    pass
             chain: list[Any] = [Plain(text=text_body)]
             if use_group_at and index == 0:
                 at_segs = [
@@ -3266,6 +3320,23 @@ class VirtualWorldPlugin(Star):
     async def on_any_message(self, event: AstrMessageEvent) -> None:
         if not self.enabled or self.retired:
             return
+        raw_ev = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if isinstance(raw_ev, dict) and str(raw_ev.get("post_type") or "") == "notice":
+            ntype = str(raw_ev.get("notice_type") or "")
+            if ntype in ("group_recall", "friend_recall"):
+                session_id = event.unified_msg_origin
+                if self.engine.is_enabled(session_id):
+                    try:
+                        await self.engine.note_message_recalled(
+                            session_id,
+                            str(raw_ev.get("message_id") or ""),
+                            user_id=str(raw_ev.get("user_id") or ""),
+                            operator_id=str(raw_ev.get("operator_id") or ""),
+                            now=float(raw_ev.get("time") or time.time()),
+                        )
+                    except Exception as exc:
+                        self.logger.debug(f"[virtual_world] 处理撤回通知失败：{exc}")
+                return
         session_id = event.unified_msg_origin
         if not self.engine.is_enabled(session_id):
             # 消息到了、但这个会话没启用：说清是哪一种，别让人对着空白日志猜

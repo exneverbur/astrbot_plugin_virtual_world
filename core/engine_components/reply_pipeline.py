@@ -271,7 +271,7 @@ from ..prompt import (
     render_capability_index,
     render_grouped_capability_index,
 )
-from ..typo import apply_typo_to_messages
+from ..typo import apply_liveliness_quirks, apply_typo_to_messages
 from ..timeline import render_event
 from ..topic_prefetch import (
     DEFAULT_PREFETCH_INTERVAL_SECONDS,
@@ -869,6 +869,85 @@ class ReplySubsystem(EngineComponent):
         )
         await self._log_absorbed(record, reason=reason, session_id=session_id)
         return True
+
+    def is_incoming_recalled(self, session_id: str, message_id: str) -> bool:
+        """查询某条刚进来的消息在合并等待期间是否已被对方撤回。"""
+
+        mid = str(message_id or "").strip()
+        if not mid:
+            return False
+        recalled_set = getattr(self, "_recalled_incoming_ids", None) or ()
+        if f"{self.merge_scope(session_id)}|{mid}" in recalled_set or mid in recalled_set:
+            return True
+        scope = self.merge_scope(session_id)
+        for item in self._pending_replies.get(scope, []):
+            if str(item.get("message_id") or "") == mid and bool(item.get("recalled")):
+                return True
+        return False
+
+    async def cancel_recalled_incoming(self, session_id: str, message_id: str) -> bool:
+        """若被撤回的消息还留在连发合并队列里，标记并从待回队列摘掉，免得对着空气答。"""
+
+        mid = str(message_id or "").strip()
+        if not mid:
+            return False
+        scope = self.merge_scope(session_id)
+        recalled_set = getattr(self, "_recalled_incoming_ids", None)
+        if recalled_set is None:
+            recalled_set = set()
+            self._recalled_incoming_ids = recalled_set
+        recalled_set.add(f"{scope}|{mid}")
+        if len(recalled_set) > 256:
+            recalled_set.clear()
+            recalled_set.add(f"{scope}|{mid}")
+        cancelled = False
+        for item in list(self._pending_replies.get(scope, [])):
+            if str(item.get("message_id") or "") != mid:
+                continue
+            item["recalled"] = True
+            await self.absorb_incoming(item, reason="recalled", session_id=session_id, replied=False)
+            cancelled = True
+        return cancelled
+
+    async def note_message_recalled(
+        self,
+        session_id: str,
+        message_id: str,
+        *,
+        user_id: str = "",
+        operator_id: str = "",
+        now: float | None = None,
+    ) -> bool:
+        """检测到群友/好友撤回消息时静默打标（不主动发消息）。"""
+
+        mid = str(message_id or "").strip()
+        if not mid or not session_id:
+            return False
+        stamp = float(now if now is not None else self._now())
+        await self.cancel_recalled_incoming(session_id, mid)
+        roll = self.typo_rng.random() if hasattr(self, "typo_rng") else self.rng.random()
+        marked = False
+        async with self.session_state(session_id) as state:
+            marked = state.mark_chat_recalled(
+                mid,
+                now=stamp,
+                operator_id=operator_id or user_id,
+                origin=session_id,
+                roll=roll,
+            )
+            if marked:
+                await self._log_event(
+                    state,
+                    "chat_recall",
+                    {
+                        "message_id": mid,
+                        "user_id": str(user_id or ""),
+                        "operator_id": str(operator_id or ""),
+                    },
+                    outcome=None,
+                    target=session_id,
+                )
+        return marked
 
     def _queue_absorb_log(self, record: dict[str, Any], *, reason: str) -> None:
         """同步路径吞掉一条：先把日志记在内存里，等 async 那边补写。
@@ -2974,6 +3053,7 @@ class ReplySubsystem(EngineComponent):
             # 引用不再有档位（用户 m09933）：不默认引用，只响她自己写的编号
             quote_message_id=str(getattr(outcome, "quote_message_id", "") or ""),
             at_targets=list(getattr(outcome, "at_targets", []) or []),
+            recall_quirks=dict(getattr(outcome, "recall_quirks", {}) or {}),
             reasoning=parsed.reasoning,
             warnings=parsed.warnings,
             tail=parsed.tail,
@@ -3248,35 +3328,61 @@ class ReplySubsystem(EngineComponent):
         return resolved
 
     def _maybe_inject_typo(self, state: WorldState, outcome: TickOutcome) -> None:
-        """按配置概率为这一轮的 ``messages`` 随机注入一个错字，并在后面紧跟直接发出的正字。"""
+        """按配置概率为这一轮的 ``messages`` 注入活人手滑（错字 / 拼音误触 / 劈半句）及撤回或纠偏。"""
 
         style = getattr(self.world, "reply_style", None)
         if style is None or not bool(getattr(style, "typo_enabled", False)):
             return
         if not outcome.messages:
             return
+        has_shaky_fn = getattr(self, "has_aftermath", None)
+        shaky = bool(callable(has_shaky_fn) and has_shaky_fn(state, "shaky_typing"))
         affect = float(getattr(state, "affect", 0.0) or 0.0)
-        if affect >= 0.7:
+        if shaky:
+            prob = float(getattr(style, "typo_shaky_probability", 0.14) or 0.14)
+        elif affect >= 0.7:
             prob = float(getattr(style, "typo_high_arousal_probability", 0.08) or 0.0)
         else:
             prob = float(getattr(style, "typo_base_probability", 0.03) or 0.0)
         min_len = int(getattr(style, "typo_min_message_length", 6) or 6)
         max_n = int(getattr(style, "typo_max_per_conversation", 1) or 1)
-        updated, edits = apply_typo_to_messages(
+        allow_recall = bool(getattr(style, "typo_recall_enabled", True)) and callable(
+            getattr(self.messenger, "recall_message", None)
+        )
+        updated, edits = apply_liveliness_quirks(
             outcome.messages,
             enabled=True,
             probability=prob,
             min_length=min_len,
             max_per_conversation=max_n,
+            typo_enabled=True,
+            pinyin_enabled=bool(getattr(style, "typo_pinyin_enabled", True)),
+            split_enabled=bool(getattr(style, "typo_split_enabled", True)),
+            allow_recall=allow_recall,
+            valence=float(getattr(state, "valence", 0.0) or 0.0),
             rng=self.typo_rng,
         )
         if not edits:
             return
         outcome.messages = updated
-        if outcome.requires_generation_bindings:
+        inserted_indices: list[int] = []
+        recall_map = dict(getattr(outcome, "recall_quirks", {}) or {})
+        for ed in edits:
+            if ed.resolution == "recall_resend":
+                recall_map[ed.index] = {
+                    "kind": ed.kind,
+                    "sent_text": ed.sent_text,
+                    "original": ed.original,
+                    "followup_text": ed.followup_text,
+                    "delay_seconds": ed.delay_seconds,
+                }
+            elif ed.resolution in ("followup", "split"):
+                inserted_indices.append(ed.index)
+        outcome.recall_quirks = recall_map
+        if inserted_indices and outcome.requires_generation_bindings:
             bindings = outcome.pending_speech_bindings.get(outcome.session_id)
             if isinstance(bindings, list):
-                for idx, _orig, _fix in reversed(edits):
+                for idx in reversed(inserted_indices):
                     if 0 <= idx <= len(bindings):
                         bindings.insert(idx + 1, None)
 
