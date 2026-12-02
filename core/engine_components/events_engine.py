@@ -520,6 +520,21 @@ class EventsSubsystem(EngineComponent):
         info = state.pending_help or {}
         stage = str(info.get("state") or "")
         title = str(info.get("title") or "那件事")
+        if stage == "queued":
+            hook = " ".join(str(info.get("hook") or "").split())
+            lead = " ".join(str(info.get("lead") or "").split())
+            detail = f"（{lead} → {hook}）" if (lead and hook) else (f"（{hook}）" if hook else "")
+            if bool(info.get("urgent")):
+                return (
+                    "# 你手边刚出了件急事\n"
+                    f"{title}{detail}：这事刚砸到手上，你正想跟群里说一声或找人拿主意。"
+                    "先顺手把眼前这句接住（也可以直接顺着喊这件急事），自然把这件事顺带说出来。"
+                )
+            return (
+                "# 你心里挂着的事\n"
+                f"{title}{detail}：你想找群里拿个主意，但眼下大家正聊在兴头上。"
+                "先认真把眼前的话题接住；如果顺嘴能带到，就自然顺带着提一句问问大家，别生硬打断。"
+            )
         if stage == "active":
             return (
                 "# 你心里挂着的事\n"
@@ -921,7 +936,7 @@ class EventsSubsystem(EngineComponent):
         """
 
         info = state.pending_help or {}
-        if str(info.get("state") or "") in ("active", "idle"):
+        if str(info.get("state") or "") in ("queued", "active", "idle"):
             found = self._thread_by_id(state, str(info.get("thread_id") or ""))
             if found is not None:
                 return found
@@ -1384,8 +1399,8 @@ class EventsSubsystem(EngineComponent):
         if not isinstance(thread, dict):
             return False
         info = state.pending_help or {}
-        if str(info.get("state") or "") in ("active", "idle"):
-            return False  # 正在等群友回话，算"正在经历"
+        if str(info.get("state") or "") in ("queued", "active", "idle"):
+            return False  # 正在等群友回话（或排队顺带提），算"正在经历"
         when = float(thread.get("next_step_at") or 0.0)
         if when <= 0:
             return False
@@ -1453,6 +1468,7 @@ class EventsSubsystem(EngineComponent):
         seed: str = "",
         thread: dict[str, Any] | None = None,
         genre: dict[str, Any] | None = None,
+        recap: bool = False,
     ) -> EventPackage | None:
         """让打杂 / 生成器模型现编一件（提示词是裁剪过的，不带世界规则与动作表）。
 
@@ -1476,6 +1492,12 @@ class EventsSubsystem(EngineComponent):
         scene_line = self.prompts.scene_compact(node)
         state_line = self._state_persona_line(state, node)
         digest = thread_digest(thread) if thread else ""
+        if digest and recap:
+            digest = (
+                f"{digest}\n"
+                "注意：她现在已经不在刚才发生这件事的地方了，这一步要按"
+                "「想起来 / 复盘 / 顺手再处理」来写，别假设她人还在原处。"
+            )
         recent_titles = list(state.event_recent_titles or [])
         red_lines = list(getattr(config, "red_lines", []) or [])
         sampled_genre = self._sample_genre(genre) if genre else None
@@ -2109,11 +2131,12 @@ class EventsSubsystem(EngineComponent):
         self._advance_thread_phase(thread, PHASE_COMMITTED, now=self._event_time())
 
         want_help = (
-            decision.ask_help
+            bool(getattr(self.world.events, "intervene_enabled", True))
             and not second_round
-            and bool(getattr(self.world.events, "intervene_enabled", True))
             and package.tier != TIER_MICRO
-        ) or package.needs_help and not second_round
+            and (bool(decision.ask_help) or bool(package.needs_help))
+        )
+        defer_to_reply = False
         if want_help:
             blocked = self._help_block_reason(state)
             if blocked:
@@ -2130,8 +2153,39 @@ class EventsSubsystem(EngineComponent):
                 # （`Decision.lines` 在没写 success/fail 时会退回 plan）
                 decision.say.pop("plan", None)
                 want_help = False
+            elif self.conversation_active(state):
+                is_big_or_critical = (
+                    bool(getattr(package, "critical", False))
+                    or str(package.tier or "").strip().lower() == TIER_BIG
+                )
+                if is_big_or_critical:
+                    # 大事件或突发急事：正热聊时不独立开一轮插播，先压进下一句被动回复顺带带出
+                    defer_to_reply = True
+                else:
+                    # 方案 B：小事非急事在热聊中不打断聊天，静默自己拿主意
+                    await self._log_event(
+                        state,
+                        "help",
+                        {
+                            "title": package.title,
+                            "stage": "deferred_chat",
+                            "note": "正热聊中，非急事自己拿主意不打断",
+                        },
+                        outcome=outcome,
+                    )
+                    outcome.notes.append("正热聊中，非急事不打断聊天，她自己拿主意")
+                    decision.say.pop("plan", None)
+                    want_help = False
         if want_help:
-            await self._ask_for_help(state, node, outcome, thread, package, decision)
+            await self._ask_for_help(
+                state,
+                node,
+                outcome,
+                thread,
+                package,
+                decision,
+                defer_to_reply=defer_to_reply,
+            )
             return
         await self._resolve_event_step(
             state, node, outcome, thread, package, decision, suggestions=suggestions
@@ -2182,17 +2236,64 @@ class EventsSubsystem(EngineComponent):
         thread: dict[str, Any],
         package: EventPackage,
         decision: Decision,
+        *,
+        defer_to_reply: bool = False,
     ) -> None:
-        """她开口求助：发出去（可以分几条），然后进入活跃等待。"""
+        """她开口求助：热聊中的急事压进下一句回复；否则发出去并进入活跃等待。"""
 
         now = self._event_time()
         config = self.world.events
-        lines = [str(item.get("text") or "") for item in decision.lines("plan")]
-        lines = [text for text in lines if text.strip()]
+        asked_revision = thread_revision(thread)
+        if defer_to_reply:
+            queue_cap = max(
+                30.0,
+                float(getattr(config, "help_queue_max_seconds", 120.0) or 120.0),
+            )
+            state.pending_help = {
+                "thread_id": thread.get("id"),
+                "title": package.title,
+                "hook": _clip_text(package.hook, 100),
+                "lead": _clip_text(package.lead, 80),
+                "urgent": bool(getattr(package, "critical", False)),
+                "state": "queued",
+                "queued_at": float(now),
+                "queue_until": float(now) + queue_cap,
+                "asked_at": 0.0,
+                "active_until": 0.0,
+                "idle_until": 0.0,
+                "reminder_sent": False,
+                "suggestions": [],
+                "asked_session": str(state.session_id or ""),
+                "asked_revision": asked_revision,
+                "asked": "",
+            }
+            thread["asked_session"] = str(state.session_id or "")
+            await self._log_event(
+                state,
+                "help",
+                {
+                    "title": package.title,
+                    "stage": "queue",
+                    "urgent": bool(getattr(package, "critical", False)),
+                    "wait_seconds": int(queue_cap),
+                    "note": "正热聊中，先压到下一句顺带回复里",
+                },
+                outcome=outcome,
+            )
+            outcome.notes.append(f"正热聊中：把求助压到下一句回复顺带提（{package.title}）")
+            return
+        lines: list[str] = []
+        if not self.conversation_active(state):
+            # Bug 6d：非热聊才沿用抉择阶段的 plan 台词；正聊着时必须走带 recent_chat 的提示词，
+            # 否则会无视刚聊到一半的话题直接生硬插入
+            lines = [
+                str(item.get("text") or "")
+                for item in decision.lines("plan")
+                if str(item.get("text") or "").strip()
+            ]
         if not lines:
             lines = await self._compose_help_lines(state, package)
         lines = lines[: self._event_say_limit("ask")]
-        asked_revision = thread_revision(thread)
         state.pending_help = {
             "thread_id": thread.get("id"),
             "title": package.title,
@@ -2236,6 +2337,64 @@ class EventsSubsystem(EngineComponent):
                 float(now) + max(30.0, float(getattr(config, "active_seconds", 180.0))),
             )
 
+    async def _promote_queued_help_after_reply(
+        self, state: WorldState, outcome: Any, session_id: str
+    ) -> None:
+        """热聊并入回复后，把排队的求助转成正常活跃等待（阶段 E2/E4）。"""
+
+        info = dict(state.pending_help or {})
+        if str(info.get("state") or "") != "queued":
+            return
+        now = self._event_time()
+        config = self.world.events
+        asked_session = str(session_id or info.get("asked_session") or state.session_id or "")
+        thread = self._thread_by_id(state, str(info.get("thread_id") or ""))
+        said_text = " / ".join(
+            str(item) for item in (outcome.said_messages() or []) if str(item).strip()
+        )
+        asked_revision = int(info.get("asked_revision") or 0)
+        if thread is not None:
+            asked_revision = max(asked_revision, thread_revision(thread))
+            thread["asked_session"] = asked_session
+            thread["asked_revision"] = asked_revision
+            self._mark_audience(thread, asked_session, asked_revision)
+            self._advance_thread_phase(thread, PHASE_DISCUSSING, now=now)
+            if not thread.get("deadline"):
+                set_thread_deadline(
+                    thread,
+                    float(now) + max(30.0, float(getattr(config, "active_seconds", 180.0))),
+                )
+        active_seconds = max(30.0, float(getattr(config, "active_seconds", 180.0)))
+        info.update(
+            {
+                "state": "active",
+                "asked_at": float(now),
+                "active_until": float(now) + active_seconds,
+                "idle_until": 0.0,
+                "reminder_sent": False,
+                "asked_session": asked_session,
+                "asked_revision": asked_revision,
+                "asked": said_text[:120],
+            }
+        )
+        state.pending_help = info
+        if asked_session and asked_session == str(getattr(outcome, "session_id", "") or ""):
+            outcome.source_id = str(info.get("thread_id") or "")
+            outcome.information_revision = asked_revision
+        await self._log_event(
+            state,
+            "help",
+            {
+                "title": info.get("title") or "",
+                "stage": "ask_merged",
+                "text": said_text[:200],
+                "wait_seconds": int(active_seconds),
+            },
+            outcome=None,
+            target=asked_session or state.session_id,
+        )
+        state.add_event("event_help", {"title": info.get("title") or ""})
+
     async def _compose_help_lines(
         self, state: WorldState, package: EventPackage
     ) -> list[str]:
@@ -2261,6 +2420,7 @@ class EventsSubsystem(EngineComponent):
                     self.chat_window(state) if self.conversation_active(state) else None
                 ),
                 trust_block=build_event_trust_block(self.profiles, state.session_id),
+                urgent=bool(getattr(package, "critical", False)),
             )
         except Exception:
             return fallback
@@ -2534,7 +2694,11 @@ class EventsSubsystem(EngineComponent):
         # 这一幕能不能说出口：**必须在 append_step 之前算**——
         # 那之后步数就变成"下一幕"了，开会话的判定会整体错开一幕。
         share_allowed = self._event_share_allows(
-            state, tier=package.tier, thread=thread, followup=followup
+            state,
+            tier=package.tier,
+            thread=thread,
+            followup=followup,
+            from_help_reply=suggestions is not None,
         )
         share_step = self._event_step_no(thread)
         # 下一幕隔多久：模型可以在结算里自己定（``next_gap``，分钟），
@@ -2610,23 +2774,26 @@ class EventsSubsystem(EngineComponent):
         )
 
         # 结果已经进线索了，现在才让她说话（阶段 E1：发言跟着已提交的事实走，
-        # 不再是"预先写两版台词、按结果挑一版"）。
-        said, speech_intent = await self._compose_event_speech(
-            state,
-            node,
-            outcome,
-            thread,
-            package,
-            decision,
-            settlement,
-            check,
-            followup=followup,
-            share_allowed=share_allowed,
-        )
+        # 不再是"预先写两版台词、按结果挑一版"）。Bug 6b：明确不对外说的幕跳过主模型调用。
+        if share_allowed:
+            said, speech_intent = await self._compose_event_speech(
+                state,
+                node,
+                outcome,
+                thread,
+                package,
+                decision,
+                settlement,
+                check,
+                followup=followup,
+                share_allowed=True,
+            )
+        else:
+            said, speech_intent = [], SPEECH_INTENT_QUIET
         # 先沉淀进记忆，再决定这一句能不能说出口：静默的幕也该留下"她经历过"的痕迹
         # （T15-S1：只进记忆，不进 recent_chat）
         self._note_event_memory(state, package, settlement, thread, followup=followup)
-        if said and not share_allowed:
+        if not share_allowed:
             # 睡着（或这一档本来就是静默推演）时事件照演，但不在群里出声——
             # 群友只会看到"她说自己在睡觉，却在群里讲话"。
             outcome.notes.append(f"这一幕按策略没有发到群里（{package.title}）")
@@ -2638,7 +2805,7 @@ class EventsSubsystem(EngineComponent):
                     "tier": package.tier,
                     "share": self._event_share_mode(package.tier),
                     "step": share_step,
-                    "text": " / ".join(said)[:160],
+                    "text": "",
                 },
                 outcome=outcome,
             )
@@ -2674,7 +2841,9 @@ class EventsSubsystem(EngineComponent):
             },
             outcome=outcome,
         )
-        await self._maybe_photo_for_event(state, node, outcome, thread, package)
+        await self._maybe_photo_for_event(
+            state, node, outcome, thread, package, share_allowed=share_allowed
+        )
         await self._maybe_topic_for_event(state, thread, package, settlement)
 
     async def _compose_event_speech(
@@ -2742,8 +2911,11 @@ class EventsSubsystem(EngineComponent):
         # （留第一条），提示词里也写死了——一回合只说一条，只写一个细节。
         said = said[:1]
         if not said:
-            # 模型选了 quiet，或者没写出可用的台词：退回她抉择时那一句
-            return ([] if intent == SPEECH_INTENT_QUIET else planned), intent
+            # 模型选了 quiet，或者已经返回内容却没解析出可用台词：不要把"掷骰前打算做什么"
+            # （planned）当成事后发言说出（仅在空回复 / 无模型测试桩时兜底）
+            if intent == SPEECH_INTENT_QUIET or str(reply or "").strip():
+                return [], intent
+            return planned, intent
         return said, intent
 
     def _event_contribution_lines(self, thread: dict[str, Any] | None) -> str:
@@ -2761,9 +2933,11 @@ class EventsSubsystem(EngineComponent):
         return "\n".join(lines)
 
     def _event_audience_line(self, state: WorldState, thread: dict[str, Any] | None) -> str:
-        """这件事各个会话的人知道到哪一幕（阶段 E4）。"""
+        """这件事各个会话的人知道多少了（阶段 E4，用自然表述不露内部编号）。"""
 
         known = (thread or {}).get("audience")
+        labels = self.session_labels(state)
+        total = max(1, thread_revision(thread))
         parts: list[str] = []
         if isinstance(known, dict):
             for session_id, revision in list(known.items())[:4]:
@@ -2771,10 +2945,19 @@ class EventsSubsystem(EngineComponent):
                     value = int(revision or 0)
                 except (TypeError, ValueError):
                     value = 0
-                if value > 0:
-                    parts.append(f"「{session_id}」那儿的人知道到第 {value} 幕")
+                if value <= 0:
+                    continue
+                sid = str(session_id or "")
+                if sid == str(state.session_id or ""):
+                    where = "这边群里"
+                else:
+                    where = str(
+                        labels.get(sid) or self.session_label(sid, state) or "那边的聊天"
+                    ).strip()
+                progress = "刚听你说到最新进展" if value >= total else "只听过前面一点"
+                parts.append(f"{where}的人{progress}")
         info = state.pending_help or {}
-        if str(info.get("state") or "") in ("active", "idle"):
+        if str(info.get("state") or "") in ("queued", "active", "idle"):
             parts.append("群里的人只知道你开口问的那件事")
         return "；".join(parts)
 
@@ -2954,6 +3137,8 @@ class EventsSubsystem(EngineComponent):
         outcome: TickOutcome,
         thread: dict[str, Any],
         package: EventPackage,
+        *,
+        share_allowed: bool = True,
     ) -> None:
         """事件每一幕推进 / 完结时，按概率让她拍一张（图会带上这件事的内容）。
 
@@ -2964,6 +3149,12 @@ class EventsSubsystem(EngineComponent):
         整件事的总张数由 ``events.photo_max_per_event`` 兜着（0 = 不限）。
         """
 
+        if not share_allowed or not self._event_public_speech(state):
+            # Bug 2：睡着或热聊不准出声的幕，不能转头偷偷发张照片出去
+            return
+        if str(getattr(package, "mode", "") or "").strip().lower() == MODE_IMAGINED:
+            # 想象 / 剧情 / 游戏里的事没有现实画面可拍
+            return
         config = self.world.events
         # 新名字是 photo_tendency（每一幕各掷一次）。旧世界里写 photo_chance 的
         # 照样按它来——**看配置里到底写了哪个**，而不是"谁有值就用谁"（两者都有默认值）。
@@ -3568,8 +3759,18 @@ class EventsSubsystem(EngineComponent):
                 continue
             base = self._thread_package(thread)
             tier = str((base.tier if base else "") or "small")
+            is_urgent = bool(getattr(base, "critical", False)) or tier == TIER_BIG
+            if self.conversation_active(state) and not is_urgent:
+                # Bug 4：非大事件 / 非紧急线索在热聊时不抢着续演，延后到聊天空档再推
+                wait_seconds = max(
+                    300.0,
+                    float(getattr(config, "step_gap_seconds", 60.0) or 60.0),
+                )
+                thread["next_step_at"] = float(now) + wait_seconds
+                continue
+            recap_needed = self._needs_recap(state, thread)
             package = await self._generate_event_package(
-                state, node, tier=tier, thread=thread
+                state, node, tier=tier, thread=thread, recap=recap_needed
             )
             if package is None:
                 package = self._followup_package(thread, followup)
@@ -3663,6 +3864,7 @@ class EventsSubsystem(EngineComponent):
         thread: dict[str, Any] | None = None,
         followup: str = "",
         ask_for_help: bool = False,
+        from_help_reply: bool = False,
     ) -> bool:
         """这一幕她能不能把话说到群里。
 
@@ -3672,14 +3874,14 @@ class EventsSubsystem(EngineComponent):
 
         2026-11-02（用户）：正在一来一回地聊着时，这一幕**不出声**——话只进记忆和
         谈资，等日后再提；聊天中间突然播报"我这边刚发生了一件事"最出戏。
-        求助（``ask_for_help``）不走这条：她是真要人帮忙，读者也需要那句转折，
-        所以那边的台词会带上你们正在聊的内容（见 :meth:`_compose_help_lines`）。
+        求助（``ask_for_help``）和接住求助回话后的结算（``from_help_reply``）不走这条：
+        她是真要人帮忙或收个尾，读者需要这句交代。
         """
 
         if not self._event_public_speech(state):
             return False
-        if ask_for_help:
-            # 求助是独立的一档：真要人帮忙才开口，不归分享策略管
+        if ask_for_help or from_help_reply:
+            # 求助与接完求助建议后的当轮结算不受热聊静默策略拦截
             return True
         if self.conversation_active(state):
             return False
@@ -3825,14 +4027,45 @@ class EventsSubsystem(EngineComponent):
     async def _advance_pending_help(
         self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, now: float
     ) -> None:
-        """等待中的求助：活跃 →（轻提醒）轻等待 →（超时）自己收尾。"""
+        """等待中的求助：排队等待顺带回复 / 活跃 →（轻提醒）轻等待 →（超时）自己收尾。"""
 
         info = dict(state.pending_help or {})
         stage = str(info.get("state") or "")
-        if stage not in ("active", "idle"):
+        if stage not in ("queued", "active", "idle"):
             return
         config = self.world.events
         thread = self._thread_by_id(state, str(info.get("thread_id") or ""))
+        if stage == "queued":
+            if float(now) < float(info.get("queue_until") or 0.0):
+                return
+            # 超过等待下一句回复的窗口仍无人接茬：退回独立开口求助（若此时不适合开口则自己处理）
+            state.pending_help = {}
+            if thread is None:
+                return
+            package = self._thread_package(thread)
+            decision = self._cached_decision(thread) or (
+                default_decision(package) if package is not None else None
+            )
+            if package is None or decision is None:
+                return
+            self._apply_thread_target(state, outcome, thread)
+            blocked = self._help_block_reason(state)
+            if blocked:
+                await self._log_event(
+                    state,
+                    "help",
+                    {"title": package.title, "stage": "alone", "note": blocked},
+                    outcome=outcome,
+                )
+                decision.say.pop("plan", None)
+                await self._resolve_event_step(
+                    state, node, outcome, thread, package, decision
+                )
+                return
+            await self._ask_for_help(
+                state, node, outcome, thread, package, decision, defer_to_reply=False
+            )
+            return
         if stage == "active":
             window_until = float(info.get("window_until") or 0.0)
             if window_until:
@@ -3883,20 +4116,24 @@ class EventsSubsystem(EngineComponent):
             state.pending_help = info
             root = current_step_payload(thread)
             text = ""
-            if bool(getattr(config, "remind_when_ignored", True)):
+            # 这句话该说给哪个会话：她当初挑了别的会话就跟着她
+            self._apply_thread_target(state, outcome, thread)
+            if bool(getattr(config, "remind_when_ignored", True)) and not self.conversation_active(
+                state
+            ):
                 text = await self._compose_remind_line(
                     state,
                     title=str(info.get("title") or root.get("title") or "那件事"),
                     hook=str(root.get("hook") or ""),
                     asked=str(info.get("asked") or ""),
                 )
-            # 这句话该说给哪个会话：她当初挑了别的会话就跟着她
-            self._apply_thread_target(state, outcome, thread)
             if text and self._event_public_speech(state):
                 outcome.messages.append(text)
                 outcome.speech_kind = "event"
             elif text:
                 outcome.notes.append("她在睡觉，这句提醒没有发到群里")
+            elif self.conversation_active(state):
+                outcome.notes.append("大家正聊着天，不插那句「没人理我自己来」")
             else:
                 outcome.notes.append("没人接话，她自己圆场的那句没写出来（这一轮不说）")
             await self._log_event(

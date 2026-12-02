@@ -2906,6 +2906,9 @@ class ReplySubsystem(EngineComponent):
             # 这里只把这一轮标成"回过话但不发声"。交给调用方的语义和扩展静默一样
             # （推进水位线、别再发、也别落回主人格），日志上靠 silent_by_model 区分是谁的主意。
             silenced = True
+        if outcome.said_messages() and not silenced:
+            async with self.session_state(ctx.session_id) as state:
+                await self._promote_queued_help_after_reply(state, outcome, ctx.session_id)
         await self.db.call("finish_decision", decision_id,
             "decided_silent" if silenced and not (self._group_images(outcome) or outcome.routed_images or outcome.routed or outcome.live_messages or outcome.messages) else "ready_to_send",
             now=self._now())

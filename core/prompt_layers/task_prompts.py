@@ -1527,8 +1527,8 @@ class TaskPromptsLayer(PromptLayerComponent):
                 "composure（心性）里选；\n"
                 + escape_note
                 + "- difficulty 是这件事本身的难度：0.2 很轻松，0.5 得费点劲，0.8 相当棘手；\n"
-                f"- critical 只有在这件事**危险或紧急、{p}必须先处理完**时才填 true"
-                "（例如被人跟着、正在下大雨回不去、屋里进了一只大虫子）；\n"
+                f"- critical 只有在这件事**危险、突发失控或紧急、{p}得马上处理**时才填 true"
+                "（例如水杯打翻撒到电脑上、锅烧糊冒烟、东西掉水沟或碎了一地、被人跟着、正在下大雨回不去、屋里进了一只大虫子）；\n"
                 "- span 是这件事要拖多久：**这一回合里就能收尾**的写 scene；"
                 "要拖上几个钟头（等一趟车、陪人排一次队、做一顿费事的饭）写 hours；"
                 "要跨天才完（等一个回信、等零件寄到、一件件收拾旧东西）写 days；拿不准就写 scene；\n"
@@ -1984,6 +1984,7 @@ class TaskPromptsLayer(PromptLayerComponent):
         lead: str = "",
         recent_chat: list[dict[str, Any]] | None = None,
         trust_block: str = "",
+        urgent: bool = False,
     ) -> tuple[str, str]:
         """她开口求助时说的那一两句（返回 system, user）。
 
@@ -2006,6 +2007,20 @@ class TaskPromptsLayer(PromptLayerComponent):
             who = str(item.get("name") or item.get("user_id") or "")
             body = text[:60]
             chat_lines.append(f"{who}：{body}" if who else body)
+        chat_rule = ""
+        if chat_lines:
+            if urgent:
+                # 突发失控/急事（打翻水杯、锅烧糊等）：允许直接先喊一句急事，不必硬从上文兜圈子
+                chat_rule = (
+                    "- 你们正聊着，但这件急事刚砸到手上：可以直接先把这句喊出来，"
+                    "顺手应一声刚才的话题也行，别端着套话；\n"
+                )
+            else:
+                # 非急事：正在聊天时拐到求助，先接住上一条，再说自己这边的事
+                chat_rule = (
+                    "- 你们正聊着：第一句先把上一句接住（应一声、接着那个话题说半句都行），"
+                    "话再拐到你这件正事上——别当成没听见上一句、直接开口求人；\n"
+                )
         system = (
             (persona + "\n\n" if persona else "")
             + "你遇上一件自己拿不准的事，想在群里开口问一句。\n"
@@ -2015,13 +2030,7 @@ class TaskPromptsLayer(PromptLayerComponent):
             "- 一共 1~2 句，每句 30 字以内，像随手打的字；\n"
             "- 至少有一句要让群里听懂**发生了什么**（别只写「有人吗」这种空话），"
             "而且要能听懂**这事是怎么来的**（提一句你刚才在做什么 / 什么东西先出的问题）；\n"
-            + (
-                # 正在聊天时插进来求助：先接住上一条，再说自己这边的事
-                "- 你们正聊着：第一句先把上一句接住（应一声、接着那个话题说半句都行），"
-                "话再拐到你这件急事上——别当成没听见上一句、直接开口求人；\n"
-                if chat_lines
-                else ""
-            )
+            + chat_rule
             + "- 用你自己的语气，可以带一点情绪，但别客套、别解释设定、别提「事件」「选项」。"
         )
         where = " ".join(str(lead or "").split())

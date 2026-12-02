@@ -733,8 +733,8 @@ class PromptBuilder:
     def build_event_speech_prompt(self, *, persona_text: str, title: str, lead: str='', initial: str='', current: str='', desc: str='', tier_label: str='', outcome: str='', followup: str='', audience: str='', contributions: str='', last_line: str='', revision: int=0, shared: bool=True) -> tuple[str, str]:
         return layers_for(self).task_prompts.build_event_speech_prompt(persona_text=persona_text, title=title, lead=lead, initial=initial, current=current, desc=desc, tier_label=tier_label, outcome=outcome, followup=followup, audience=audience, contributions=contributions, last_line=last_line, revision=revision, shared=shared)
 
-    def build_help_ask_prompt(self, *, persona_text: str, title: str, hook: str, lead: str='', recent_chat: list[dict[str, Any]] | None=None, trust_block: str='') -> tuple[str, str]:
-        return layers_for(self).task_prompts.build_help_ask_prompt(persona_text=persona_text, title=title, hook=hook, lead=lead, recent_chat=recent_chat, trust_block=trust_block)
+    def build_help_ask_prompt(self, *, persona_text: str, title: str, hook: str, lead: str='', recent_chat: list[dict[str, Any]] | None=None, trust_block: str='', urgent: bool=False) -> tuple[str, str]:
+        return layers_for(self).task_prompts.build_help_ask_prompt(persona_text=persona_text, title=title, hook=hook, lead=lead, recent_chat=recent_chat, trust_block=trust_block, urgent=urgent)
 
     def build_help_remind_prompt(self, *, persona_text: str, title: str, hook: str, asked: str='') -> tuple[str, str]:
         return layers_for(self).task_prompts.build_help_remind_prompt(persona_text=persona_text, title=title, hook=hook, asked=asked)

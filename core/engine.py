@@ -2941,8 +2941,11 @@ class VirtualWorldEngine:
     def _render_options(self, state: WorldState, package: EventPackage) -> list[str]:
         return subsystems_for(self).events_engine._render_options(state, package)
 
-    async def _ask_for_help(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, thread: dict[str, Any], package: EventPackage, decision: Decision) -> None:
-        return await subsystems_for(self).events_engine._ask_for_help(state, node, outcome, thread, package, decision)
+    async def _ask_for_help(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, thread: dict[str, Any], package: EventPackage, decision: Decision, *, defer_to_reply: bool=False) -> None:
+        return await subsystems_for(self).events_engine._ask_for_help(state, node, outcome, thread, package, decision, defer_to_reply=defer_to_reply)
+
+    async def _promote_queued_help_after_reply(self, state: WorldState, outcome: Any, session_id: str) -> None:
+        return await subsystems_for(self).events_engine._promote_queued_help_after_reply(state, outcome, session_id)
 
     async def _compose_help_lines(self, state: WorldState, package: EventPackage) -> list[str]:
         return await subsystems_for(self).events_engine._compose_help_lines(state, package)
@@ -2989,8 +2992,8 @@ class VirtualWorldEngine:
     def _photo_scene(self, thread: dict[str, Any]) -> str:
         return subsystems_for(self).events_engine._photo_scene(thread)
 
-    async def _maybe_photo_for_event(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, thread: dict[str, Any], package: EventPackage) -> None:
-        return await subsystems_for(self).events_engine._maybe_photo_for_event(state, node, outcome, thread, package)
+    async def _maybe_photo_for_event(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, thread: dict[str, Any], package: EventPackage, *, share_allowed: bool=True) -> None:
+        return await subsystems_for(self).events_engine._maybe_photo_for_event(state, node, outcome, thread, package, share_allowed=share_allowed)
 
     async def _settle_micro(self, state: WorldState, outcome: TickOutcome, thread: dict[str, Any], package: EventPackage) -> None:
         return await subsystems_for(self).events_engine._settle_micro(state, outcome, thread, package)
@@ -3052,8 +3055,8 @@ class VirtualWorldEngine:
     def _event_step_no(self, thread: dict[str, Any] | None) -> int:
         return subsystems_for(self).events_engine._event_step_no(thread)
 
-    def _event_share_allows(self, state: WorldState, *, tier: str, thread: dict[str, Any] | None=None, followup: str='', ask_for_help: bool=False) -> bool:
-        return subsystems_for(self).events_engine._event_share_allows(state, tier=tier, thread=thread, followup=followup, ask_for_help=ask_for_help)
+    def _event_share_allows(self, state: WorldState, *, tier: str, thread: dict[str, Any] | None=None, followup: str='', ask_for_help: bool=False, from_help_reply: bool=False) -> bool:
+        return subsystems_for(self).events_engine._event_share_allows(state, tier=tier, thread=thread, followup=followup, ask_for_help=ask_for_help, from_help_reply=from_help_reply)
 
     def _event_must_continue(self, thread: dict[str, Any] | None, *, tier: str) -> bool:
         return subsystems_for(self).events_engine._event_must_continue(thread, tier=tier)

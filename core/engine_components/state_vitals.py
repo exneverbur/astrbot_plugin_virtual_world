@@ -1886,7 +1886,7 @@ class StateVitalsSubsystem(EngineComponent):
         """这条线索是不是正等着群友拿主意。"""
 
         info = state.pending_help or {}
-        if str(info.get("state") or "") not in ("active", "idle"):
+        if str(info.get("state") or "") not in ("queued", "active", "idle"):
             return False
         return str(info.get("thread_id") or "") == str(thread.get("id") or "")
 
