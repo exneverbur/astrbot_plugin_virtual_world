@@ -921,6 +921,14 @@
   width: 72px;
 }
 
+.genre-presets {
+  margin: 4px 0 8px;
+}
+
+.genre-presets > .muted {
+  font-size: 12px;
+}
+
 .genre-list {
   display: flex;
   flex-direction: column;

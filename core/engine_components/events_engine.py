@@ -248,6 +248,13 @@ from ..consolidate_jobs import (
     window_aliases,
     window_chat_rows,
 )
+from ..memory_v2.trust_engine import (
+    annotate_suggestions_with_trust,
+    build_event_trust_block,
+    current_step_contributions,
+    settle_event_trust,
+    trust_roll_modifier,
+)
 from ..profile import ProfileStore
 from ..prompt import (
     CAPABILITY_INDEX_MAX_CHARS,
@@ -693,12 +700,13 @@ class EventsSubsystem(EngineComponent):
         if current:
             if str(current.get("type") or "") == "walk_to":
                 return "她正在走路"
-            label = str(current.get("desc") or "").strip()
-            definition = self.world.action_map().get(str(current.get("type") or ""))
-            name = label or (definition.name if definition is not None else "") or str(
-                current.get("type") or "手上的事"
-            )
-            return f"她正在「{name}」"
+            if not bool(getattr(config, "while_busy", True)):
+                label = str(current.get("desc") or "").strip()
+                definition = self.world.action_map().get(str(current.get("type") or ""))
+                name = label or (definition.name if definition is not None else "") or str(
+                    current.get("type") or "手上的事"
+                )
+                return f"她正在「{name}」"
         if manual:
             return ""
         # 自动掷骰：得在这个地方待够一段时间，才算"在这儿生活"
@@ -760,6 +768,15 @@ class EventsSubsystem(EngineComponent):
                 0.0, float(getattr(config, "big_per_hour", _EVENT_RATE_DEFAULTS["big_per_hour"]) or 0.0)
             ),
         }
+        micro_gap = max(0, int(getattr(config, "min_gap_minutes", 30) or 0))
+        micro_map = getattr(self, "_last_micro_event_at", None)
+        last_micro = (
+            float(micro_map.get(self.state_key(state.session_id), 0.0) or 0.0)
+            if isinstance(micro_map, dict)
+            else 0.0
+        )
+        if micro_gap > 0 and last_micro > 0 and (float(now) - last_micro) < micro_gap * 60:
+            base_rates["micro"] = 0.0
         rates = {
             tier: event_weight(tier_rate=rate, **factors) * dampen
             for tier, rate in base_rates.items()
@@ -1036,6 +1053,10 @@ class EventsSubsystem(EngineComponent):
         for thread in self._active_threads(state):
             if thread_status(thread) != THREAD_DORMANT:
                 continue
+            steps_limit, _minutes_limit = self._event_span_limits(thread_span(thread))
+            if steps_limit and len(list(thread.get("steps") or [])) >= steps_limit:
+                self._note_thread_closed(state, thread, now)
+                continue
             slept = float(now) - float(
                 thread.get("dormant_at") or thread.get("updated_at") or 0.0
             )
@@ -1052,29 +1073,28 @@ class EventsSubsystem(EngineComponent):
         return woken
 
     def _event_weight_factors(self, state: WorldState, now: float) -> dict[str, float]:
-        """掷骰前的系数：地点 × 她正在做的事 × 未兑现的伏笔 × 独占冲突。"""
+        """掷骰前的系数：地点（含户外结构加权） × 动作（含所有持续动作） × 独占冲突。"""
 
         node = self.world.node_map().get(str(getattr(state, "node_id", "") or ""))
         action = state.current_action or {}
-        pending = [
-            item
-            for item in live_threads(state.event_threads)
-            if str(item.get("pending_followup") or "").strip()
-        ]
-        age_hours = 0.0
-        for item in pending:
-            opened = float(item.get("opened_at") or 0.0)
-            if opened > 0:
-                age_hours = max(age_hours, (float(now) - opened) / 3600.0)
+        action_id = str(action.get("type") or "")
+        action_def = self.world.action_map().get(action_id) if action_id else None
+        is_outdoor = not self.world.is_home_zone(str(getattr(state, "node_id", "") or ""))
         exclusive_active = self._exclusive_thread(state) is not None
         return {
-            "place": place_factor(getattr(node, "name", ""), getattr(node, "id", "")),
+            "place": place_factor(
+                getattr(node, "name", ""),
+                getattr(node, "id", ""),
+                is_outdoor=is_outdoor,
+            ),
             "action": action_factor(
-                str(action.get("desc") or ""), str(action.get("type") or "")
+                str(action.get("desc") or ""),
+                action_id,
+                category=str(getattr(action_def, "category", "") or ""),
+                action_id=action_id,
             ),
-            "unresolved": unresolved_factor(
-                pending_followups=len(pending), promised_hours=age_hours
-            ),
+            # 已有未结事件时不应反过来暴增「开新事件」的频率（旧线索推进走 _continue_thread）
+            "unresolved": 1.0,
             "conflict": conflict_factor(exclusive_active=exclusive_active),
             "dampen": ambient_dampen_factor(exclusive_active=exclusive_active),
         }
@@ -1374,6 +1394,56 @@ class EventsSubsystem(EngineComponent):
             return False
         return (when - float(now)) > minutes * 60.0
 
+    async def _event_time_weather(self) -> tuple[str, str]:
+        """取事件生成所需的当前时段与天气文字（容错测试桩）。"""
+
+        time_str = ""
+        try:
+            ts = float(self._event_time())
+            tz = self._resolve_tz() if hasattr(self.world, "timezone") else None
+            dt = (
+                datetime.fromtimestamp(ts, tz=tz)
+                if tz is not None
+                else datetime.fromtimestamp(ts)
+            )
+            time_str = f"现在是：{clock_text(dt)}"
+        except Exception:  # noqa: BLE001 - 桩对象缺 clock/timezone 时不阻断生成
+            time_str = ""
+
+        weather_str = ""
+        try:
+            if (
+                hasattr(self, "weather_line")
+                and getattr(self.world, "weather", None) is not None
+            ):
+                weather_str = str(await self.weather_line() or "").strip()
+        except Exception:  # noqa: BLE001 - 天气接口不可用时不阻断事件生成
+            weather_str = ""
+        return time_str, weather_str
+
+    @staticmethod
+    def _event_retry_feedback(
+        issues: list[str],
+        candidate: EventPackage | None,
+        node: NodeDef | None,
+    ) -> str:
+        """把质检失败原因翻译成具体修改指令，喂给重生成这一轮。"""
+
+        if candidate is None:
+            return "- 上一稿未输出合法的单个 JSON 对象；这次请严格按模板只输出一个 JSON 对象，不要解释或 Markdown。"
+        here = str(getattr(node, "name", "") or "").strip() or "当前地点"
+        where = str(candidate.place_name or candidate.place or "").strip() or "别处"
+        mapping = {
+            "hook_too_short": "- hook 太短或太空洞，请写清具体的动作、物件或冲突画面（至少 8 字以上）。",
+            "hook_meta": "- title 或 hook 中出现了「选项/判定/概率/事件/系统/提示/骰子」等机制词，请改成纯生活化的故事描写。",
+            "place_mismatch": f"- 事件内容提到了与地点「{where}」不符的其他地名，请改回发生在「{here}」并保持 place_name 与内容一致。",
+            "no_link": f"- 上一稿把 place_name 设成了别处（{where}），但内容与当前动作或最近聊天无关；请优先改成在「{here}」就地发生，并把 place_name 写成「{here}」。",
+            "no_lead": "- 补全 lead：用一句话说明这件事是怎么来的，且不要与 hook 重复。",
+            "lead_repeats_hook": "- lead 不能复述 hook：lead 写前因（本来在做什么），hook 写这一刻发生了什么。",
+        }
+        lines = [mapping[code] for code in issues if code in mapping]
+        return "\n".join(lines)
+
     async def _generate_event_package(
         self,
         state: WorldState,
@@ -1387,8 +1457,8 @@ class EventsSubsystem(EngineComponent):
         """让打杂 / 生成器模型现编一件（提示词是裁剪过的，不带世界规则与动作表）。
 
         T15-S1：编的时候带上「她此刻在做什么」和最近几条对话摘要，并要求模型给出
-        ``stake``；出包后过一道质量闸，不过就重生成一次（**只一次**），再不过就用
-        最保守的中性描述——不静默丢掉这一轮。重生成次数记进 ``event_log``。
+        ``stake``；出包后过一道质量闸，不过就带修正提示重生成一次（**只一次**），
+        再不过就用最保守的中性描述——不静默丢掉这一轮。重生成次数记进 ``event_log``。
         """
 
         config = self.world.events
@@ -1400,36 +1470,54 @@ class EventsSubsystem(EngineComponent):
             chat_summary = str(self.chat_summary_for(state, state.session_id) or "").strip()
         except Exception:  # noqa: BLE001 - 摘要坏了不该挡住事件生成
             chat_summary = ""
-        system, prompt = self.prompts.build_event_package_prompt(
-            persona_brief=await self.event_persona_brief(state.session_id),
-            scene_line=self.prompts.scene_compact(node),
-            state_line=self._state_persona_line(state, node),
-            thread_digest=thread_digest(thread) if thread else "",
-            recent_titles=list(state.event_recent_titles or []),
-            red_lines=list(getattr(config, "red_lines", []) or []),
-            seed=seed,
-            tier=tier,
-            genre=self._sample_genre(genre) if genre else None,
-            genre_scale=str(getattr(config, "genre_scale", "") or ""),
-            recent_hooks=self._event_recent_hooks(state),
-            recent_memories=[
-                str(getattr(item, "content", "") or "")
-                for item in self.memory.recall(
-                    session_id=state.session_id,
-                    persona_id="",
-                    node_id=state.node_id,
-                    limit=4,
-                )
-            ],
-            chat_summary=chat_summary,
-            current_action=current_action,
-        )
+        time_line, weather_line = await self._event_time_weather()
+        pronoun = pronounce_for(getattr(self.world, "gender", "female"))
+        persona_brief = await self.event_persona_brief(state.session_id)
+        scene_line = self.prompts.scene_compact(node)
+        state_line = self._state_persona_line(state, node)
+        digest = thread_digest(thread) if thread else ""
+        recent_titles = list(state.event_recent_titles or [])
+        red_lines = list(getattr(config, "red_lines", []) or [])
+        sampled_genre = self._sample_genre(genre) if genre else None
+        genre_scale = str(getattr(config, "genre_scale", "") or "")
+        recent_hooks = self._event_recent_hooks(state)
+        recent_memories = [
+            str(getattr(item, "content", "") or "")
+            for item in self.memory.recall(
+                session_id=state.session_id,
+                persona_id="",
+                node_id=state.node_id,
+                limit=4,
+            )
+        ]
+
         attempts = 0
         package: EventPackage | None = None
         issues: list[str] = []
         regenerated = False
+        retry_feedback = ""
         while attempts < 2:
             attempts += 1
+            system, prompt = self.prompts.build_event_package_prompt(
+                persona_brief=persona_brief,
+                scene_line=scene_line,
+                state_line=state_line,
+                thread_digest=digest,
+                recent_titles=recent_titles,
+                red_lines=red_lines,
+                seed=seed,
+                tier=tier,
+                genre=sampled_genre,
+                genre_scale=genre_scale,
+                recent_hooks=recent_hooks,
+                recent_memories=recent_memories,
+                chat_summary=chat_summary,
+                current_action=current_action,
+                time_line=time_line,
+                weather_line=weather_line,
+                retry_feedback=retry_feedback,
+                pronoun=pronoun,
+            )
             try:
                 reply = await self._ask_creator(state.session_id, system, prompt)
             except Exception as exc:
@@ -1437,7 +1525,8 @@ class EventsSubsystem(EngineComponent):
                 reply = ""
             candidate = parse_event_package(reply or "", source="user" if seed else "llm")
             if candidate is None:
-                # 解析不出东西：可能是模型抽风，留一次重试机会
+                # 解析不出东西：可能是模型抽风，带提示留一次重试机会
+                retry_feedback = self._event_retry_feedback([], None, node)
                 continue
             candidate.tier = tier
             package = candidate
@@ -1452,6 +1541,7 @@ class EventsSubsystem(EngineComponent):
                 break
             if attempts == 1:
                 regenerated = True
+                retry_feedback = self._event_retry_feedback(issues, candidate, node)
                 continue
             # 第二次还不过闸：不丢这一轮，留一件最保守、但至少中性的事
             package = self._conservative_event_package(candidate, state, node)
@@ -1554,7 +1644,8 @@ class EventsSubsystem(EngineComponent):
             return scene
         _key, place_name = self._event_place(package, state)
         where = str(place_name or getattr(node, "name", "") or "").strip() or "手边"
-        package.lead = f"她本来在{where}待着，手边的事还没做完"
+        p = pronounce_for(getattr(self.world, "gender", "female"))
+        package.lead = f"{p}本来在{where}待着，手边的事还没做完"
         return package.lead
 
     @staticmethod
@@ -1642,7 +1733,12 @@ class EventsSubsystem(EngineComponent):
 
         _key, place_name = self._event_place(package, state)
         where = str(place_name or getattr(node, "name", "") or "").strip() or "手边"
-        package.hook = EVENT_NEUTRAL_HOOK.format(where=where)
+        p = pronounce_for(getattr(self.world, "gender", "female"))
+        package.hook = (
+            EVENT_NEUTRAL_HOOK.format(where=where)
+            if p == "她"
+            else f"{where}这边有点小动静，{p}停下来看了看"
+        )
         if not str(package.title or "").strip():
             package.title = f"{where}的一点小动静"
         return package
@@ -1791,8 +1887,15 @@ class EventsSubsystem(EngineComponent):
             package.place_name = place_name
             thread = new_thread(package, now=self._event_time(), scope=SCOPE_SESSION)
             state.event_threads = [*list(state.event_threads or []), thread][-6:]
-            # 记下"这件事是什么时候开始的"：下一件要等 min_gap_minutes
-            state.last_event_started_at = self._event_time()
+            # 微事件走独立静默冷却，不再占用 small/big 的 min_gap_minutes 间隔
+            if package.tier == TIER_MICRO:
+                micro_map = getattr(self, "_last_micro_event_at", None)
+                if not isinstance(micro_map, dict):
+                    micro_map = {}
+                    self._last_micro_event_at = micro_map
+                micro_map[self.state_key(state.session_id)] = self._event_time()
+            else:
+                state.last_event_started_at = self._event_time()
             # 刚生成出来的包先算"验证过"：能不能做、要不要人帮忙由代码判（阶段 E2）
             self._advance_thread_phase(thread, PHASE_VALIDATED, now=self._event_time())
         else:
@@ -1924,6 +2027,15 @@ class EventsSubsystem(EngineComponent):
         # 「先去做点什么」那一轮的预算：她可以连着查几次，查完就得拿主意
         rounds_left = self._event_action_budget(state, thread)
         decision = default_decision(package)
+        step_contribs = current_step_contributions(thread, step=self._event_step_no(thread))
+        trust_block = build_event_trust_block(self.profiles, state.session_id)
+        sugg_text = (
+            annotate_suggestions_with_trust(
+                self.profiles, state.session_id, step_contribs, suggestions.prompt_block()
+            )
+            if suggestions is not None
+            else ""
+        )
         while True:
             allow_act = bool(action_lines) and rounds_left > 0 and not second_round
             system, prompt = self.prompts.build_event_decision_prompt(
@@ -1933,7 +2045,7 @@ class EventsSubsystem(EngineComponent):
                 options=options,
                 state_line=self._state_persona_line(state, node),
                 ability_line=self.abilities_line(state),
-                suggestions=suggestions.prompt_block() if suggestions is not None else "",
+                suggestions=sugg_text,
                 second_round=second_round,
                 scene_note=scene_note,
                 action_lines=action_lines if allow_act else "",
@@ -1943,6 +2055,7 @@ class EventsSubsystem(EngineComponent):
                 stake=self._event_stake_of(package),
                 tier=str(getattr(package, "tier", "") or ""),
                 failures=self._event_failure_lines(state),
+                trust_block=trust_block,
             )
             reply = await self._ask_llm(state.session_id, system, prompt)
             outcome.llm_calls += 1
@@ -2147,6 +2260,7 @@ class EventsSubsystem(EngineComponent):
                 recent_chat=(
                     self.chat_window(state) if self.conversation_active(state) else None
                 ),
+                trust_block=build_event_trust_block(self.profiles, state.session_id),
             )
         except Exception:
             return fallback
@@ -2270,6 +2384,10 @@ class EventsSubsystem(EngineComponent):
                     for step in list(thread.get("steps") or [])
                 ),
             )
+            step_contribs = current_step_contributions(thread, step=self._event_step_no(thread))
+            trust_mod = trust_roll_modifier(self.profiles, state.session_id, step_contribs)
+            if trust_mod is not None:
+                modifiers.append(trust_mod)
             check = _engine_override('roll_check', roll_check)(
                 ability=ability,
                 ability_value=ability_value,
@@ -2402,15 +2520,8 @@ class EventsSubsystem(EngineComponent):
             max_minutes=minutes_limit,
             span=span,
         )
-        if exhausted and span == SPAN_DAYS:
-            # 跨天的事按步数 / 剧情收尾；真到 30 天也只是"走到 dormant"，
-            # 硬关由 _continue_thread 的 dormant 分支负责（不在这里硬删）。
-            self._log(
-                "debug",
-                f"跨天线索到了上限（{steps_limit} 步 / {minutes_limit:.0f} 分钟），准备挂起",
-            )
-        exhausted_days = bool(exhausted and span == SPAN_DAYS)
-        if exhausted and not exhausted_days:
+        if exhausted:
+            # 所有跨度（含 days 走到 40 步 / 30 天天花板）到顶后强制收尾，防止休眠-唤醒无限占坑
             followup = ""
         elif not followup and self._event_must_continue(thread, tier=package.tier):
             # 大事件不许一步收尾：模型忘了留伏笔时由代码补一步，
@@ -2477,24 +2588,26 @@ class EventsSubsystem(EngineComponent):
             thread["line"] = (f"{old}；{line}" if old else line)[:220]
         # 事实提交（阶段 E2）：这一幕的结果从这一刻起不可改写
         self._advance_thread_phase(thread, PHASE_OUTCOME_COMMITTED, now=now)
+        trust_changes = settle_event_trust(
+            self.profiles,
+            session_id=state.session_id,
+            thread=thread,
+            package=package,
+            check=check,
+            now=now,
+        )
+        if trust_changes:
+            await self._log_event(
+                state,
+                "event_trust",
+                {"title": package.title, "tier": check.label, "changes": trust_changes},
+                outcome=outcome,
+            )
         self._advance_thread_phase(
             thread,
             PHASE_FOLLOWUP_READY if followup else PHASE_CLOSED,
             now=now,
         )
-        if exhausted_days and followup:
-            # 跨天的事到了天花板也不硬关：挂成 dormant，等叫醒再接着演（T15-S2）
-            thread["status"] = THREAD_DORMANT
-            thread["dormant_at"] = float(now)
-            thread["next_step_at"] = 0.0
-            thread["updated_at"] = float(now)
-            await self._log_event(
-                state,
-                "event_dormant",
-                {"title": package.title, "stage": "ceiling", "span": span},
-                outcome=outcome,
-            )
-            self._log("debug", f"跨天线索到了上限，先挂起：{package.title}")
 
         # 结果已经进线索了，现在才让她说话（阶段 E1：发言跟着已提交的事实走，
         # 不再是"预先写两版台词、按结果挑一版"）。
@@ -3031,6 +3144,7 @@ class EventsSubsystem(EngineComponent):
             next_step_hint=str((thread or {}).get("pending_followup") or ""),
             fail_menu=list(getattr(config, "fail_result_menu", []) or []),
             must_continue=self._event_must_continue(thread, tier=package.tier),
+            pronoun=pronounce_for(getattr(self.world, "gender", "female")),
         )
         raw = None
         if bool(getattr(config, "enabled", True)):
@@ -3849,6 +3963,7 @@ class EventsSubsystem(EngineComponent):
             her_plan=decision.desc or "",
             messages=messages,
             red_lines=list(getattr(config, "red_lines", []) or []),
+            pronoun=pronounce_for(getattr(self.world, "gender", "female")),
         )
         raw = await self._ask_judge(state.session_id, system, prompt)
         self._count_tool_param(state)

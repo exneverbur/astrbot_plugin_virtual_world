@@ -1644,8 +1644,8 @@ class EventConfig(Permissive):
         default_factory=lambda: [
             {
                 "name": "日常小事",
-                "weight": 15,
-                "weights": {"micro": 45, "small": 15, "big": 0},
+                "weight": 8,
+                "weights": {"micro": 45, "small": 8, "big": 0},
                 "examples": (
                     "她的{某样东西}被{别人}顺手拿走/弄坏了|她去做{一件小事}，卡在{某个具体的坎}上|"
                     "她买回来/收下的东西跟想的不一样|{某个常用的东西}突然不好使了，偏她急着用|"
@@ -1670,8 +1670,8 @@ class EventConfig(Permissive):
             },
             {
                 "name": "好奇与发现",
-                "weight": 15,
-                "weights": {"micro": 5, "small": 15, "big": 5},
+                "weight": 10,
+                "weights": {"micro": 5, "small": 10, "big": 5},
                 "examples": (
                     "她在{某个角落}翻到{一样东西}，不知道是谁的|她听见{某个人}在说一件让她在意的事|"
                     "她发现{某个日常的东西}有点不对劲|她看到一张写着{几个字}的纸条/消息|"
@@ -1683,8 +1683,8 @@ class EventConfig(Permissive):
             },
             {
                 "name": "游戏与想象",
-                "weight": 5,
-                "weights": {"micro": 5, "small": 5, "big": 0},
+                "weight": 3,
+                "weights": {"micro": 5, "small": 3, "big": 0},
                 "examples": (
                     "她打{一个关卡}卡在同一个地方|她追{一部剧/一本小说}追到停不下来|"
                     "她脑补{一段剧情}，越补越真|她在{游戏里}被人摆了一道"
@@ -1695,8 +1695,8 @@ class EventConfig(Permissive):
             },
             {
                 "name": "人际",
-                "weight": 30,
-                "weights": {"micro": 10, "small": 30, "big": 15},
+                "weight": 22,
+                "weights": {"micro": 10, "small": 22, "big": 15},
                 "examples": (
                     "她被{某个人}当成{免费劳力/传话筒}|{某人}当众说了句让她下不来台的话|"
                     "她被人放了鸽子|有人跟她套近乎，她拿不准对方想要什么|"
@@ -1708,8 +1708,8 @@ class EventConfig(Permissive):
             },
             {
                 "name": "意外与麻烦",
-                "weight": 20,
-                "weights": {"micro": 10, "small": 20, "big": 25},
+                "weight": 22,
+                "weights": {"micro": 10, "small": 22, "big": 25},
                 "examples": (
                     "她出门没带伞，被雨堵在半路|她{一样要紧的东西}丢了/落在别处|"
                     "她把{别人的东西}弄坏了，得赔|她走错路，越走越偏|"
@@ -1721,8 +1721,8 @@ class EventConfig(Permissive):
             },
             {
                 "name": "外面的事",
-                "weight": 10,
-                "weights": {"micro": 0, "small": 10, "big": 10},
+                "weight": 8,
+                "weights": {"micro": 0, "small": 8, "big": 5},
                 "examples": (
                     "她排队排到一半发现排错了|她在陌生地方找不到回去的路|她坐车坐过站|"
                     "她逛到一家没见过的店|她在外面被人问路/搭话"
@@ -1733,8 +1733,8 @@ class EventConfig(Permissive):
             },
             {
                 "name": "危险与冲突",
-                "weight": 0,
-                "weights": {"micro": 0, "small": 0, "big": 20},
+                "weight": 10,
+                "weights": {"micro": 0, "small": 10, "big": 22},
                 "examples": (
                     "她在{地点}被{陌生人}一路跟着|她和{某人}从拌嘴升级到推搡|"
                     "她发现有人在翻她的东西|她走夜路，{交通工具}半路出了状况|"
@@ -1746,8 +1746,8 @@ class EventConfig(Permissive):
             },
             {
                 "name": "机会与得失",
-                "weight": 0,
-                "weights": {"micro": 0, "small": 0, "big": 15},
+                "weight": 7,
+                "weights": {"micro": 0, "small": 7, "big": 16},
                 "examples": (
                     "有人给她一个来钱的路子，但要先垫{一笔钱}|她捡到/被托付{一样值钱的东西}，失主在找|"
                     "她被许诺一个位置，代价是要{得罪某人}|她撞见{一桩买卖}的门道，掺一脚就得担风险|"
@@ -1759,8 +1759,8 @@ class EventConfig(Permissive):
             },
             {
                 "name": "旧账与人情",
-                "weight": 0,
-                "weights": {"micro": 0, "small": 0, "big": 10},
+                "weight": 5,
+                "weights": {"micro": 0, "small": 5, "big": 12},
                 "examples": (
                     "{以前欠过她的人}突然来找她，开口就要{一件难办的事}|她以前做过的一件事被人当众提起|"
                     "她不得不去还{一笔旧人情}|{旧相识}带着{一个旧承诺}回来找她|"
@@ -2212,6 +2212,9 @@ class ProfileConfig(Permissive):
 
     digest_limit: int = 5
     """提示词里最多给几个"其他人"的缩略版画像。"""
+
+    trust_enabled: bool = True
+    """是否启用基于随机事件互动结果的信赖值系统（0 额外 LLM 成本；关闭则不结算也不注入提示词）。"""
 
     recall_daily_max: int = 5
     """回想回访：每天最多因此主动找人几次。"""
@@ -2914,6 +2917,9 @@ class ConsolidationConfig(Permissive):
 
     keep_jobs: int = 40
     """每个会话最多留几条作业记录（给网页看进度，太久的不留）。"""
+
+    two_pass_enabled: bool = True
+    """夜间整理固定启用两段式分离（Pass 1 记忆整理 + Pass 2 纯用户发言画像整修）。"""
 
 
 class DreamConfig(Permissive):
@@ -3726,6 +3732,9 @@ class WorldConfig(Permissive):
 
     remote_action_travel: bool = True
     """允许她「想去别处做某事」：她自己没写移动时，插件替她走过去再执行。"""
+
+    skills_in_chat_enabled: bool = False
+    """是否在日常闲聊回复中注入内置运维 vw_skills（默认关，仅 Agent 执行器可见）。"""
 
     echo_types: list[str] = Field(default_factory=list)
     """调试用：这些类型的事件也作为群消息发出来（空列表 = 关闭）。

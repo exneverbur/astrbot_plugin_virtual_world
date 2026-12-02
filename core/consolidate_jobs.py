@@ -83,6 +83,7 @@ RETRY_CAP_SECONDS = 3600.0
 MAX_MEMORIES = 12
 MAX_MERGES = 6
 MAX_FACTS = 8
+MAX_RETIRE_FACTS = 16
 MAX_BONDS = 4
 MAX_DIGESTS = 8
 MAX_AFFINITY = 6
@@ -393,6 +394,8 @@ def plan_window(
     from_seq: int = 0,
     to_seq: int = 0,
     limit: int = MAX_WINDOW,
+    scope_id: str = "",
+    allowed_sessions: Iterable[str] | None = None,
 ) -> WindowPlan:
     """把"从 ``from_seq`` 之后到 ``to_seq``"的一批事件裁成一次作业的量。
 
@@ -405,7 +408,20 @@ def plan_window(
         size = max(1, int(limit))
     except (TypeError, ValueError):
         size = MAX_WINDOW
-    selected = [dict(row) for row in (rows or [])][:size]
+    scope = str(scope_id or "").strip()
+    allowed_sids = {
+        str(item or "").strip() for item in (allowed_sessions or ()) if str(item or "").strip()
+    }
+    filtered: list[dict[str, Any]] = []
+    for row in rows or []:
+        item = dict(row)
+        if scope or allowed_sids:
+            row_scope = str(item.get("scope_id") or "").strip()
+            row_sid = str(item.get("origin_session_id") or "").strip()
+            if not ((scope and row_scope == scope) or (allowed_sids and row_sid in allowed_sids)):
+                continue
+        filtered.append(item)
+    selected = filtered[:size]
     seqs = [_int(row.get("seq"), 0) for row in selected if _int(row.get("seq"), 0) > 0]
     frozen = _int(to_seq, 0)
     next_seq = max(seqs) if seqs else max(_int(from_seq, 0), frozen)
@@ -440,7 +456,18 @@ def source_event_to_chat_row(event: Mapping[str, Any] | None) -> dict[str, Any] 
         name = _text(payload.get(key), 40)
         if name:
             break
-    is_self = bool(payload.get("is_self")) or sender in SELF_IDS
+    event_kind = str(
+        event.get("event_kind") or payload.get("event_kind") or ""
+    ).strip().lower()
+    reality_kind = str(
+        event.get("reality_kind") or payload.get("reality_kind") or ""
+    ).strip().lower()
+    is_self = (
+        bool(payload.get("is_self"))
+        or (sender.lower() in SELF_IDS)
+        or (event_kind in ("activity", "action", "self", "system", "dream"))
+        or (reality_kind == "generated" and not sender)
+    )
     origin = str(event.get("origin_session_id") or event.get("scope_id") or "").strip()
     message_id = str(event.get("event_id") or "").strip()
     if not text and not message_id:
@@ -852,10 +879,26 @@ def _evidence_text(value: Any) -> str:
     return _text(value, TEXT_LIMIT)
 
 
+def _speaker_allowed(speaker_id: str | None, required_user_id: str) -> bool:
+    """核对说话人归属：Bot 自身发言/动作与跨用户原话均不得张冠李戴。"""
+
+    req = str(required_user_id or "").strip()
+    if not req or speaker_id is None:
+        return True
+    spk = str(speaker_id).strip()
+    if spk == "__self__" or spk.lower() in SELF_IDS:
+        return False
+    if spk and spk != req:
+        return False
+    return True
+
+
 def _match_source(
     raw_ids: Any,
     evidence: str,
-    material: list[tuple[str, str, float]],
+    material: list[Any],
+    *,
+    required_user_id: str = "",
 ) -> tuple[list[str], float]:
     """证据落在哪条来源事件上：先信模型给的 id（必须在窗口内），再**照原话核对**。
 
@@ -863,24 +906,31 @@ def _match_source(
     这时候宁可丢掉这条事实，也不写一条不知道从哪来的记录。
     """
 
-    allowed = {event_id for event_id, _text_body, _at in material if event_id}
+    normalized: list[tuple[str, str, float, str | None]] = []
+    for row in material:
+        if len(row) >= 4:
+            normalized.append((row[0], row[1], row[2], row[3]))
+        elif len(row) >= 3:
+            normalized.append((row[0], row[1], row[2], None))
+    by_id = {event_id: (body, at, spk) for event_id, body, at, spk in normalized if event_id}
     hits: list[str] = []
     stamps: list[float] = []
     for item in _as_list(raw_ids):
         event_id = str(item or "").strip()
-        if event_id and event_id in allowed and event_id not in hits:
+        if event_id and event_id in by_id and event_id not in hits:
+            _body, at, spk = by_id[event_id]
+            if not _speaker_allowed(spk, required_user_id):
+                continue
             hits.append(event_id)
-            for known_id, _body, at in material:
-                if known_id == event_id and at:
-                    stamps.append(at)
-                    break
+            if at:
+                stamps.append(at)
     if hits:
         return hits, (max(stamps) if stamps else 0.0)
     quote = _evidence_text(evidence)
     if not quote:
         return [], 0.0
-    for event_id, body, at in material:
-        if not body:
+    for event_id, body, at, spk in normalized:
+        if not body or not _speaker_allowed(spk, required_user_id):
             continue
         if quote in body or (len(quote) >= 4 and quote[:12] in body):
             return ([event_id] if event_id else []), at
@@ -924,6 +974,7 @@ def validate_proposal(
         "memories",
         "merge",
         "facts",
+        "retire_facts",
         "relations",
         "digests",
         "affinity",
@@ -1020,7 +1071,9 @@ def validate_proposal(
             result.skipped.append("事实缺内容")
             continue
         evidence = _evidence_text(item.get("evidence"))
-        hits, hit_at = _match_source(item.get("source_event_ids"), evidence, rows)
+        hits, hit_at = _match_source(
+            item.get("source_event_ids"), evidence, rows, required_user_id=uid
+        )
         if not evidence or not hits:
             result.skipped.append("事实没有可核对的来源")
             continue
@@ -1050,6 +1103,31 @@ def validate_proposal(
     if facts:
         result.payload["facts"] = facts
 
+    # --- 完结旧事实退场 ---
+    retire_facts: list[dict[str, Any]] = []
+    seen_retire: set[int] = set()
+    for item in _rows(payload.get("retire_facts")):
+        if len(retire_facts) >= MAX_RETIRE_FACTS:
+            result.skipped.append("退场事实条数超过上限")
+            break
+        uid = _resolve_id(item.get("user_id") or item.get("uid") or item.get("who"), ids, aliases)
+        if not uid:
+            result.skipped.append("退场事实里的人这轮没出现过")
+            continue
+        fid = _int(item.get("fact_id") or item.get("id"))
+        if fid <= 0 or fid in seen_retire:
+            continue
+        seen_retire.add(fid)
+        retire_facts.append(
+            {
+                "fact_id": fid,
+                "user_id": uid,
+                "reason": _text(item.get("reason") or item.get("why"), 80),
+            }
+        )
+    if retire_facts:
+        result.payload["retire_facts"] = retire_facts
+
     # --- 关系 ---
     relations: list[dict[str, Any]] = []
     for item in _rows(payload.get("relations")):
@@ -1062,14 +1140,22 @@ def validate_proposal(
             continue
         bond = _text(item.get("type") or item.get("bond"), 24)
         evidence = _evidence_text(item.get("evidence"))
-        hits, _hit_at = _match_source(item.get("source_event_ids"), evidence, rows)
+        hits, _hit_at = _match_source(
+            item.get("source_event_ids"), evidence, rows, required_user_id=uid
+        )
         if not bond or not evidence or not hits:
             result.skipped.append("关系没有可核对的来源")
             continue
+        raw_asserted = _text(item.get("asserted_by"), 24)
+        if raw_asserted in ("他自称", "他自己说的", "user", "自称"):
+            asserted_by = "他自称"
+        else:
+            asserted_by = "她的判断"
         relations.append(
             {
                 "user_id": uid,
                 "type": bond,
+                "asserted_by": asserted_by,
                 "evidence": evidence,
                 "source_event_ids": hits,
                 "confidence": _clamp(item.get("confidence"), 0.0, 1.0, 0.6),
@@ -1242,29 +1328,39 @@ def validate_proposal(
     return result
 
 
-def _material_rows(material: Iterable[Any]) -> list[tuple[str, str, float]]:
-    """素材归一成 ``(event_id, 原文, 发生时刻)`` 三元组，供证据核对用。"""
+def _material_rows(material: Iterable[Any]) -> list[tuple[str, str, float, str | None]]:
+    """素材归一成 ``(event_id, 原文, 发生时刻, speaker_id)`` 四元组，供证据与说话人核对用。"""
 
-    rows: list[tuple[str, str, float]] = []
+    rows: list[tuple[str, str, float, str | None]] = []
     for item in material or []:
         if isinstance(item, Mapping):
             event = source_event_to_chat_row(item)
             if event is None:
                 continue
+            speaker_id = (
+                "__self__"
+                if event.get("is_self")
+                else clean_user_id(event.get("user_id") or "")
+            )
             rows.append(
                 (
                     str(event.get("source_event_id") or ""),
                     str(event.get("text") or ""),
                     _float(event.get("at"), 0.0),
+                    speaker_id,
                 )
             )
             continue
         if isinstance(item, (list, tuple)) and len(item) >= 2:
+            speaker = (
+                str(item[3] or "").strip() if len(item) > 3 and item[3] is not None else None
+            )
             rows.append(
                 (
                     str(item[0] or ""),
                     _text(item[1]),
                     _float(item[2] if len(item) > 2 else 0.0, 0.0),
+                    speaker,
                 )
             )
     return rows

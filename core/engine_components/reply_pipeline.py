@@ -1864,29 +1864,18 @@ class ReplySubsystem(EngineComponent):
                     if steer_lead_text:
                         extra_notes = [*(extra_notes or []), steer_lead_text]
                 memory_limit = int(self.world.limits.max_think_memory or 8)
-                memories = self.memory.recall(
+                memories, _mem_block = await self.recall_memories_for_reply(
                     session_id=state.session_id,
                     persona_id=ctx.persona_id,
                     node_id=state.node_id,
                     focus_user=ctx.user_id,
-                    # 语义通道开着就多取几倍候选（见 _memory_semantic_pool），
-                    # 关着时这里等于原来的 limit，行为不变。
-                    limit=self._memory_semantic_pool(memory_limit),
-                    # 主回复不该背着一串「在这里发呆」的流水账：动作场景不进主回复的
-                    # 召回（自主 tick 那条路径照旧看得见，见 _autonomous_system_prompt）
+                    query=str(getattr(ctx, "text", "") or ""),
+                    limit=memory_limit,
                     exclude_action_scenes=True,
-                    # 「我明天要去体检」翻车的另一半：被同主题新说法覆盖掉的旧条目
-                    # （status='superseded'）默认不进召回，否则"要去"和"已完成"同时
-                    # 出现，她就把两件事混着说。只有这一句在问"以前/从前"时才带上，
-                    # 渲染时会加「（旧说法）」前缀（见 RecalledMemory.render）。
                     include_superseded=memory_supersede.wants_history(
                         str(getattr(ctx, "text", "") or "")
                     ),
                 )
-                if self._memory_semantic_ready():
-                    memories = await self._semantic_memory_rerank(
-                        memories, query=str(getattr(ctx, "text", "") or ""), limit=memory_limit
-                    )
                 # 「你查过的事」（用户：「查了某个梗什么意思……聊天记录刷掉她就不记得」）：
                 # 用这一句用户消息去认，命中了才附加那一段（没命中它整段不存在）。
                 knowledge_note = await self._knowledge_note(ctx.text, state)
@@ -1936,6 +1925,11 @@ class ReplySubsystem(EngineComponent):
                 )
                 # 配额用尽的动作：这一轮既不列进提示词，也不接受模型写它
                 blocked_actions = self._hidden_actions(state, ctx.session_id)
+                reply_notes = await self.runtime_notes(
+                    state.session_id, situation=ctx.text, path="reply"
+                )
+                if not bool(getattr(self.world, "skills_in_chat_enabled", False)):
+                    reply_notes["skills_block"] = ""
                 system_prompt = self.prompts.build_autonomous_system_prompt(
                     persona_text=persona_text,
                     state=state,
@@ -1985,10 +1979,7 @@ class ReplySubsystem(EngineComponent):
                     # 话题层：这一轮允许拐走（有候选、没过冷却/上限）才给 topic 字段
                     topic=bool(steer_gate is not None and steer_gate.allowed),
                     cold_split=self._cold_split_active(),
-                    # 回话这一路有"对方说了什么"：拿它挑 skill
-                    **await self.runtime_notes(
-                        state.session_id, situation=ctx.text, path="reply"
-                    ),
+                    **reply_notes,
                 )
                 # 立刻取走（后面还要 await 预选表情包等）：这一轮真正该用的现场
                 reply_scene = str(getattr(self.prompts, "last_runtime_block", "") or "")

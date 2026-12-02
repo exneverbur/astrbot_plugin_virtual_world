@@ -245,6 +245,11 @@ HINT_BIAS_ENERGY = 0.12
 HINT_BIAS_COMPOSURE = 0.10
 
 
+NARROW_MARGIN = -0.10
+NATURAL_GREAT_ROLL = 0.03
+NATURAL_FAIL_ROLL = 0.97
+
+
 def tier_for(margin: float) -> str:
     """按"掷骰值和目标值的差"分四档。"""
 
@@ -253,7 +258,7 @@ def tier_for(margin: float) -> str:
         return TIER_GREAT
     if value >= 0.0:
         return TIER_SUCCESS
-    if value >= -0.15:
+    if value >= NARROW_MARGIN:
         return TIER_NARROW
     return TIER_FAIL
 
@@ -315,6 +320,12 @@ def roll_check(
     dice = float(roll()) if callable(roll) else 0.5
     dice = max(0.0, min(1.0, dice))
     margin = probability - dice
+    if dice <= NATURAL_GREAT_ROLL:
+        tier = TIER_GREAT
+    elif dice >= NATURAL_FAIL_ROLL:
+        tier = TIER_FAIL
+    else:
+        tier = tier_for(margin)
     return CheckResult(
         ability=str(ability),
         ability_value=float(ability_value),
@@ -323,7 +334,7 @@ def roll_check(
         probability=round(probability, 4),
         roll=round(dice, 4),
         margin=round(margin, 4),
-        tier=tier_for(margin),
+        tier=tier,
     )
 
 
@@ -1043,11 +1054,24 @@ _EVENT_JSON_KEYS = frozenset(
         "source",
         "kind",
         "title",
+        "scene",
+        "lead",
         "place",
+        "place_name",
         "node",
+        "hook",
+        "stake",
+        "stake_kind",
+        "tier",
+        "mode",
+        "span",
+        "exclusivity",
+        "exclusive",
+        "critical",
         "options",
         "option",
         "desc",
+        "risk",
         "action",
         "ask_help",
         "help",
@@ -1056,7 +1080,11 @@ _EVENT_JSON_KEYS = frozenset(
         "no_check",
         "pick",
         "choice",
-        # 抉择 / 结算
+        "followup",
+        "outcome",
+        "effects",
+        "memory",
+        # 抉择 / 结算 / 分拣
         "phase",
         "reason",
         "send_to",
@@ -1069,12 +1097,20 @@ _EVENT_JSON_KEYS = frozenset(
         "target",
         "target_node",
         "duration",
-        # 收尾台词（``lines`` 里至少要有 ``text``）
+        "ability_delta",
+        "state_delta",
+        "new_method",
+        "related",
+        "irrelevant",
+        "from",
+        "point",
+        # 收尾台词 / 自我圆场（``lines`` 里至少要有 ``text``）
         "say",
         "plan",
         "success",
         "fail",
         "lines",
+        "line",
         "text",
         "delay",
     }
@@ -2121,31 +2157,58 @@ ACTION_WEIGHTS = {
     "通勤": 2.0,
 }
 
+OUTDOOR_PLACE_WEIGHT = 1.6
+ACTIVE_CONTINUOUS_ACTION_WEIGHT = 1.5
+PASSIVE_ACTION_IDS = frozenset({"stare", "rest", "idle"})
+SLEEP_ACTION_IDS = frozenset({"sleep", "nap"})
 
-def place_factor(*labels: Any) -> float:
-    """地点系数：在厨房 / 浴室容易出事，街道和其它地方维持 1。"""
 
+def place_factor(*labels: Any, is_outdoor: bool | None = None) -> float:
+    """地点系数：在厨房 / 浴室容易出事，户外（非家区域）结构性加权 1.6。"""
+
+    base = 1.0
     for label in labels:
         text = str(label or "").strip()
         if not text:
             continue
         for key, value in PLACE_WEIGHTS.items():
             if key in text:
-                return float(value)
-    return 1.0
+                base = float(value)
+                break
+        if base != 1.0:
+            break
+    if is_outdoor is True:
+        return max(base, OUTDOOR_PLACE_WEIGHT)
+    return base
 
 
-def action_factor(*labels: Any) -> float:
-    """她正在做的事的系数：做饭 / 洗澡最容易被打断，睡觉时基本别出事。"""
+def action_factor(
+    *labels: Any,
+    category: str = "",
+    action_id: str = "",
+) -> float:
+    """正在做的事的系数：睡觉压低、做饭/洗澡抬高；所有活跃持续动作（含用户自定义）默认 1.5。"""
 
+    aid = str(action_id or "").strip().lower()
+    cat = str(category or "").strip().lower()
+    if aid in SLEEP_ACTION_IDS:
+        return 0.3
+    if aid in PASSIVE_ACTION_IDS:
+        return 1.0
+    base = 1.0
     for label in labels:
         text = str(label or "").strip()
         if not text:
             continue
         for key, value in ACTION_WEIGHTS.items():
             if key in text:
-                return float(value)
-    return 1.0
+                base = float(value)
+                break
+        if base != 1.0:
+            break
+    if cat == "continuous" and base == 1.0:
+        return ACTIVE_CONTINUOUS_ACTION_WEIGHT
+    return base
 
 
 def unresolved_factor(

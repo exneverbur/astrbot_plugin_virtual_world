@@ -113,6 +113,20 @@ OLD_EVENT_GENRES: tuple[tuple[str, float, str], ...] = (
     ("外面的事", 2, "逛街、坐车、排队、去陌生地方"),
 )
 
+#: v3.2.0 版本的十类题材权重：未手改过题材表的老用户进编辑器会弹窗提示升级。
+PREV_EVENT_GENRE_WEIGHTS_V320: tuple[tuple[str, float, dict[str, float]], ...] = (
+    ("日常小事", 15, {"micro": 45, "small": 15, "big": 0}),
+    ("情绪与身体", 5, {"micro": 25, "small": 5, "big": 0}),
+    ("好奇与发现", 15, {"micro": 5, "small": 15, "big": 5}),
+    ("游戏与想象", 5, {"micro": 5, "small": 5, "big": 0}),
+    ("人际", 30, {"micro": 10, "small": 30, "big": 15}),
+    ("意外与麻烦", 20, {"micro": 10, "small": 20, "big": 25}),
+    ("外面的事", 10, {"micro": 0, "small": 10, "big": 10}),
+    ("危险与冲突", 0, {"micro": 0, "small": 0, "big": 20}),
+    ("机会与得失", 0, {"micro": 0, "small": 0, "big": 15}),
+    ("旧账与人情", 0, {"micro": 0, "small": 0, "big": 10}),
+)
+
 KIND_UPGRADE = "upgrade"
 KIND_CONFLICT = "conflict"
 KIND_GROUP = "group"
@@ -549,6 +563,31 @@ def _old_genres(raw: dict[str, Any]) -> list[dict[str, Any]] | None:
     return genres
 
 
+def _prev_v320_genres(raw: dict[str, Any]) -> list[Any] | None:
+    """盘上的题材权重仍等于 v3.2.0 默认值时返回它，否则 ``None``（说明用户自己调过）。"""
+
+    events = raw.get("events")
+    if not isinstance(events, dict):
+        return None
+    genres = events.get("genres")
+    if not isinstance(genres, list) or len(genres) != len(PREV_EVENT_GENRE_WEIGHTS_V320):
+        return None
+    for entry, (name, weight, weights) in zip(genres, PREV_EVENT_GENRE_WEIGHTS_V320):
+        if not isinstance(entry, dict):
+            return None
+        if str(entry.get("name") or "") != name:
+            return None
+        if _number(entry.get("weight")) != float(weight):
+            return None
+        raw_weights = entry.get("weights")
+        if not isinstance(raw_weights, dict):
+            return None
+        for tier_key, tier_val in weights.items():
+            if _number(raw_weights.get(tier_key)) != float(tier_val):
+                return None
+    return genres
+
+
 def _fresh_genres() -> dict[str, Any]:
     """当前这一版的题材表（``DEFAULT_WORLD`` 里没有 events 段，得问模型）。"""
 
@@ -585,6 +624,23 @@ def _genre_items(raw: dict[str, Any]) -> list[MigrationItem]:
                 kind=KIND_GROUP,
                 label="事件题材表",
                 note="大事件现在只从人际 / 意外 / 危险 / 机会 / 旧账 / 外面里抽。",
+                writes=writes,
+                default_on=False,
+            )
+        ]
+    prev_v320 = _prev_v320_genres(raw)
+    if prev_v320 is not None:
+        return [
+            MigrationItem(
+                id="events:genres",
+                title="事件题材表",
+                field_path="events.genres",
+                before="上一版默认权重（小事件偏日常轻松）",
+                after="新版默认权重（提高负面/困境与冲突占比）",
+                reversible=False,
+                kind=KIND_UPGRADE,
+                label="事件题材权重升级",
+                note="放开小事件的「危险与冲突 / 机会与得失 / 旧账与人情」权重，压低平淡日常，让群友的建议更有用武之地。",
                 writes=writes,
                 default_on=False,
             )

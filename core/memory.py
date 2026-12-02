@@ -139,6 +139,9 @@ class RecalledMemory:
     superseded_by: str = ""
     """覆盖它的那条记忆 id（回看用）。"""
 
+    latest_in_chain: bool = False
+    """时间线聚类中是否为该事件的最新进展。"""
+
     def render(self, *, stamp: str = "") -> str:
         """渲染成提示词里的一行；``stamp`` 是日期标签，例如 ``09-11``。"""
 
@@ -150,7 +153,8 @@ class RecalledMemory:
             detail = f"｜当时：{_one_line(self.context, 80)}"
         # "（旧说法）"放行首：这一行整体是"以前是这么说的"，不是"现在还是这样"
         old = "（旧说法）" if self.status == "superseded" else ""
-        return f"- {old}{prefix}{self.content}{suffix}{detail}"
+        latest = "（最新进展）" if (self.latest_in_chain and "最新" not in self.content) else ""
+        return f"- {old}{prefix}{self.content}{suffix}{detail}{latest}"
 
 
 def _memory_key(text: str) -> str:
@@ -220,6 +224,7 @@ class MemoryEngine:
         sessions_of: Any = None,
         skip_session: Any = None,
         now: Any = None,
+        on_written: Any = None,
     ) -> None:
         self.db = db
         self.world = world
@@ -232,6 +237,19 @@ class MemoryEngine:
         # 时钟：写记忆时要把"明天"换算成日期，用的是**她那边的现在**（世界时钟
         # 可能和真实时钟不同）。挂成回调，缺省退回 time.time()。
         self._now_provider = now
+        self._on_written = on_written
+
+    def set_on_written(self, hook: Any) -> None:
+        self._on_written = hook
+
+    def _notify_written(self, memory_id: int | None) -> None:
+        hook = self._on_written
+        if not callable(hook) or not memory_id:
+            return
+        try:
+            hook(int(memory_id))
+        except Exception:
+            pass
 
     def set_now(self, hook: Any) -> None:
         self._now_provider = hook
@@ -359,6 +377,7 @@ class MemoryEngine:
                 context=context,
             )
             if merged_id is not None:
+                self._notify_written(merged_id)
                 return merged_id
 
         conflict = (
@@ -443,6 +462,8 @@ class MemoryEngine:
                 logger.warning("记忆冲突改写作废失败：%s", exc)
         if pending_supersede and new_id:
             self._apply_supersede(new_id, pending_supersede, session_id=session_id)
+        if new_id and not is_action:
+            self._notify_written(new_id)
         return new_id
 
     def _supersede_candidates(

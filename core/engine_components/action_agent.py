@@ -1446,6 +1446,7 @@ class ActionAgentSubsystem(EngineComponent):
                     state.session_id, action.target, now=self._now()
                 )
             before_action = state.current_action
+            was_drowsy = state.state == STATE_DROWSY and bool(state.drowsy_sleep_step)
             await self._start_action(
                 state,
                 node,
@@ -1460,7 +1461,7 @@ class ActionAgentSubsystem(EngineComponent):
             if state.current_action is not before_action:
                 # 她手头换成了这一批里的动作：后面的才需要排队等它做完
                 started_here = True
-            if state.state == STATE_DROWSY and state.drowsy_sleep_step:
+            if not was_drowsy and state.state == STATE_DROWSY and state.drowsy_sleep_step:
                 # 这一步没真做，被揣进临睡期了：得从计划里划掉，否则醒来还会再做一遍。
                 # 同一串里排在它后面的动作接在睡觉之后，等她睡下再继续。
                 #
@@ -3240,18 +3241,49 @@ class ActionAgentSubsystem(EngineComponent):
         )
 
         limit = max(1, min(5, int(query.get("limit") or 3)))
+        nodes_filter = list(query.get("nodes") or [])
+        type_filter = str(query.get("type") or "")
+        keyword = str(query.get("keyword") or "")
+        wants_hist = memory_supersede.wants_history(f"{intent} {keyword}")
         memories = self.memory.recall(
             session_id=state.session_id,
             persona_id="",
-            nodes=list(query.get("nodes") or []),
-            keyword=str(query.get("keyword") or ""),
-            memory_type=str(query.get("type") or ""),
+            nodes=nodes_filter,
+            keyword=keyword,
+            memory_type=type_filter,
             mode=(self.world.memory_scope_mode if self.world else None),
             limit=limit,
+            include_superseded=wants_hist,
             now=self._now(),
         )
         # 「回想一下关于主人的事」：她点名了某个人时，优先给跟这个人有关的记忆
-        focus = self._recall_focus_user(state, f"{intent} {query.get('keyword') or ''}")
+        focus = self._recall_focus_user(state, f"{intent} {keyword}")
+        if not nodes_filter and not type_filter and self._memory_semantic_ready():
+            sem_query = " ".join(part for part in (intent, keyword) if str(part).strip())
+            if sem_query:
+                try:
+                    assoc_memories, _ = await self.recall_memories_for_reply(
+                        session_id=state.session_id,
+                        persona_id="",
+                        node_id=state.node_id,
+                        focus_user=focus,
+                        query=sem_query,
+                        limit=limit,
+                        exclude_action_scenes=True,
+                        include_superseded=wants_hist,
+                        now=self._now(),
+                    )
+                    if assoc_memories:
+                        seen_ids = {int(getattr(item, "id", 0) or 0) for item in assoc_memories}
+                        merged = list(assoc_memories)
+                        for item in memories:
+                            mid = int(getattr(item, "id", 0) or 0)
+                            if mid and mid not in seen_ids:
+                                seen_ids.add(mid)
+                                merged.append(item)
+                        memories = merged[:limit]
+                except Exception:
+                    pass
         if focus:
             related = [
                 item
@@ -3261,6 +3293,10 @@ class ActionAgentSubsystem(EngineComponent):
             ]
             if related:
                 memories = related
+        if memories:
+            from ..memory_v2.timeline_render import render_memory_timeline
+
+            memories, _ = render_memory_timeline(memories, now=self._now())
         try:
             stamp_now = self.local_now()
         except Exception:
@@ -3269,7 +3305,6 @@ class ActionAgentSubsystem(EngineComponent):
             item.render(stamp=self.prompts._memory_stamp(item.created_at, stamp_now))
             for item in memories
         )
-        keyword = str(query.get("keyword") or "")
         where = "、".join(query.get("node_names") or []) or "任何地方"
         await self._log_event(
             state,
@@ -9098,55 +9133,11 @@ class ActionAgentSubsystem(EngineComponent):
         )
 
     async def _knowledge_note(self, text: str, state: WorldState) -> str:
-        """这一句问到的、她以前查过的事（知识卡）——渲染成提示词那一段。
+        """这一句问到的、她以前查过的事（知识卡：关键词 + 语义同义双通道召回）。"""
 
-        没有命中就返回空串（那一段整段消失，一个字都不出现）。命中才 ``touch``：
-        计数写失败只 WARN，不影响这一轮说话。
-        """
+        from ..memory_v2.knowledge_sink import recall_knowledge_note
 
-        config = getattr(self.world, "knowledge", None)
-        if config is None or not bool(getattr(config, "enabled", True)):
-            return ""
-        query = str(text or "").strip()
-        if not query:
-            return ""
-        min_overlap = max(1, int(getattr(config, "min_overlap", 2) or 2))
-        keywords = knowledge_card.keywords_for(query)
-        if len(keywords) < min_overlap:
-            # 这句里连 min_overlap 个关键词都提不出来，就不可能"问到了"某张卡
-            return ""
-        now = float(self._now())
-        limit = max(1, int(getattr(config, "max_cards_in_prompt", 3) or 3))
-        try:
-            cards = await self.db.call(
-                "find_knowledge_cards",
-                session_id=str(getattr(state, "session_id", "") or ""),
-                keywords=keywords,
-                limit=limit,
-                min_overlap=min_overlap,
-                now=now,
-            )
-        except Exception as exc:  # noqa: BLE001 - 召回失败就当没查到，不许挡住回复
-            self._log_throttled(
-                "warning",
-                "knowledge-recall",
-                f"知识卡查不出来（下次再试）：{type(exc).__name__}: {exc}",
-            )
-            return ""
-        if not cards:
-            return ""
-        section = knowledge_card.render_section(cards, now=now, max_cards=limit)
-        for card in cards[:limit]:
-            try:
-                await self.db.call(
-                    "touch_knowledge_card", int(card.get("id") or 0), now=now
-                )
-            except Exception as exc:  # noqa: BLE001 - 计数是"顺手的"，坏了不报错
-                self._log(
-                    "warning",
-                    f"知识卡计数没写进去：{type(exc).__name__}: {exc}",
-                )
-        return section
+        return await recall_knowledge_note(self, text, state)
 
     async def _ask_llm(
         self,

@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS user_fact (
     mentions TEXT NOT NULL DEFAULT '[]',
     first_at REAL NOT NULL,
     last_confirmed_at REAL NOT NULL DEFAULT 0,
+    expires_at REAL NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_fact_user ON user_fact (group_id, user_id, status);

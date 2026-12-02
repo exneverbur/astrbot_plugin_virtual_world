@@ -275,13 +275,11 @@ def is_vague_subject(subject: Any) -> bool:
     text = _JUNK_RE.sub("", str(subject or "").lower())
     if not text:
         return True
-    if len(text) < VAGUE_MIN_CHARS:
-        return True
     rest = text
     for filler in _VAGUE_FILLERS:
         rest = rest.replace(filler, "")
-    # 剥完连两个字都不剩，说明这句除了套话什么都没有（"什么意思""这个梗咋回事"）；
-    # 还剩两三个字的（"另一个梗"）仍算有指向，别误杀。
+    # 剥完套话后仍剩 2 字及以上的具体名词/实体（如"腰果""yyds"）一律放行；
+    # 仅剩"什么意思""这个梗咋回事"等空泛套话时才判 vague。
     return len(rest) < 2
 
 

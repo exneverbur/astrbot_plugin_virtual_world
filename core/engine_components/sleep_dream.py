@@ -569,10 +569,18 @@ class SleepDreamSubsystem(EngineComponent):
                 for item in view.past
             ],
             "affinity": view.affinity,
-            # 信赖值（T15-S3）：提示词里只说"他说话你信几分"，编辑器通讯录只读展示。
-            # 它不是"采纳概率"——采纳与否由她自己按人设判断。
-            "trust": float(getattr(view, "trust", 0.0) or 0.0),
-            "trust_notes": self.profiles.trust_notes(session_id, view.user_id),
+            # 信赖值（Trust v2）：仅由随机事件驱动，提示词只说靠谱度与事件理由（不带数字）；
+            # 关闭 trust_enabled 时历史旧值也不再注入。
+            "trust": (
+                float(getattr(view, "trust", 0.0) or 0.0)
+                if bool(getattr(getattr(self.world, "profile", None), "trust_enabled", True))
+                else 0.0
+            ),
+            "trust_notes": (
+                self.profiles.trust_notes(session_id, view.user_id)
+                if bool(getattr(getattr(self.world, "profile", None), "trust_enabled", True))
+                else []
+            ),
             "level": {
                 "name": view.level.name,
                 "index": int(view.level_index or 0),
@@ -663,7 +671,11 @@ class SleepDreamSubsystem(EngineComponent):
         others = self.other_people(state, session_id, exclude_user_id=user_id)
         # 谁更值得信赖（T15-S3）：取 |trust| 最大的前 3 个，排除当前说话人
         #（他自己的那一句已经写在他的画像段里了，不重复念）。
-        trust_rows = self.profiles.trust_ranking(session_id, limit=3, exclude=user_id)
+        trust_rows = (
+            self.profiles.trust_ranking(session_id, limit=3, exclude=user_id)
+            if bool(getattr(getattr(self.world, "profile", None), "trust_enabled", True))
+            else []
+        )
         return self.prompts.profile_block(
             person,
             others,
@@ -928,6 +940,25 @@ class SleepDreamSubsystem(EngineComponent):
                 await self._note_sleep_pass(key, passes + 1)
         return result
 
+    async def _resolve_consolidate_persona_id(
+        self, state: WorldState, session_id: str
+    ) -> str:
+        """解析夜间整理当前生效的具名 ``persona_id``（缺省空串 = 无主桶）。"""
+
+        pid = str(getattr(state, "persona_id", "") or "").strip()
+        if pid:
+            return pid
+        getter = getattr(self.persona, "get_persona_id", None) if self.persona is not None else None
+        if callable(getter):
+            try:
+                raw = getter(session_id)
+                if inspect.isawaitable(raw):
+                    raw = await raw
+                return str(raw or "").strip()
+            except Exception:
+                return ""
+        return ""
+
     async def consolidate_now(
         self, state: WorldState, *, mode: str = "full", dry_run: bool = False
     ) -> dict[str, Any] | None:
@@ -942,7 +973,10 @@ class SleepDreamSubsystem(EngineComponent):
         if self.consolidate_mode() == MODE_INCREMENTAL:
             # 阶段F：按登记序号做增量作业（一次作业 = 一个事务，见 _incremental_consolidate）
             return await self._incremental_consolidate(state, mode=mode, dry_run=dry_run)
+        from ..memory_v2.consolidate_passes import should_skip_night_affinity
+
         records = self.chat_window(state, session_id)
+        persona_id = await self._resolve_consolidate_persona_id(state, session_id)
         result = await self.consolidator.run(
             session_id=session_id,
             llm=(
@@ -961,6 +995,8 @@ class SleepDreamSubsystem(EngineComponent):
             dry_run=dry_run,
             # 她此刻在哪儿：整理写记忆时可选 node_id 的枚举把这儿排第一
             current_node=state.node_id,
+            persona_id=persona_id,
+            skip_affinity=should_skip_night_affinity(self.world),
         )
         if dry_run:
             return {
@@ -1243,18 +1279,32 @@ class SleepDreamSubsystem(EngineComponent):
         """把这一段的素材冻出来：``(WindowPlan, 整理器认的行, 来源事件行)``。"""
 
         window = max(1, int(getattr(self.world.consolidation, "window", 200) or 200))
+        sid = str(job.session_id or state.session_id)
+        try:
+            scope = str(self.topic_scope(sid) or "").strip()
+        except Exception:
+            scope = ""
+        session_ids: list[str] = []
+        for item in [sid, *(self.session_labels(state) or {}).keys()]:
+            val = str(item or "").strip()
+            if val and val not in session_ids:
+                session_ids.append(val)
         rows = await self.db.call(
             "list_source_events_window",
             after_seq=int(job.from_seq),
             to_seq=int(job.to_seq),
             limit=window,
+            scope_id=scope,
+            session_ids=session_ids,
         )
         plan = plan_window(
             list(rows or []),
-            session_id=str(job.session_id or state.session_id),
+            session_id=sid,
             from_seq=int(job.from_seq),
             to_seq=int(job.to_seq),
             limit=window,
+            scope_id=scope,
+            allowed_sessions=session_ids,
         )
         return plan, window_chat_rows(plan.rows), list(plan.rows)
 
@@ -1281,6 +1331,7 @@ class SleepDreamSubsystem(EngineComponent):
         if plan.empty:
             return {"mode": mode, "ok": False, "note": "还没有新的经历要整理", "dry_run": True,
                     "preview": "", "raw": "", "parsed": {}}
+        persona_id = await self._resolve_consolidate_persona_id(state, session_id)
         system, prompt = self.consolidator.build_prompt(
             session_id=session_id,
             records=records,
@@ -1291,6 +1342,7 @@ class SleepDreamSubsystem(EngineComponent):
             current_session=session_id,
             now=now or self._now(),
             current_node=state.node_id,
+            persona_id=persona_id,
         )
         if not system:
             return {"mode": mode, "ok": False, "note": "没有可用的整理模型", "dry_run": True,
@@ -1342,19 +1394,33 @@ class SleepDreamSubsystem(EngineComponent):
             await self._save_consolidate_doc(session_id, doc)
             return {"mode": job.mode, "ok": False, "note": job.error, "job": job_summary(job), "counts": {}}
 
+        from ..memory_v2.consolidate_passes import (
+            ask_two_pass_consolidation,
+            should_run_night_trust,
+            strip_disallowed_proposal_fields,
+        )
+
+        persona_id = await self._resolve_consolidate_persona_id(state, session_id)
         known = self.consolidator.known_ids(session_id, records)
-        allowed = self.consolidator.memory_ids(session_id, limit=max(120, len(records)))
+        allowed = self.consolidator.memory_ids(
+            session_id, limit=max(240, len(records)), persona_id=persona_id
+        )
         aliases = window_aliases(event_rows)
+        persona_text = await self._persona_text(session_id)
+        pending = self._consolidate_pending(state)
+        session_labels = self.session_labels(state)
+        two_pass = str(job.mode or "full") == "full"
         system, prompt = self.consolidator.build_prompt(
             session_id=session_id,
             records=records,
             mode=job.mode,
-            persona_text=await self._persona_text(session_id),
-            pending=self._consolidate_pending(state),
-            session_labels=self.session_labels(state),
+            persona_text=persona_text,
+            pending=pending,
+            session_labels=session_labels,
             current_session=session_id,
             now=now,
             current_node=state.node_id,
+            persona_id=persona_id,
         )
         if not system:
             job.fail(now, "没有可用的整理模型")
@@ -1362,12 +1428,31 @@ class SleepDreamSubsystem(EngineComponent):
             await self._save_consolidate_doc(session_id, doc)
             return {"mode": job.mode, "ok": False, "note": job.error, "job": job_summary(job), "counts": {}}
 
+        parsed: dict[str, Any] | None = None
+        reply: str | None = None
         try:
             # 慢调用放在让出世界状态锁的那一段里：别人能照常跟她说话
             async with self.state_lock_yielded(state):
-                reply = await self._ask_consolidate(session_id, system, prompt)
+                if two_pass:
+                    parsed, reply = await ask_two_pass_consolidation(
+                        self,
+                        session_id=session_id,
+                        records=records,
+                        event_rows=event_rows,
+                        mode=job.mode,
+                        now=now,
+                        persona_id=persona_id,
+                        persona_text=persona_text,
+                        pending=pending,
+                        session_labels=session_labels,
+                        current_node=state.node_id,
+                    )
+                else:
+                    reply = await self._ask_consolidate(session_id, system, prompt)
+                    parsed = extract_json_object(reply or "") if reply else None
         except Exception as exc:  # 让锁失败之类：算这一件作业的失败，不炸整轮
             reply = None
+            parsed = None
             self._log("debug", f"整理作业让锁失败：{exc}")
         if not reply:
             job.fail(now, "整理模型没有回应")
@@ -1377,7 +1462,6 @@ class SleepDreamSubsystem(EngineComponent):
                 "mode": job.mode, "ok": False, "note": job.error, "error": job.error,
                 "job": job_summary(job), "counts": {},
             }
-        parsed = extract_json_object(reply or "")
         if not isinstance(parsed, dict):
             job.fail(now, "整理模型没有给出可用的 JSON")
             jobs[job.id] = job
@@ -1386,23 +1470,22 @@ class SleepDreamSubsystem(EngineComponent):
                 "mode": job.mode, "ok": False, "note": job.error, "error": job.error,
                 "job": job_summary(job), "counts": {}, "raw": str(reply)[:600],
             }
-        # 信赖值（T15-S3 日常通道 A）：``trust`` 不在 ``validate_proposal`` 的字段白名单里，
-        # 先摘出来自己核验（人认识、范围 ±0.05、证据能在素材里核对到），否则它只会变成
-        # 一条"不认识的字段 trust"被丢掉。
+        # 信赖值（T15-S3）：关闭时不主动结算，仍摘出字段防止报未知键。
         trust_raw = self.consolidator.take_trust(parsed)
         trust_skipped: list[str] = []
         trust_items: list[dict[str, Any]] = []
-        try:
-            trust_items = self.consolidator.validate_trust_items(
-                trust_raw,
-                session_id=session_id,
-                material=event_rows,
-                now=now,
-                known=known,
-                skipped=trust_skipped,
-            )
-        except Exception as exc:  # 核验本身出错：这次不计分，但整理照跑
-            self._log("warn", f"信赖证据核验失败（这次不计分）：{exc}")
+        if should_run_night_trust(self.world):
+            try:
+                trust_items = self.consolidator.validate_trust_items(
+                    trust_raw,
+                    session_id=session_id,
+                    material=event_rows,
+                    now=now,
+                    known=known,
+                    skipped=trust_skipped,
+                )
+            except Exception as exc:  # 核验本身出错：这次不计分，但整理照跑
+                self._log("warn", f"信赖证据核验失败（这次不计分）：{exc}")
         validated = validate_proposal(
             parsed,
             known=known,
@@ -1411,6 +1494,9 @@ class SleepDreamSubsystem(EngineComponent):
             aliases=aliases,
             session_id=session_id,
             now=now,
+        )
+        strip_disallowed_proposal_fields(
+            validated.payload, world=self.world, skipped=validated.skipped
         )
         validated.skipped.extend(trust_skipped)
         payload = stamp_operation_keys(validated.payload, job.id)
@@ -1428,8 +1514,17 @@ class SleepDreamSubsystem(EngineComponent):
             else:
                 def commit(_conn: Any) -> Any:
                     outcome = self.consolidator.apply_proposal(
-                        session_id, payload, mode=job.mode, now=now, known=known
+                        session_id,
+                        payload,
+                        mode=job.mode,
+                        now=now,
+                        known=known,
+                        persona_id=persona_id,
                     )
+                    try:
+                        self.profiles.sweep_expired_facts(session_id, known, now=now)
+                    except Exception:
+                        pass
                     job.finish(
                         now,
                         counts={
@@ -1498,7 +1593,9 @@ class SleepDreamSubsystem(EngineComponent):
                 counts["trust"] = applied_trust
         dream = ""
         if dream_text:
-            dream = await self._commit_dream(state, doc, dream_text, job=job, now=now)
+            dream = await self._commit_dream(
+                state, doc, dream_text, job=job, now=now, persona_id=persona_id
+            )
         if talk_items:
             try:
                 talked = await self._commit_talk(state, talk_items, job=job)
@@ -1539,7 +1636,14 @@ class SleepDreamSubsystem(EngineComponent):
         }
 
     async def _commit_dream(
-        self, state: WorldState, doc: dict[str, Any], text: str, *, job: JobRecord, now: float
+        self,
+        state: WorldState,
+        doc: dict[str, Any],
+        text: str,
+        *,
+        job: JobRecord,
+        now: float,
+        persona_id: str = "",
     ) -> str:
         """梦（阶段F4）：单独一类素材、独立的作业与事务，失败不影响记忆提交。"""
 
@@ -1565,7 +1669,12 @@ class SleepDreamSubsystem(EngineComponent):
         try:
             def commit(_conn: Any) -> Any:
                 written = self.consolidator.apply_proposal(
-                    str(job.session_id), {"dream": text}, mode="full", now=now, known=None
+                    str(job.session_id),
+                    {"dream": text},
+                    mode="full",
+                    now=now,
+                    known=None,
+                    persona_id=persona_id,
                 )
                 dream_job.finish(now, counts={"dream": 1}, note="做了个梦")
                 jobs[dream_job.id] = dream_job

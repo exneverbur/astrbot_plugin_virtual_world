@@ -9,6 +9,7 @@ from typing import Any, Callable, Sequence
 
 from .. import serial_state
 from ..memory import RecalledMemory
+from ..memory_v2.trust_engine import TRUST_PHRASES as _V2_TRUST_PHRASES
 from ..models import NodeDef, WorldConfig, pronoun_for
 from ..mood import day_mood_info, desire_text
 from ..extensions import JsonField, normalize_json_field
@@ -1143,15 +1144,7 @@ class PromptLayerComponent:
         "近况": "他最近",
         "other": "其他",
     }
-    TRUST_PHRASES: tuple[tuple[float, str], ...] = (
-        (0.6, "他说的话你基本不用怀疑"),
-        (0.3, "他说的话你大体信得过"),
-        (0.1, "他说的话你多半会信"),
-        (-0.1, ""),
-        (-0.3, "他说的话你会多留个心眼"),
-        (-0.6, "他说的话你不太信"),
-        (-1.1, "他说的话你基本不信"),
-    )
+    TRUST_PHRASES: tuple[tuple[float, str], ...] = _V2_TRUST_PHRASES
     AUTONOMOUS_MANNERS = (
         "# 说话时的分寸（自己开口时都按这个来）\n"
         "- 这几句是**你自己想说**的，不是被谁问到的：别写成在向全场吆喝、招呼、招揽；\n"

@@ -720,6 +720,9 @@ class Database:
     def query_memories(self, *, session_id: str | None=None, session_ids: list[str] | None=None, persona_id: str | None=None, node_id: str | None=None, include_empty_node: bool=False, scope: str | None=None, memory_type: str | None=None, min_weight: float | None=None, tiers: list[str] | None=None, participants: list[str] | None=None, due_review_before: float | None=None, limit: int=200, order: str='created_at DESC', include_superseded: bool=False) -> list[dict[str, Any]]:
         return self.repos.memory.query_memories(session_id=session_id, session_ids=session_ids, persona_id=persona_id, node_id=node_id, include_empty_node=include_empty_node, scope=scope, memory_type=memory_type, min_weight=min_weight, tiers=tiers, participants=participants, due_review_before=due_review_before, limit=limit, order=order, include_superseded=include_superseded)
 
+    def get_memories_by_ids(self, memory_ids: Iterable[int]) -> list[dict[str, Any]]:
+        return self.repos.memory.get_memories_by_ids(memory_ids)
+
     @staticmethod
     def _memory_row(row: sqlite3.Row) -> dict[str, Any]:
         return MemoryRepository._memory_row(row)
@@ -793,8 +796,8 @@ class Database:
     def delete_user_profile(self, *, group_id: str, user_id: str) -> int:
         return self.repos.profile.delete_user_profile(group_id=group_id, user_id=user_id)
 
-    def add_user_fact(self, *, group_id: str, user_id: str, kind: str='other', text: str, evidence: str='', context: str='', confidence: float=0.6, status: str='active', source_session: str='', pinned: bool=False, mentions: list[str] | None=None, first_at: float | None=None) -> int:
-        return self.repos.profile.add_user_fact(group_id=group_id, user_id=user_id, kind=kind, text=text, evidence=evidence, context=context, confidence=confidence, status=status, source_session=source_session, pinned=pinned, mentions=mentions, first_at=first_at)
+    def add_user_fact(self, *, group_id: str, user_id: str, kind: str='other', text: str, evidence: str='', context: str='', confidence: float=0.6, status: str='active', source_session: str='', pinned: bool=False, mentions: list[str] | None=None, first_at: float | None=None, expires_at: float=0.0) -> int:
+        return self.repos.profile.add_user_fact(group_id=group_id, user_id=user_id, kind=kind, text=text, evidence=evidence, context=context, confidence=confidence, status=status, source_session=source_session, pinned=pinned, mentions=mentions, first_at=first_at, expires_at=expires_at)
 
     def list_user_facts(self, *, group_id: str, user_id: str, statuses: list[str] | None=None, limit: int=200, include_superseded: bool=False) -> list[dict[str, Any]]:
         return self.repos.profile.list_user_facts(group_id=group_id, user_id=user_id, statuses=statuses, limit=limit, include_superseded=include_superseded)
@@ -802,8 +805,8 @@ class Database:
     def list_group_facts(self, *, group_id: str, user_ids: list[str], limit: int=120) -> list[dict[str, Any]]:
         return self.repos.profile.list_group_facts(group_id=group_id, user_ids=user_ids, limit=limit)
 
-    def update_user_fact(self, *, fact_id: int, text: str | None=None, kind: str | None=None, status: str | None=None, pinned: bool | None=None, confidence: float | None=None, last_confirmed_at: float | None=None) -> bool:
-        return self.repos.profile.update_user_fact(fact_id=fact_id, text=text, kind=kind, status=status, pinned=pinned, confidence=confidence, last_confirmed_at=last_confirmed_at)
+    def update_user_fact(self, *, fact_id: int, text: str | None=None, kind: str | None=None, status: str | None=None, pinned: bool | None=None, confidence: float | None=None, last_confirmed_at: float | None=None, expires_at: float | None=None) -> bool:
+        return self.repos.profile.update_user_fact(fact_id=fact_id, text=text, kind=kind, status=status, pinned=pinned, confidence=confidence, last_confirmed_at=last_confirmed_at, expires_at=expires_at)
 
     def delete_user_fact(self, *, fact_id: int) -> bool:
         return self.repos.profile.delete_user_fact(fact_id=fact_id)
@@ -980,8 +983,22 @@ class Database:
     def list_source_events(self, *, scope_id: str='', since: float=0.0, limit: int=100) -> list[dict[str, Any]]:
         return self.repos.topic.list_source_events(scope_id=scope_id, since=since, limit=limit)
 
-    def list_source_events_window(self, *, after_seq: int=0, to_seq: int=0, limit: int=200) -> list[dict[str, Any]]:
-        return self.repos.topic.list_source_events_window(after_seq=after_seq, to_seq=to_seq, limit=limit)
+    def list_source_events_window(
+        self,
+        *,
+        after_seq: int = 0,
+        to_seq: int = 0,
+        limit: int = 200,
+        scope_id: str = "",
+        session_ids: Iterable[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        return self.repos.topic.list_source_events_window(
+            after_seq=after_seq,
+            to_seq=to_seq,
+            limit=limit,
+            scope_id=scope_id,
+            session_ids=session_ids,
+        )
 
     def latest_source_event_seq(self) -> int:
         return self.repos.topic.latest_source_event_seq()

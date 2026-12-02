@@ -25,6 +25,7 @@ from typing import Any, Callable, Sequence
 
 from . import serial_state
 from .memory import RecalledMemory
+from .memory_v2.trust_engine import TRUST_PHRASES as _V2_TRUST_PHRASES
 from .models import NodeDef, WorldConfig, pronoun_for
 from .mood import day_mood_info, desire_text
 from .extensions import JsonField, normalize_json_field
@@ -254,15 +255,7 @@ class PromptBuilder:
         "other": "其他",
     }
 
-    TRUST_PHRASES: tuple[tuple[float, str], ...] = (
-        (0.6, "他说的话你基本不用怀疑"),
-        (0.3, "他说的话你大体信得过"),
-        (0.1, "他说的话你多半会信"),
-        (-0.1, ""),
-        (-0.3, "他说的话你会多留个心眼"),
-        (-0.6, "他说的话你不太信"),
-        (-1.1, "他说的话你基本不信"),
-    )
+    TRUST_PHRASES: tuple[tuple[float, str], ...] = _V2_TRUST_PHRASES
 
     def build_autonomous_system_prompt(
         self,
@@ -728,26 +721,26 @@ class PromptBuilder:
     def build_consolidate_prompt(self, *, persona_text: str='', chat_lines: list[str] | None=None, memories: list[str] | None=None, profiles: list[str] | None=None, pending: list[str] | None=None, date_text: str='', mode: str='full', max_items: int=12, nodes: list[tuple[str, str]] | None=None) -> tuple[str, str]:
         return layers_for(self).task_prompts.build_consolidate_prompt(persona_text=persona_text, chat_lines=chat_lines, memories=memories, profiles=profiles, pending=pending, date_text=date_text, mode=mode, max_items=max_items, nodes=nodes)
 
-    def build_event_package_prompt(self, *, persona_brief: str, scene_line: str, state_line: str, thread_digest: str='', recent_titles: list[str] | None=None, red_lines: list[str] | None=None, seed: str='', tier: str='small', recent_memories: list[str] | None=None, genre: dict[str, Any] | None=None, genre_scale: str='', chat_summary: str='', current_action: str='', recent_hooks: list[str] | None=None) -> tuple[str, str]:
-        return layers_for(self).task_prompts.build_event_package_prompt(persona_brief=persona_brief, scene_line=scene_line, state_line=state_line, thread_digest=thread_digest, recent_titles=recent_titles, red_lines=red_lines, seed=seed, tier=tier, recent_memories=recent_memories, genre=genre, genre_scale=genre_scale, chat_summary=chat_summary, current_action=current_action, recent_hooks=recent_hooks)
+    def build_event_package_prompt(self, *, persona_brief: str, scene_line: str, state_line: str, thread_digest: str='', recent_titles: list[str] | None=None, red_lines: list[str] | None=None, seed: str='', tier: str='small', recent_memories: list[str] | None=None, genre: dict[str, Any] | None=None, genre_scale: str='', chat_summary: str='', current_action: str='', recent_hooks: list[str] | None=None, time_line: str='', weather_line: str='', retry_feedback: str='', pronoun: str='') -> tuple[str, str]:
+        return layers_for(self).task_prompts.build_event_package_prompt(persona_brief=persona_brief, scene_line=scene_line, state_line=state_line, thread_digest=thread_digest, recent_titles=recent_titles, red_lines=red_lines, seed=seed, tier=tier, recent_memories=recent_memories, genre=genre, genre_scale=genre_scale, chat_summary=chat_summary, current_action=current_action, recent_hooks=recent_hooks, time_line=time_line, weather_line=weather_line, retry_feedback=retry_feedback, pronoun=pronoun)
 
-    def build_event_decision_prompt(self, *, persona_text: str, title: str, hook: str, options: list[str], state_line: str='', ability_line: str='', suggestions: str='', second_round: bool=False, scene_note: str='', action_lines: str='', observations: str='', act_rounds_left: int=0, session_directory: str='', stake: str='', tier: str='', failures: str='') -> tuple[str, str]:
-        return layers_for(self).task_prompts.build_event_decision_prompt(persona_text=persona_text, title=title, hook=hook, options=options, state_line=state_line, ability_line=ability_line, suggestions=suggestions, second_round=second_round, scene_note=scene_note, action_lines=action_lines, observations=observations, act_rounds_left=act_rounds_left, session_directory=session_directory, stake=stake, tier=tier, failures=failures)
+    def build_event_decision_prompt(self, *, persona_text: str, title: str, hook: str, options: list[str], state_line: str='', ability_line: str='', suggestions: str='', second_round: bool=False, scene_note: str='', action_lines: str='', observations: str='', act_rounds_left: int=0, session_directory: str='', stake: str='', tier: str='', failures: str='', trust_block: str='') -> tuple[str, str]:
+        return layers_for(self).task_prompts.build_event_decision_prompt(persona_text=persona_text, title=title, hook=hook, options=options, state_line=state_line, ability_line=ability_line, suggestions=suggestions, second_round=second_round, scene_note=scene_note, action_lines=action_lines, observations=observations, act_rounds_left=act_rounds_left, session_directory=session_directory, stake=stake, tier=tier, failures=failures, trust_block=trust_block)
 
-    def build_event_settle_prompt(self, *, title: str, hook: str, desc: str, tier_label: str, state_line: str='', suggestions_digest: str='', next_step_hint: str='', fail_menu: list[str] | None=None, must_continue: bool=False) -> tuple[str, str]:
-        return layers_for(self).task_prompts.build_event_settle_prompt(title=title, hook=hook, desc=desc, tier_label=tier_label, state_line=state_line, suggestions_digest=suggestions_digest, next_step_hint=next_step_hint, fail_menu=fail_menu, must_continue=must_continue)
+    def build_event_settle_prompt(self, *, title: str, hook: str, desc: str, tier_label: str, state_line: str='', suggestions_digest: str='', next_step_hint: str='', fail_menu: list[str] | None=None, must_continue: bool=False, pronoun: str='') -> tuple[str, str]:
+        return layers_for(self).task_prompts.build_event_settle_prompt(title=title, hook=hook, desc=desc, tier_label=tier_label, state_line=state_line, suggestions_digest=suggestions_digest, next_step_hint=next_step_hint, fail_menu=fail_menu, must_continue=must_continue, pronoun=pronoun)
 
     def build_event_speech_prompt(self, *, persona_text: str, title: str, lead: str='', initial: str='', current: str='', desc: str='', tier_label: str='', outcome: str='', followup: str='', audience: str='', contributions: str='', last_line: str='', revision: int=0, shared: bool=True) -> tuple[str, str]:
         return layers_for(self).task_prompts.build_event_speech_prompt(persona_text=persona_text, title=title, lead=lead, initial=initial, current=current, desc=desc, tier_label=tier_label, outcome=outcome, followup=followup, audience=audience, contributions=contributions, last_line=last_line, revision=revision, shared=shared)
 
-    def build_help_ask_prompt(self, *, persona_text: str, title: str, hook: str, lead: str='', recent_chat: list[dict[str, Any]] | None=None) -> tuple[str, str]:
-        return layers_for(self).task_prompts.build_help_ask_prompt(persona_text=persona_text, title=title, hook=hook, lead=lead, recent_chat=recent_chat)
+    def build_help_ask_prompt(self, *, persona_text: str, title: str, hook: str, lead: str='', recent_chat: list[dict[str, Any]] | None=None, trust_block: str='') -> tuple[str, str]:
+        return layers_for(self).task_prompts.build_help_ask_prompt(persona_text=persona_text, title=title, hook=hook, lead=lead, recent_chat=recent_chat, trust_block=trust_block)
 
     def build_help_remind_prompt(self, *, persona_text: str, title: str, hook: str, asked: str='') -> tuple[str, str]:
         return layers_for(self).task_prompts.build_help_remind_prompt(persona_text=persona_text, title=title, hook=hook, asked=asked)
 
-    def build_suggestion_filter_prompt(self, *, title: str, hook: str, her_plan: str, messages: list[str], red_lines: list[str] | None=None) -> tuple[str, str]:
-        return layers_for(self).task_prompts.build_suggestion_filter_prompt(title=title, hook=hook, her_plan=her_plan, messages=messages, red_lines=red_lines)
+    def build_suggestion_filter_prompt(self, *, title: str, hook: str, her_plan: str, messages: list[str], red_lines: list[str] | None=None, pronoun: str='') -> tuple[str, str]:
+        return layers_for(self).task_prompts.build_suggestion_filter_prompt(title=title, hook=hook, her_plan=her_plan, messages=messages, red_lines=red_lines, pronoun=pronoun)
 
     def build_persona_brief_prompt(self, *, persona_text: str, limit: int=250) -> tuple[str, str]:
         return layers_for(self).task_prompts.build_persona_brief_prompt(persona_text=persona_text, limit=limit)

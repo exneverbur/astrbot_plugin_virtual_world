@@ -3496,9 +3496,6 @@ class StateVitalsSubsystem(EngineComponent):
     ) -> None:
         """临睡期的一拍：够安静了（或者拖太久了）就真的去睡。"""
 
-        if self._plan_has_pending_step(state):
-            # 手里还有一份没走完的计划：先让计划走，别抢在它前面躺下。
-            return
         if not state.drowsy_sleep_step:
             # 没揣着那一步（老存档 / 中途被清）：就当它结束了
             state.state = STATE_IDLE
@@ -3515,10 +3512,13 @@ class StateVitalsSubsystem(EngineComponent):
         max_minutes = max(quiet_minutes, int(getattr(config, "drowsy_max_minutes", 30) or 30))
         ticks = max(1, int(round(max_minutes * 60 / max(1.0, self.tick_seconds))))
         elapsed = max(0, int(state.world_time or 0) - int(state.drowsy_started_world_time or 0))
+        now = self._now()
+        started_at = float(state.drowsy_started_at or 0.0)
+        wall_elapsed = (now - started_at) if started_at > 0 else 0.0
         # "安静了多久"从进临睡期的这一刻算起，不能被更早的那次发言提前满足
-        base = max(float(state.drowsy_started_at or 0.0), float(state.last_user_activity_at or 0.0))
-        idle_seconds = self._now() - base
-        if elapsed >= ticks:
+        base = max(started_at, float(state.last_user_activity_at or 0.0))
+        idle_seconds = now - base
+        if elapsed >= ticks or wall_elapsed >= max_minutes * 60:
             await self._go_to_sleep(state, node, outcome, reason="拖太久了，去睡吧")
             return
         if idle_seconds >= quiet_minutes * 60:
@@ -3534,6 +3534,10 @@ class StateVitalsSubsystem(EngineComponent):
         state.drowsy_started_world_time = 0
         state.drowsy_started_at = 0.0
         state.state = STATE_IDLE
+        pending = peek_step(state)
+        if isinstance(pending, dict) and str(pending.get("action") or "") == "sleep":
+            # 把留在计划头上的同款睡觉步划掉，避免睡醒后又睡一遍
+            advance(state)
         definition = self.world.action_map().get("sleep")
         if not step or definition is None:
             return
@@ -3551,6 +3555,55 @@ class StateVitalsSubsystem(EngineComponent):
             from_plan=False,
             skip_drowsy=True,
         )
+
+    async def _execute_transient_speech_plan(
+        self,
+        state: WorldState,
+        node: NodeDef | None,
+        outcome: TickOutcome,
+        plan: dict[str, Any],
+        *,
+        allow_drowsy: bool = False,
+    ) -> None:
+        """只执行临时告别/问候里的说话步骤，不顶掉原有的后续计划，也不卡死临睡期。"""
+
+        speech_steps = [
+            dict(step)
+            for step in (plan.get("steps") or [])
+            if isinstance(step, dict) and str(step.get("action") or "") in ("say", "share")
+        ]
+        if not speech_steps:
+            return
+        temp_plan = dict(plan)
+        temp_plan["steps"] = speech_steps
+        temp_plan["current_step"] = 0
+        self._freeze_plan_target(
+            state, outcome, temp_plan, fallback=outcome.session_id or state.session_id
+        )
+        previous_plan = state.current_plan
+        await self._register_plan_executions(temp_plan)
+        state.current_plan = temp_plan
+        try:
+            for _ in range(len(speech_steps)):
+                if state.current_plan is not temp_plan:
+                    break
+                before_index = int(temp_plan.get("current_step", 0))
+                if peek_step(state) is None:
+                    break
+                await self._tick_plan(
+                    state, node, outcome, depth=0, allow_drowsy=allow_drowsy
+                )
+                if (
+                    state.current_plan is temp_plan
+                    and int(temp_plan.get("current_step", 0)) == before_index
+                ):
+                    break
+            if state.current_plan is temp_plan:
+                await self._cancel_plan_executions(temp_plan)
+                state.current_plan = None
+        finally:
+            if state.current_plan is None and previous_plan is not None:
+                state.current_plan = previous_plan
 
     async def _maybe_say_goodnight(
         self, state: WorldState, node: NodeDef | None, outcome: TickOutcome
@@ -3575,18 +3628,20 @@ class StateVitalsSubsystem(EngineComponent):
             "你手边能说话的地方见上面的「你能说话的地方」。"
         )
         plan = await self._ask_llm_for_plan(state, node, outcome, force=True, hint=hint)
-        if plan is None or not self.plan_speaks(plan):
+        speech_steps = [
+            step
+            for step in ((plan or {}).get("steps") or [])
+            if isinstance(step, dict) and str(step.get("action") or "") in ("say", "share")
+        ]
+        if plan is None or not speech_steps:
             # 她决定不说了：记一笔，今天不再问
             state.goodnight_day = self.world_day_key(self._now())
             await self._log_event(state, "goodnight", {"said": False}, outcome=outcome)
             return False
-        outcome.session_id = self._freeze_plan_target(
-            state, outcome, plan, fallback=state.session_id
-        )
-        # 说晚安只是睡前告别，不能撤销刚揣进临睡期的那一觉
-        await self._apply_plan(state, node, outcome, plan, preserve_drowsy=True)
         state.goodnight_day = self.world_day_key(self._now())
-        await self._tick_plan(state, node, outcome, depth=0)
+        await self._execute_transient_speech_plan(
+            state, node, outcome, plan, allow_drowsy=True
+        )
         await self._log_event(
             state,
             "goodnight",
@@ -3619,11 +3674,14 @@ class StateVitalsSubsystem(EngineComponent):
         if plan is None or not self.plan_speaks(plan):
             await self._log_event(state, "goodmorning", {"said": False}, outcome=outcome)
             return False
-        outcome.session_id = self._freeze_plan_target(
-            state, outcome, plan, fallback=state.session_id
-        )
-        await self._apply_plan(state, node, outcome, plan)
-        await self._tick_plan(state, node, outcome, depth=0)
+        if state.current_plan is not None:
+            await self._execute_transient_speech_plan(state, node, outcome, plan)
+        else:
+            outcome.session_id = self._freeze_plan_target(
+                state, outcome, plan, fallback=state.session_id
+            )
+            await self._apply_plan(state, node, outcome, plan)
+            await self._tick_plan(state, node, outcome, depth=0)
         await self._log_event(
             state,
             "goodmorning",

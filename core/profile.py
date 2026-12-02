@@ -21,8 +21,14 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import memory_supersede
 from .db import Database
 from .memory import normalize_for_memory
+from .memory_v2.fact_lifecycle import (
+    compute_expires_at,
+    filter_active_facts,
+    is_fact_expired,
+)
 from .models import BondType, IntimacyLevel, ProfileConfig, WorldConfig
 
 AFFINITY_DAILY_KEY = "affinity_daily"
@@ -64,6 +70,14 @@ TRUST_EVENT_WINDOW_AFTER = 6 * 3600.0
 
 TRUST_ADVICE_WINDOW_DAYS = 3.0
 """建议类（advice）证据的窗口：3 天。"""
+
+
+SELF_IDS = frozenset({"__self__", "self", "persona", "assistant", "bot"})
+"""伪用户（Bot 自身），任何情况下绝不写进用户画像 / 事实 / 关系 / 好感 / 信赖。"""
+
+
+def _is_self_id(user_id: Any) -> bool:
+    return str(user_id or "").strip().lower() in SELF_IDS
 
 
 def _trust_value(value: Any) -> float:
@@ -334,7 +348,7 @@ class ProfileStore:
         if not self.enabled():
             return None
         key, uid = self.group_key(session_id), str(user_id or "").strip()
-        if not key or not uid:
+        if not key or not uid or _is_self_id(uid):
             return None
         stamp = float(now if now is not None else time.time())
         row = self.db.get_user_profile(group_id=key, user_id=uid)
@@ -489,59 +503,50 @@ class ProfileStore:
             return {"ok": False, "action": "skip", "reason": "画像功能关着"}
         key, uid = self.group_key(session_id), str(user_id or "").strip()
         body = " ".join(str(text or "").split())[:80]
+        if _is_self_id(uid):
+            return {"ok": False, "action": "skip", "reason": "不能给自己建用户事实"}
         if not key or not uid or not body:
             return {"ok": False, "action": "skip", "reason": "没有内容"}
         # 事实也会被原话带偏：「他明天要去体检」挂到库里，明天之后就成了假话。
         # 统一走记忆那套归一（换成绝对日期 + 句末保留原话），读出来永远是确定的日期。
-        body = normalize_for_memory(body, now=self._now())
+        stamp = float(self._now())
+        body = normalize_for_memory(body, now=stamp)
         kind = str(kind or "other")
+        expires_at = compute_expires_at(kind, body, now=stamp, pinned=pinned)
         existing = self.db.list_user_facts(group_id=key, user_id=uid)
         for item in existing:
             if str(item.get("kind") or "") != kind:
                 continue
             if _norm(item.get("text")) == _norm(body) or _same_fact(item.get("text"), body):
-                # 同一件事的另一种说法也合并：不然"他明天要去体检"能攒六条，
-                # 把「关于他 / 他喜欢 / 他的习惯」那几行的 6 个位置全挤掉。
                 old = str(item.get("text") or "")
                 self.db.update_user_fact(
                     fact_id=int(item["id"]),
                     status="active",
-                    # 留信息更全的那一版（新说的通常更长）
                     text=body if len(body) > len(old) else None,
                     pinned=True if pinned else None,
                     confidence=max(float(item.get("confidence") or 0.0), float(confidence)),
-                    last_confirmed_at=time.time(),
+                    last_confirmed_at=stamp,
+                    expires_at=expires_at,
                 )
                 return {"ok": True, "id": int(item["id"]), "action": "merge"}
-            if _conflicts(str(item.get("text") or ""), body):
-                # 观点冲突：旧说法**不删、也不写 status="past"**，走统一的 supersede——
-                # ``superseded`` + ``superseded_by`` 指向新说法 + ``memory_superseded`` 事件。
-                # 为什么不是 ``past``：那是"关系结束"的语义（``close_user_bond`` 用的），
-                # 事实这里需要的是"被新说法覆盖、还能翻出来"（她说"以前不是这样吗"时要看得到）。
-                # 顺序必须先 add 再 supersede：``by`` 要指向新事实的 id。
-                new_id = self.db.add_user_fact(
-                    group_id=key,
-                    user_id=uid,
-                    kind=kind,
-                    text=body,
-                    evidence=evidence,
-                    context=context,
-                    confidence=confidence,
-                    status=status,
-                    source_session=source_session,
-                    pinned=pinned,
-                    mentions=mentions,
-                )
-                self.db.supersede_user_fact(
-                    fact_id=int(item["id"]),
-                    by=int(new_id or 0),
-                    when=self._now(),
-                    why="观点冲突",
-                    via="profile",
-                    group_id=key,
-                    user_id=uid,
-                )
-                return {"ok": True, "id": new_id, "action": "replace"}
+
+        # 实时同主题/跨分类覆盖（如：旧近况/基本信息「打算去拔牙」→ 新进展「牙已经修好了」）
+        superseded_hits: list[tuple[dict[str, Any], str]] = []
+        for item in existing:
+            if str(item.get("status") or "active") != "active":
+                continue
+            item_kind = str(item.get("kind") or "")
+            old_text = str(item.get("text") or "")
+            same_kind = item_kind == kind
+            if bool(item.get("pinned")) and not (same_kind and _conflicts(old_text, body)):
+                continue
+            if same_kind and _conflicts(old_text, body):
+                superseded_hits.append((item, "观点冲突"))
+                continue
+            verdict = memory_supersede.judge(old_text, body)
+            if verdict.supersede:
+                superseded_hits.append((item, verdict.why or "同主题新进展覆盖"))
+
         new_id = self.db.add_user_fact(
             group_id=key,
             user_id=uid,
@@ -554,8 +559,86 @@ class ProfileStore:
             source_session=source_session,
             pinned=pinned,
             mentions=mentions,
+            first_at=stamp,
+            expires_at=expires_at,
         )
+        if superseded_hits:
+            for old_item, why in superseded_hits:
+                self.db.supersede_user_fact(
+                    fact_id=int(old_item["id"]),
+                    by=int(new_id or 0),
+                    when=stamp,
+                    why=why,
+                    via="profile",
+                    group_id=key,
+                    user_id=uid,
+                )
+            return {"ok": True, "id": new_id, "action": "replace"}
         return {"ok": True, "id": new_id, "action": "add"}
+
+    def retire_fact(
+        self,
+        session_id: str,
+        user_id: str,
+        fact_id: int,
+        *,
+        reason: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """夜间整理确认某件旧事已完结时，将对应活跃事实标为 ``superseded``（不动 pinned）。"""
+
+        key, uid = self.group_key(session_id), str(user_id or "").strip()
+        try:
+            fid = int(fact_id or 0)
+        except (TypeError, ValueError):
+            fid = 0
+        if not self.enabled() or _is_self_id(uid) or not key or not uid or fid <= 0:
+            return {"ok": False, "action": "skip", "reason": "无效的退场参数"}
+        existing = self.db.list_user_facts(group_id=key, user_id=uid)
+        target = next((item for item in existing if int(item.get("id") or 0) == fid), None)
+        if target is None or str(target.get("status") or "active") != "active":
+            return {"ok": False, "action": "skip", "reason": "未找到活跃事实"}
+        if bool(target.get("pinned")):
+            return {"ok": False, "action": "skip", "reason": "钉住事实不自动退场"}
+        stamp = float(now if now is not None else self._now())
+        ok = self.db.supersede_user_fact(
+            fact_id=fid,
+            by=0,
+            when=stamp,
+            why=str(reason or "").strip() or "夜间整理确认完结退场",
+            via="consolidate_retire",
+            group_id=key,
+            user_id=uid,
+        )
+        return {"ok": bool(ok), "id": fid, "action": "retire" if ok else "skip"}
+
+    def sweep_expired_facts(
+        self,
+        session_id: str,
+        user_ids: Any = None,
+        *,
+        now: float | None = None,
+    ) -> int:
+        """把已过 TTL 的短期近况归档为 ``expired``（不删行，夜间整理顺手清理）。"""
+
+        key = self.group_key(session_id)
+        if not key or not self.enabled():
+            return 0
+        stamp = float(now if now is not None else self._now())
+        targets = (
+            [str(u or "").strip() for u in user_ids if str(u or "").strip()]
+            if user_ids is not None
+            else [str(p.get("user_id") or "").strip() for p in self.list_people(session_id, limit=200)]
+        )
+        swept = 0
+        for uid in dict.fromkeys(targets):
+            if not uid or _is_self_id(uid):
+                continue
+            for item in self.db.list_user_facts(group_id=key, user_id=uid, statuses=["active"]):
+                if is_fact_expired(item, now=stamp):
+                    if self.db.update_user_fact(fact_id=int(item["id"]), status="expired"):
+                        swept += 1
+        return swept
 
     def facts(self, session_id: str, user_id: str, **kwargs: Any) -> list[dict[str, Any]]:
         key, uid = self.group_key(session_id), str(user_id or "")
@@ -653,6 +736,8 @@ class ProfileStore:
         key, uid = self.group_key(session_id), str(user_id or "").strip()
         stamp = float(now if now is not None else time.time())
         bond = self.config.bond_by_name(type)
+        if _is_self_id(uid):
+            return {"ok": False, "action": "skip", "reason": "不能给自己建用户关系"}
         if not key or not uid:
             return {"ok": False, "action": "skip", "reason": "缺少会话或人"}
         if bond is None:
@@ -1150,6 +1235,7 @@ class ProfileStore:
                     "user_id": uid,
                     "name": names[-1] if names else str(payload.get("qq_name") or uid),
                     "trust": value,
+                    "notes": self.trust_notes(session_id, uid, limit=2),
                 }
             )
         rows.sort(key=lambda item: (-abs(float(item["trust"])), -float(item["trust"])))
@@ -1181,7 +1267,7 @@ class ProfileStore:
         """
 
         key, uid = self.group_key(session_id), str(user_id or "").strip()
-        if not self.enabled() or not key or not uid:
+        if not self.enabled() or not key or not uid or _is_self_id(uid):
             return {"ok": False, "applied": False, "value": 0.0, "delta": 0.0}
         try:
             amount = float(delta)
@@ -1535,6 +1621,8 @@ class ProfileStore:
         if not self.enabled():
             return {"ok": False, "value": 0.0, "reason": "画像功能关着"}
         key, uid = self.group_key(session_id), str(user_id or "")
+        if _is_self_id(uid):
+            return {"ok": False, "value": 0.0, "reason": "不能给自己记好感度"}
         row = self.db.get_user_profile(group_id=key, user_id=uid)
         if row is None:
             row = self.touch(session_id, uid, now=now, count_message=False)
@@ -1604,6 +1692,8 @@ class ProfileStore:
         """写缩略版画像（睡眠整理生成的，非主要的人注入这一份）。"""
 
         key, uid = self.group_key(session_id), str(user_id or "")
+        if _is_self_id(uid):
+            return
         row = self.db.get_user_profile(group_id=key, user_id=uid)
         if row is None:
             return
@@ -1669,15 +1759,16 @@ class ProfileStore:
             affinities=[str(item.get("type") or "") for item in current],
             past=past,
             claims=claims,
-            facts=self.db.list_user_facts(
-                group_id=key,
-                user_id=uid,
-                statuses=["active"],
-                limit=limit_facts,
-                # 她说「以前 / 之前」时才把被覆盖的旧说法也读出来（渲染加「（旧说法）」）。
-                # 注意老库里的 ``status="past"`` 行：这里按 status 白名单取，天然不进
-                # 提示词（当作已过期），不需要、也不做批量改写。
-                include_superseded=include_superseded,
+            facts=filter_active_facts(
+                self.db.list_user_facts(
+                    group_id=key,
+                    user_id=uid,
+                    statuses=["active"],
+                    limit=limit_facts,
+                    include_superseded=include_superseded,
+                ),
+                now=self._now(),
+                include_expired=include_superseded,
             ),
             call_me=str(payload.get("call_me") or ""),
             call_him=str(payload.get("call_him") or ""),

@@ -70,6 +70,10 @@ def _fact_row(row: sqlite3.Row) -> dict[str, Any]:
         item["superseded_at"] = float(item.get("superseded_at") or 0.0)
     except (TypeError, ValueError):
         item["superseded_at"] = 0.0
+    try:
+        item["expires_at"] = float(item.get("expires_at") or 0.0)
+    except (TypeError, ValueError):
+        item["expires_at"] = 0.0
     return item
 
 
@@ -946,12 +950,14 @@ class ProfileRepository(RepoComponent):
         pinned: bool = False,
         mentions: list[str] | None = None,
         first_at: float | None = None,
+        expires_at: float = 0.0,
     ) -> int:
         now = time.time()
+        stamp = float(first_at if first_at is not None else now)
         cursor = self._execute(
             "INSERT INTO user_fact (group_id, user_id, kind, text, evidence, context, "
             "confidence, status, source_session, pinned, mentions, first_at, last_confirmed_at, "
-            "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "expires_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 group_id,
                 user_id,
@@ -964,8 +970,9 @@ class ProfileRepository(RepoComponent):
                 str(source_session or ""),
                 1 if pinned else 0,
                 json.dumps(list(mentions or []), ensure_ascii=False),
-                float(first_at if first_at is not None else now),
-                now if status == "active" else 0.0,
+                stamp,
+                stamp if status == "active" else 0.0,
+                float(expires_at or 0.0),
                 now,
             ),
         )
@@ -1023,6 +1030,7 @@ class ProfileRepository(RepoComponent):
         pinned: bool | None = None,
         confidence: float | None = None,
         last_confirmed_at: float | None = None,
+        expires_at: float | None = None,
     ) -> bool:
         sets: list[str] = []
         params: list[Any] = []
@@ -1044,6 +1052,9 @@ class ProfileRepository(RepoComponent):
         if last_confirmed_at is not None:
             sets.append("last_confirmed_at = ?")
             params.append(float(last_confirmed_at))
+        if expires_at is not None:
+            sets.append("expires_at = ?")
+            params.append(float(expires_at))
         if not sets:
             return False
         sets.append("updated_at = ?")

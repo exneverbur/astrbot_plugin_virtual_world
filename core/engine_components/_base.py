@@ -565,7 +565,7 @@ SEND_LIKE_EVENT_TYPES = frozenset(
 EVENT_HOOK_META_WORDS = ("选项", "判定", "概率", "事件", "系统", "提示", "骰子")
 
 
-EVENT_STAKE_CLICHES = ("一切", "全部", "所有", "尊严", "面子", "命运", "未来", "很重要")
+EVENT_STAKE_CLICHES = ("一切", "全部", "所有", "尊严", "命运", "未来", "很重要")
 
 
 EVENT_NEUTRAL_HOOK = "{where}这边有点小动静，她停下来看了看"

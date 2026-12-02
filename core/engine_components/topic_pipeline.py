@@ -1542,9 +1542,13 @@ class TopicSubsystem(EngineComponent):
             retrieval, 'index_request_timeout_seconds',
             _SEMANTIC_DEFAULT_INDEX_REQUEST_TIMEOUT_SECONDS, low=1.0, high=600.0)
         try:
-            return await queue.run_batch(runtime, batch_size=batch_size,
-                                         timeout_seconds=timeout_seconds,
-                                         budget_seconds=budget_seconds)
+            res = await queue.run_batch(runtime, batch_size=batch_size,
+                                        timeout_seconds=timeout_seconds,
+                                        budget_seconds=budget_seconds)
+            mem_q = getattr(self, 'memory_index_queue', None)
+            if mem_q is not None and mem_q.pending_count() > 0:
+                await mem_q.drain(limit=batch_size, timeout=timeout_seconds)
+            return res
         except Exception as exc:
             self._log_throttled('warning', 'topics:index', f'谈资索引批量失败：{exc}')
             return None
@@ -2488,120 +2492,41 @@ class TopicSubsystem(EngineComponent):
         query: str,
         limit: int,
     ) -> list[Any]:
-        """两路召回融合（RRF）：地点/字面/时间那一路 + 全库语义那一路。
+        """两路召回重排（委托给 ``core.memory_v2.associative_recall``）。"""
 
-        ``memories`` 进来时已经是 recall 排好序的候选（硬过滤在前：会话组、人格、地点、
-        超期由 ``recall`` 自己决定，这里只做"这 N 条谁先谁后"）。本方法不改候选集合，
-        只重排；任何异常都退回原顺序的前 ``limit`` 条。
-        """
+        from ..memory_v2.associative_recall import rerank_memories
 
-        rows = [item for item in memories or [] if str(getattr(item, "content", "") or "").strip()]
-        fallback = rows[:limit]
-        text = str(query or "").strip()
-        if not text or len(rows) < 2 or limit <= 0:
-            return fallback
-        if not self._memory_semantic_ready():
-            # 铁律：未配置时一次宿主调用都不发（哪怕调用方漏了 _memory_semantic_pool 的检查）
-            return fallback
-        try:
-            from ..embedding_index import rank_by_cosine
+        return await rerank_memories(self, memories, query=query, limit=limit)
 
-            runtime, queue = self.embedding_runtime, self.topic_index_queue
-            provider = str(
-                getattr(queue, "provider_id", "") or getattr(runtime, "provider_id", "") or ""
-            )
-            space_obj = getattr(queue, "space", None)
-            fingerprint = str(getattr(space_obj, "fingerprint", "") or "")
-            space = getattr(queue, "space", None)
-            if space is None:
-                return fallback
+    async def recall_memories_for_reply(
+        self,
+        *,
+        session_id: str,
+        persona_id: str = "",
+        node_id: str = "",
+        focus_user: str = "",
+        query: str = "",
+        limit: int = 5,
+        exclude_action_scenes: bool = True,
+        include_superseded: bool = False,
+        now: float | None = None,
+    ) -> tuple[list[Any], str]:
+        """双路锚点 + 本地 2 跳扩散联想 + 时间线串联召回。"""
 
-            # 通道 A：原来的排序就是名次（候选已按 score 降序进 recall）。
-            lexical_rank: dict[int, int] = {}
-            for index, item in enumerate(rows):
-                lexical_rank[int(getattr(item, "id", 0) or 0)] = index
+        from ..memory_v2.associative_recall import recall_with_association
 
-            # 通道 B：向量。先查缓存，只把"没有缓存 / 文本变了"的那些送去嵌入。
-            cached_rows = await self._memory_vectors_cached(
-                [int(getattr(item, "id", 0) or 0) for item in rows],
-                provider,
-                fingerprint,
-            )
-            # 文本改过（指纹对不上）就当没有缓存：拿旧文本的向量比新文本是错的
-            cached = {
-                int(getattr(item, "id", 0) or 0): (cached_rows[int(getattr(item, "id", 0) or 0)][1])
-                for item in rows
-                if int(getattr(item, "id", 0) or 0) in cached_rows
-                and cached_rows[int(getattr(item, "id", 0) or 0)][0]
-                == _memory_text_hash(self._memory_vector_text(item))
-            }
-            texts = [text]
-            pending: list[Any] = []
-            for item in rows:
-                if int(getattr(item, "id", 0) or 0) in cached:
-                    continue
-                pending.append(item)
-                texts.append(self._memory_vector_text(item))
-            timeout = self._retrieval_seconds(
-                self._retrieval_config(),
-                "request_timeout_seconds",
-                _SEMANTIC_DEFAULT_REQUEST_TIMEOUT_SECONDS,
-            )
-            batch = await asyncio.wait_for(
-                runtime.embed(texts, provider_id=provider, space=space), timeout
-            )
-            if not getattr(batch, "ok", False):
-                return fallback
-            vectors = list(getattr(batch, "vectors", ()) or ())
-            if len(vectors) != len(texts):
-                return fallback
-            query_vector = list(vectors[0])
-            fresh: list[tuple[Any, list[float]]] = []
-            semantic_vectors: list[tuple[int, list[float]]] = []
-            for item in rows:
-                key = int(getattr(item, "id", 0) or 0)
-                hit = cached.get(key)
-                if hit:
-                    semantic_vectors.append((key, list(hit)))
-            for item, vector in zip(pending, vectors[1:]):
-                semantic_vectors.append((int(getattr(item, "id", 0) or 0), list(vector)))
-                fresh.append((item, list(vector)))
-            if len(semantic_vectors) < 2:
-                return fallback
-            ranked = rank_by_cosine(
-                query_vector,
-                [{"topic_id": str(key), "vector": vector} for key, vector in semantic_vectors],
-                limit=len(semantic_vectors),
-            )
-            if not ranked:
-                return fallback
-            semantic_rank = {int(key): index for index, (key, _score) in enumerate(ranked)}
-            semantic_score = {int(key): float(score) for key, score in ranked}
-            await self._memory_vectors_store(fresh, provider, fingerprint)
-
-            k = int(getattr(self, "MEMORY_SEMANTIC_RRF_K", 60))
-
-            def fused(item: Any) -> tuple[float, float]:
-                key = int(getattr(item, "id", 0) or 0)
-                total = 1.0 / (k + lexical_rank.get(key, len(rows)))
-                if key in semantic_rank:
-                    total += 1.0 / (k + semantic_rank[key])
-                return (total, semantic_score.get(key, 0.0))
-
-            ordered = sorted(
-                rows,
-                key=lambda item: (
-                    -fused(item)[0],
-                    -fused(item)[1],
-                    int(getattr(item, "id", 0) or 0),
-                ),
-            )
-            return ordered[:limit]
-        except Exception as exc:
-            self._log_throttled(
-                "debug", "memory:semantic", f"记忆语义通道跳过（沿用原顺序）：{exc}"
-            )
-            return fallback
+        return await recall_with_association(
+            self,
+            session_id=session_id,
+            persona_id=persona_id,
+            node_id=node_id,
+            focus_user=focus_user,
+            query=query,
+            limit=limit,
+            exclude_action_scenes=exclude_action_scenes,
+            include_superseded=include_superseded,
+            now=now,
+        )
 
     def memory_warm_state(self) -> dict[str, Any]:
         """预热进度（没有这个任务时只有 ``running: False``）。"""

@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from . import knowledge
 
@@ -74,15 +74,21 @@ def publish(
 
 
 def needs_downgrade(
-    row: Mapping[str, Any] | None, *, current_dependency: str
+    row: Mapping[str, Any] | None,
+    *,
+    current_dependency: str = "",
+    available_tools: Iterable[str] | None = None,
 ) -> bool:
-    """依赖变了就该降级（工具改名 / 动作定义改过）。"""
+    """依赖变了就该降级（优先校验经验自身的局部工具，不再因全局工具清单扩容而误杀）。"""
 
     item = knowledge.from_row(row)
     if item is None or not item.usable:
         return False
     if not item.dependency:
         return False
+    if available_tools is not None:
+        ok, _reason = knowledge.local_dependency_ok(item, available_tools)
+        return not ok
     return item.dependency != str(current_dependency or "")
 
 

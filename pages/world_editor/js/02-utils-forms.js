@@ -694,8 +694,8 @@ const KNOB_LEVEL_LABELS = {
   self_disclosure: ["不说", "偶尔", "正常", "常分享", "很爱讲"],
 };
 
-/** 第一屏只放这 4 个；其余收进“更多”。 */
-const KNOB_CORE_IDS = ["chat_freq", "group_lively", "clingy", "verbosity"];
+/** 第一屏放这 5 个；其余收进“更多”。 */
+const KNOB_CORE_IDS = ["chat_freq", "group_lively", "clingy", "verbosity", "life_rich"];
 
 /** 一键预设只改核心滑块，不碰任何功能开关。 */
 const KNOB_PRESETS = [
@@ -757,7 +757,13 @@ function handfeelSummary(world) {
   const core = KNOB_CORE_IDS.map((id) => KNOBS.find((knob) => knob.id === id)).filter(Boolean);
   const standard = core.every((knob) => knobLevel(world, knob) === 3 && !knobTouched(world, knob));
   if (standard) return "当前：标准（推荐）";
-  const short = { chat_freq: "主动", group_lively: "群聊", clingy: "粘人", verbosity: "句数" };
+  const short = {
+    chat_freq: "主动",
+    group_lively: "群聊",
+    clingy: "粘人",
+    verbosity: "句数",
+    life_rich: "生活",
+  };
   return `当前：${core
     .map((knob) => `${short[knob.id] || knob.label} ${knobLevelName(knob, knobLevel(world, knob))}`)
     .join(" · ")}`;
@@ -1007,7 +1013,7 @@ function updateHandfeelSummary() {
   if (node && node.isConnected) node.textContent = handfeelSummary(ui.config.world);
 }
 
-/** 「性格与习惯」面板：预设 + 4 个核心滑块 + 更多 5 项。 */
+/** 「性格与习惯」面板：预设 + 5 个核心滑块 + 更多 4 项。 */
 //: 「恢复默认」能勾的那几块（用户 m08826）：只重置勾中的，人设/记忆/谈资默认不勾。
 const RESET_SECTIONS = [
   {

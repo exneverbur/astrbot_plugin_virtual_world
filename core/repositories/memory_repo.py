@@ -312,6 +312,10 @@ _FACT_SUPERSEDE_COLUMNS = (
         "superseded_at",
         "ALTER TABLE user_fact ADD COLUMN superseded_at REAL NOT NULL DEFAULT 0",
     ),
+    (
+        "expires_at",
+        "ALTER TABLE user_fact ADD COLUMN expires_at REAL NOT NULL DEFAULT 0",
+    ),
 )
 
 
@@ -482,6 +486,20 @@ class MemoryRepository(RepoComponent):
                 )
             ]
         return rows
+
+    def get_memories_by_ids(self, memory_ids: Iterable[int]) -> list[dict[str, Any]]:
+        """按 id 批量取记忆行，用于异步向量索引队列精准批处理。"""
+
+        ids: list[int] = []
+        for raw in memory_ids or ():
+            val = _as_int(raw)
+            if val > 0 and val not in ids:
+                ids.append(val)
+        if not ids:
+            return []
+        marks = ",".join("?" for _ in ids)
+        rows = self._query(f"SELECT * FROM node_memory WHERE id IN ({marks})", ids)
+        return [self._memory_row(row) for row in rows]
 
     @staticmethod
     def _memory_row(row: sqlite3.Row) -> dict[str, Any]:
@@ -764,7 +782,25 @@ class MemoryRepository(RepoComponent):
             return 0
         placeholders = ",".join("?" * len(ids))
         self._execute(f"DELETE FROM node_memory WHERE id IN ({placeholders})", ids)
+        self._delete_memory_vectors(ids)
         return len(ids)
+
+    def _delete_memory_vectors(self, ids: list[int]) -> None:
+        """联动清理孤儿向量（容忍未建向量表的精简旧库）。"""
+
+        clean = [int(item) for item in (ids or []) if int(item) > 0]
+        if not clean:
+            return
+        for start in range(0, len(clean), 400):
+            batch = clean[start : start + 400]
+            placeholders = ",".join("?" * len(batch))
+            try:
+                self._execute(
+                    f"DELETE FROM memory_vectors WHERE memory_id IN ({placeholders})",
+                    batch,
+                )
+            except sqlite3.OperationalError:
+                break
 
     def delete_memories_by_ids(self, ids: list[int]) -> int:
         """按 id 批量删除记忆（编辑器里多选删除）。返回删除条数。"""
@@ -776,16 +812,29 @@ class MemoryRepository(RepoComponent):
         cursor = self._execute(
             f"DELETE FROM node_memory WHERE id IN ({placeholders})", clean
         )
+        self._delete_memory_vectors(clean)
         return int(cursor.rowcount or 0)
 
     def clear_memories(self, session_id: str | None = None) -> int:
         """清空记忆（可按会话）。返回删除条数。"""
 
         if session_id:
+            try:
+                self._execute(
+                    "DELETE FROM memory_vectors WHERE memory_id IN ("
+                    "SELECT id FROM node_memory WHERE session_id = ?)",
+                    (session_id,),
+                )
+            except sqlite3.OperationalError:
+                pass
             cursor = self._execute(
                 "DELETE FROM node_memory WHERE session_id = ?", (session_id,)
             )
         else:
+            try:
+                self._execute("DELETE FROM memory_vectors")
+            except sqlite3.OperationalError:
+                pass
             cursor = self._execute("DELETE FROM node_memory")
         return int(cursor.rowcount or 0)
 

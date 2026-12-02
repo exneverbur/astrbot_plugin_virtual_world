@@ -9,6 +9,7 @@ from typing import Any, Callable, Sequence
 
 from .. import serial_state
 from ..memory import RecalledMemory
+from ..memory_v2.trust_engine import format_trust_reason_tail
 from ..models import NodeDef, WorldConfig, pronoun_for
 from ..mood import day_mood_info, desire_text
 from ..extensions import JsonField, normalize_json_field
@@ -1445,11 +1446,11 @@ class RuntimeContextLayer(PromptLayerComponent):
                 )
             if relation_line:
                 lines.append(f"- {relation_line}")
-            # 信赖值（T15-S3）：只在这里说一句"他说话你信几分"，**不带数字**，
-            # 也别写成指令——采纳与否仍然是她自己的事（用户拍板：不写死概率）。
+            # 信赖值（Trust v2）：随机事件互动积累的靠谱度 + 过往事件理由，不带数字。
             trust_line = self._trust_phrase(_field(person, "trust", 0.0))
             if trust_line:
-                lines.append(f"- {trust_line}")
+                tail = format_trust_reason_tail(_field(person, "trust_notes", None), limit=2)
+                lines.append(f"- {trust_line}{tail}")
             # 时间锚点：她自己得知道"上次跟他说话是多久前"——不然"你昨天说的那个"
             # 永远是空话（想念那条线有这个数，但那只在她主动找你时才算）
             when = self._talked_ago_line(person)
@@ -1523,7 +1524,8 @@ class RuntimeContextLayer(PromptLayerComponent):
             if not phrase:
                 continue
             name = str(item.get("name") or item.get("user_id") or "有人")
-            trust_lines.append(f"- {name}：{phrase}")
+            tail = format_trust_reason_tail(item.get("notes"), limit=1)
+            trust_lines.append(f"- {name}：{phrase}{tail}")
         if trust_lines:
             blocks.append(
                 "# 你更信得过谁\n"

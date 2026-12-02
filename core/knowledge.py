@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
@@ -72,6 +73,38 @@ def dependency_hash(*parts: Any) -> str:
 
     body = "\u0000".join(sorted(_text(item) for item in parts if _text(item)))
     return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+
+
+def extract_method_tools(method: Any) -> tuple[str, ...]:
+    """从方法文本（如 ``用 web_search、用 read_page``）里按出现顺序提取局部工具名。"""
+
+    tools: list[str] = []
+    for match in re.findall(r"用\s+([A-Za-z0-9_.:-]+)", str(method or "")):
+        name = _text(match)
+        if name and name not in tools:
+            tools.append(name)
+    return tuple(tools)
+
+
+def local_dependency_ok(
+    item: Experience, available_tools: Iterable[Any]
+) -> tuple[bool, str]:
+    """校验经验依赖的**局部工具**：新装无关插件绝不让已有能力经验误判失效。"""
+
+    avail = {_text(t) for t in (available_tools or ()) if _text(t)}
+    used = extract_method_tools(item.method)
+    if used:
+        missing = [tool for tool in used if tool not in avail]
+        if missing:
+            return False, f"缺少工具：{', '.join(missing)}"
+        if item.dependency and item.dependency != dependency_hash(*used):
+            return False, "局部工具依赖指纹不匹配"
+        return True, ""
+    if not item.dependency:
+        return True, ""
+    if item.dependency == dependency_hash(*sorted(avail)):
+        return True, ""
+    return False, "全局工具依赖指纹不匹配"
 
 
 @dataclass(frozen=True)

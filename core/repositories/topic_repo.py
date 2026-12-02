@@ -442,7 +442,13 @@ def list_source_events(
 
 
 def list_source_events_window(
-    conn: sqlite3.Connection, *, after_seq: int = 0, to_seq: int = 0, limit: int = 200
+    conn: sqlite3.Connection,
+    *,
+    after_seq: int = 0,
+    to_seq: int = 0,
+    limit: int = 200,
+    scope_id: str = "",
+    session_ids: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     """按**登记顺序**取 ``(after_seq, to_seq]`` 这一段输入事件（阶段F1）。
 
@@ -464,11 +470,27 @@ def list_source_events_window(
         size = int(limit)
     except (TypeError, ValueError):
         size = 200
+    scope = str(scope_id or "").strip()
+    sids: list[str] = []
+    for sid in session_ids or ():
+        item = str(sid or "").strip()
+        if item and item not in sids:
+            sids.append(item)
     sql = "SELECT rowid AS seq, * FROM source_events WHERE rowid > ?"
     params: list[Any] = [low]
     if high:
         sql += " AND rowid <= ?"
         params.append(high)
+    filters: list[str] = []
+    if scope:
+        filters.append("scope_id = ?")
+        params.append(scope)
+    if sids:
+        placeholders = ", ".join("?" for _ in sids)
+        filters.append(f"origin_session_id IN ({placeholders})")
+        params.extend(sids)
+    if filters:
+        sql += " AND (" + " OR ".join(filters) + ")"
     sql += " ORDER BY rowid ASC LIMIT ?"
     params.append(max(1, min(size, 500)))
     return [_source_event_row(row) for row in conn.execute(sql, tuple(params))]
@@ -4190,14 +4212,25 @@ class TopicRepository(RepoComponent):
             )
 
     def list_source_events_window(
-        self, *, after_seq: int = 0, to_seq: int = 0, limit: int = 200
+        self,
+        *,
+        after_seq: int = 0,
+        to_seq: int = 0,
+        limit: int = 200,
+        scope_id: str = "",
+        session_ids: Iterable[str] | None = None,
     ) -> list[dict[str, Any]]:
         """见模块级 :func:`list_source_events_window`（阶段F1 的登记序号窗口）。"""
 
         with self._lock:
             self._ensure_open()
             return list_source_events_window(
-                self._conn, after_seq=after_seq, to_seq=to_seq, limit=limit
+                self._conn,
+                after_seq=after_seq,
+                to_seq=to_seq,
+                limit=limit,
+                scope_id=scope_id,
+                session_ids=session_ids,
             )
 
     def latest_source_event_seq(self) -> int:

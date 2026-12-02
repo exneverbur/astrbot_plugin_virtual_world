@@ -860,6 +860,98 @@ function formatCountdown(until) {
   return `${Math.round(left / 60)} 分钟`;
 }
 
+/** 事件题材一键风格预设：不碰自定义题材和示例文案，只调对应内置题材权重。 */
+const EVENT_GENRE_STYLE_PRESETS = [
+  {
+    id: "relaxed",
+    label: "轻松日常",
+    desc: "偏温馨日常与小发现，几乎无危险冲突",
+    weights: {
+      "日常小事": { micro: 50, small: 28, big: 0 },
+      "情绪与身体": { micro: 25, small: 12, big: 0 },
+      "好奇与发现": { micro: 10, small: 20, big: 15 },
+      "游戏与想象": { micro: 10, small: 12, big: 5 },
+      "人际": { micro: 5, small: 16, big: 25 },
+      "意外与麻烦": { micro: 0, small: 8, big: 20 },
+      "外面的事": { micro: 0, small: 4, big: 15 },
+      "危险与冲突": { micro: 0, small: 0, big: 5 },
+      "机会与得失": { micro: 0, small: 0, big: 10 },
+      "旧账与人情": { micro: 0, small: 0, big: 5 },
+    },
+  },
+  {
+    id: "standard",
+    label: "标准波折",
+    desc: "默认推荐：日常与麻烦冲突均衡，更有参与感",
+    weights: {
+      "日常小事": { micro: 45, small: 8, big: 0 },
+      "情绪与身体": { micro: 25, small: 5, big: 0 },
+      "好奇与发现": { micro: 5, small: 10, big: 5 },
+      "游戏与想象": { micro: 5, small: 3, big: 0 },
+      "人际": { micro: 10, small: 22, big: 15 },
+      "意外与麻烦": { micro: 10, small: 22, big: 25 },
+      "外面的事": { micro: 0, small: 8, big: 5 },
+      "危险与冲突": { micro: 0, small: 10, big: 22 },
+      "机会与得失": { micro: 0, small: 7, big: 16 },
+      "旧账与人情": { micro: 0, small: 5, big: 12 },
+    },
+  },
+  {
+    id: "turbulent",
+    label: "命运多舛",
+    desc: "高频意外、冲突与博弈，戏剧拉满",
+    weights: {
+      "日常小事": { micro: 25, small: 2, big: 0 },
+      "情绪与身体": { micro: 20, small: 5, big: 0 },
+      "好奇与发现": { micro: 5, small: 5, big: 2 },
+      "游戏与想象": { micro: 5, small: 0, big: 0 },
+      "人际": { micro: 15, small: 20, big: 15 },
+      "意外与麻烦": { micro: 20, small: 28, big: 28 },
+      "外面的事": { micro: 5, small: 6, big: 5 },
+      "危险与冲突": { micro: 5, small: 18, big: 28 },
+      "机会与得失": { micro: 0, small: 8, big: 12 },
+      "旧账与人情": { micro: 0, small: 8, big: 10 },
+    },
+  },
+];
+
+function genreStyleMatches(genres, preset) {
+  const list = Array.isArray(genres) ? genres : [];
+  const matched = list.filter((item) => item && preset.weights[item.name]);
+  if (!matched.length) return false;
+  return matched.every((item) => {
+    const want = preset.weights[item.name];
+    const hasTiers = item.weights && typeof item.weights === "object";
+    const small = hasTiers ? num(item.weights.small, 0) : num(item.weight, 0);
+    if (small !== want.small) return false;
+    if (!hasTiers) return true;
+    return num(item.weights.micro, 0) === want.micro && num(item.weights.big, 0) === want.big;
+  });
+}
+
+function applyGenreStyle(world, preset) {
+  world.events = world.events || {};
+  if (!Array.isArray(world.events.genres)) world.events.genres = [];
+  if (!world.events.genres.length) {
+    Object.keys(preset.weights).forEach((name) => {
+      const w = preset.weights[name];
+      world.events.genres.push({
+        name,
+        weight: w.small,
+        weights: { micro: w.micro, small: w.small, big: w.big },
+        examples: "",
+      });
+    });
+    return;
+  }
+  world.events.genres.forEach((item) => {
+    if (!item || !preset.weights[item.name]) return;
+    const w = preset.weights[item.name];
+    item.weight = w.small;
+    item.weights = { micro: w.micro, small: w.small, big: w.big };
+  });
+}
+
 /** 事件题材与权重：代码按权重抽，不让模型自己分配比例。 */
 function genreEditor(world) {
   world.events = world.events || {};
@@ -874,8 +966,28 @@ function genreEditor(world) {
         "「日常小事」上就会被吃饭喝水占掉，所以大事默认只从人际、意外、危险、机会、旧账里抽。",
     ),
   );
+  const presetBar = el("div", "pill-row genre-presets");
   const list = el("div", "genre-list");
-  const paint = () => {
+  let paint = () => {};
+  const paintPresets = () => {
+    presetBar.innerHTML = "";
+    presetBar.appendChild(el("span", "muted", "一键风格："));
+    EVENT_GENRE_STYLE_PRESETS.forEach((preset) => {
+      const on = genreStyleMatches(world.events.genres, preset);
+      const btn = el("button", `pill${on ? " on" : ""}`, preset.label);
+      btn.type = "button";
+      btn.title = preset.desc;
+      btn.addEventListener("click", () => {
+        applyGenreStyle(world, preset);
+        markDirty();
+        paint();
+        toast(`已切换为「${preset.label}」事件权重（自定义题材已保留）`);
+      });
+      presetBar.appendChild(btn);
+    });
+  };
+  paint = () => {
+    paintPresets();
     list.innerHTML = "";
     const genres = world.events.genres || [];
     const anyTier = genres.some((item) => item && item.weights && typeof item.weights === "object");
@@ -898,6 +1010,7 @@ function genreEditor(world) {
       name.addEventListener("change", () => {
         item.name = name.value.trim();
         markDirty();
+        paintPresets();
       });
       const weight = document.createElement("input");
       weight.type = "number";
@@ -914,6 +1027,7 @@ function genreEditor(world) {
           item.weight = num(weight.value, 0);
         }
         markDirty();
+        paintPresets();
       });
       const examples = document.createElement("input");
       examples.type = "text";
@@ -944,6 +1058,7 @@ function genreEditor(world) {
           input.addEventListener("change", () => {
             tierWeights[key] = num(input.value, 0);
             markDirty();
+            paintPresets();
           });
           row.appendChild(input);
         });
@@ -967,6 +1082,7 @@ function genreEditor(world) {
     list.appendChild(add);
   };
   paint();
+  box.appendChild(presetBar);
   box.appendChild(list);
   return box;
 }

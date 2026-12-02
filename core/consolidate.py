@@ -107,6 +107,7 @@ class ConsolidateResult:
     trust: int = 0
     """这次整理落下的信赖值变化条数（T15-S3 的日常通道 A）。"""
     facts_merged: int = 0
+    facts_retired: int = 0
     superseded: int = 0
     """这次整理把多少条旧记忆标成了"旧说法"（``supersede``，路 A）。"""
     dream: str = ""
@@ -132,6 +133,8 @@ class ConsolidateResult:
             bits.append(f"关于他们的事 {self.facts} 条")
         if self.facts_merged:
             bits.append(f"合并重复说法 {self.facts_merged} 条")
+        if self.facts_retired:
+            bits.append(f"完结旧事实退场 {self.facts_retired} 条")
         if self.superseded:
             bits.append(f"旧说法作废 {self.superseded} 条")
         if self.relations:
@@ -325,6 +328,8 @@ class Consolidator:
         session_labels: dict[str, str] | None = None,
         current_session: str = "",
         current_node: str = "",
+        persona_id: str = "",
+        skip_affinity: bool = False,
     ) -> ConsolidateResult:
         """跑一次整理。``llm(system, prompt)`` 由调用方提供（独立整理模型）。
 
@@ -352,6 +357,7 @@ class Consolidator:
             current_session=current_session,
             now=stamp,
             current_node=current_node,
+            persona_id=persona_id,
         )
         if not system:
             result.note = "没有可用的整理模型"
@@ -376,15 +382,27 @@ class Consolidator:
             return result
         # ``trust`` 是 T15-S3 的日常通道 A：先摘出来自己核验，再交给 validate_proposal——
         # 那个函数不认识这个字段，留着它只会记一条"不认识的字段 trust"。
+        from .memory_v2.consolidate_passes import should_run_night_trust
+
         trust_raw = self.take_trust(payload)
-        self.apply_proposal(session_id, payload, result=result, now=stamp, known=known)
-        items = self.validate_trust_items(
-            trust_raw,
-            session_id=session_id,
-            material=records,
-            now=stamp,
-            known=known,
-            skipped=result.skipped,
+        if skip_affinity and isinstance(payload, dict) and payload.get("affinity"):
+            payload = dict(payload)
+            payload.pop("affinity", None)
+            result.skipped.append("冷路径已启用，夜间整理跳过好感重复结算")
+        self.apply_proposal(
+            session_id, payload, result=result, now=stamp, known=known, persona_id=persona_id
+        )
+        items = (
+            self.validate_trust_items(
+                trust_raw,
+                session_id=session_id,
+                material=records,
+                now=stamp,
+                known=known,
+                skipped=result.skipped,
+            )
+            if should_run_night_trust(self.world)
+            else []
         )
         if items:
             self.apply_trust_items(
@@ -410,6 +428,7 @@ class Consolidator:
         current_session: str = "",
         now: float | None = None,
         current_node: str = "",
+        persona_id: str = "",
     ) -> tuple[str, str]:
         """组装一次整理的提示词。
 
@@ -439,7 +458,9 @@ class Consolidator:
                 current_session=here,
             ),
             memories=(
-                self.memory_lines(session_id, session_labels=session_labels)
+                self.memory_lines(
+                    session_id, session_labels=session_labels, persona_id=persona_id
+                )
                 if value == "full"
                 else []
             ),
@@ -515,24 +536,31 @@ class Consolidator:
         return None
 
     @staticmethod
-    def _trust_material(rows: Any) -> list[tuple[str, str, float]]:
-        """证据核对的素材：来源事件与聊天记录行两种形状都吃。"""
+    def _trust_material(rows: Any) -> list[tuple[str, str, float, str | None]]:
+        """证据核对的素材：来源事件与聊天记录行两种形状都吃，保留说话人。"""
 
         normalised = _material_rows(rows)
         if normalised:
             return normalised
-        out: list[tuple[str, str, float]] = []
+        out: list[tuple[str, str, float, str | None]] = []
         for item in rows or []:
             if not isinstance(item, dict):
                 continue
             text = " ".join(str(item.get("text") or "").split())
             if not text:
                 continue
+            if item.get("is_self"):
+                speaker: str | None = "__self__"
+            elif item.get("user_id") is not None and str(item.get("user_id") or "").strip():
+                speaker = str(item.get("user_id") or "").strip()
+            else:
+                speaker = None
             out.append(
                 (
                     str(item.get("message_id") or item.get("source_event_id") or ""),
                     text,
                     float(item.get("at") or 0.0),
+                    speaker,
                 )
             )
         return out
@@ -584,7 +612,7 @@ class Consolidator:
                 self._trust_skip(skipped, f"QQ {uid} 的信赖增量太小（0）")
                 continue
             quote = str(item.get("evidence") or item.get("quote") or "").strip()
-            hit_at = self._trust_evidence(quote, rows)
+            hit_at = self._trust_evidence(quote, rows, required_user_id=uid)
             if hit_at is None:
                 # 核不上原文 = 无证据，**不计分**（宁可少记，也不凭空给她一个印象）
                 self._trust_skip(
@@ -614,23 +642,32 @@ class Consolidator:
         return out
 
     @staticmethod
-    def _trust_evidence(quote: str, rows: list[tuple[str, str, float]]) -> float | None:
-        """这句原话在哪条素材里（返回那条的时刻；核不上返回 None）。
-
-        先用 F3 的 ``_match_source``（它还有"前 12 个字"的容错），再退一步做
-        归一化子串比对——模型抄原话时经常把全角引号、空格换个样子。
-        """
+    def _trust_evidence(
+        quote: str,
+        rows: list[Any],
+        *,
+        required_user_id: str = "",
+    ) -> float | None:
+        """这句原话在哪条素材里（带说话人归属校验；核不上返回 None）。"""
 
         text = str(quote or "").strip()
         if not text or not rows:
             return None
-        hits, at = _match_source([], text, rows)
+        req = str(required_user_id or "").strip() or None
+        hits, at = _match_source([], text, rows, required_user_id=req)
         if hits:
             return float(at or 0.0)
         target = _trust_norm(text)
         if len(target) < 2:
             return None
-        for _event_id, body, stamp in rows:
+        for row in rows:
+            body = str(row[1] or "")
+            stamp = float(row[2] or 0.0)
+            speaker = row[3] if len(row) > 3 else None
+            if speaker == "__self__":
+                continue
+            if req and speaker is not None and speaker != req:
+                continue
             body_norm = _trust_norm(body)
             if not body_norm:
                 continue
@@ -825,12 +862,18 @@ class Consolidator:
         for item in self._rows(payload.get("merge")):
             keep = self._int(item.get("keep_id"))
             drops = [self._int(value) for value in (item.get("drop_ids") or [])]
-            drops = [value for value in drops if value]
+            drops = [value for value in drops if value and value != keep]
             text = str(item.get("text") or "").strip()
             if keep and text:
                 self.memory.db.update_memory(keep, content=text[:200], tier="gist")
             for drop in drops:
-                self.memory.fold(drop, text=text, when=now)
+                if keep:
+                    self.memory.supersede(
+                        drop, by=keep, why="合并去重", when=now, via="consolidate_merge"
+                    )
+                    self.memory.fold(drop, text="", when=now)
+                else:
+                    self.memory.fold(drop, text=text, when=now)
                 result.folded += 1
             if keep and (text or drops):
                 result.merged += 1
@@ -863,6 +906,20 @@ class Consolidator:
         # 提示词里那一类（每类最多 6 条）就全是废话了。
         # 除了这一轮写到的人，材料里出现的人一起过一遍——这样早先攒下来的重复
         # 也能在她第一次睡觉整理时清掉。
+        for item in self._rows(payload.get("retire_facts")):
+            user_id = str(item.get("user_id") or "").strip()
+            fact_id = self._int(item.get("fact_id") or item.get("id"))
+            if not self._known(user_id, known) or not fact_id:
+                continue
+            outcome = self.profiles.retire_fact(
+                session_id,
+                user_id,
+                fact_id,
+                reason=str(item.get("reason") or ""),
+                now=now,
+            )
+            if outcome.get("ok"):
+                result.facts_retired += 1
         for user_id in sorted(set(touched_facts) | set(list(known)[:12])):
             merged = self.profiles.dedupe_facts(session_id, user_id)
             if merged:

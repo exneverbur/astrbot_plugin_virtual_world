@@ -1270,6 +1270,9 @@ class VirtualWorldEngine:
             # 写记忆时"明天"要换算成日期，用的是她那边的现在（世界时钟）
             now=self._now,
         )
+        from .memory_v2.index_queue import MemoryIndexQueue
+        self.memory_index_queue = MemoryIndexQueue(self)
+        self.memory.set_on_written(self.memory_index_queue.enqueue)
         # 用户画像：一人一份（按"她"存），记忆回答"发生过什么"，它回答"这个人是谁"
         self.profiles = ProfileStore(
             self.db.raw, world, group_of=self.state_key, now=self._now
@@ -3725,6 +3728,13 @@ class VirtualWorldEngine:
     async def _semantic_memory_rerank(self, memories: list[Any], *, query: str, limit: int) -> list[Any]:
         return await subsystems_for(self).topic_pipeline._semantic_memory_rerank(memories, query=query, limit=limit)
 
+    async def drain_memory_index_for_tests(self, limit: int=64) -> int:
+        queue = getattr(self, 'memory_index_queue', None)
+        return await queue.drain(limit=limit) if queue is not None else 0
+
+    async def recall_memories_for_reply(self, *, session_id: str, persona_id: str='', node_id: str='', focus_user: str='', query: str='', limit: int=5, exclude_action_scenes: bool=True, include_superseded: bool=False, now: float | None=None) -> tuple[list[Any], str]:
+        return await subsystems_for(self).topic_pipeline.recall_memories_for_reply(session_id=session_id, persona_id=persona_id, node_id=node_id, focus_user=focus_user, query=query, limit=limit, exclude_action_scenes=exclude_action_scenes, include_superseded=include_superseded, now=now)
+
     def memory_warm_state(self) -> dict[str, Any]:
         return subsystems_for(self).topic_pipeline.memory_warm_state()
 
@@ -4958,8 +4968,8 @@ class VirtualWorldEngine:
     def _followup_actions(self, actions: list[Any], *, depth: int, after_search: bool) -> tuple[list[Any], list[str]]:
         return subsystems_for(self).tick_schedule._followup_actions(actions, depth=depth, after_search=after_search)
 
-    async def _tick_plan(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, *, depth: int) -> None:
-        return await subsystems_for(self).tick_schedule._tick_plan(state, node, outcome, depth=depth)
+    async def _tick_plan(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, *, depth: int, allow_drowsy: bool=False) -> None:
+        return await subsystems_for(self).tick_schedule._tick_plan(state, node, outcome, depth=depth, allow_drowsy=allow_drowsy)
 
     async def maybe_decide(self, session_id: str, *, force: bool=False) -> TickOutcome | None:
         return await subsystems_for(self).tick_schedule.maybe_decide(session_id, force=force)

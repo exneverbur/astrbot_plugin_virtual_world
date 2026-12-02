@@ -210,6 +210,7 @@ from ..json_actions import (
 )
 from .. import memory_supersede
 from ..memory import INNER, INTERACTION, SCENE, MemoryEngine
+from ..memory_v2.associative_recall import build_proactive_query
 from ..models import (
     ActionDef,
     ChainStep,
@@ -2137,13 +2138,13 @@ class TickScheduleSubsystem(EngineComponent):
             persona_id = str(self.scope_id(scope) or "")
         except Exception:
             persona_id = ""
-        # 依赖要对得上"现在这批工具"：工具改过就该失效（P3-3 已写清原因）
-        current = knowledge.dependency_hash(*sorted(self.available_tools()))
+        # 依赖要对得上该经验用到的局部工具（新装无关插件不再误杀已有能力经验）
+        avail = sorted(self.available_tools())
         picked = []
         for item in context_pack.select_knowledge(
             rows, scope=scope, persona_id=persona_id, limit=limit, now=float(now or self._now())
         ):
-            if item.dependency and item.dependency != current:
+            if item.dependency and not knowledge.local_dependency_ok(item, avail)[0]:
                 continue
             picked.append(item)
         return picked
@@ -2468,18 +2469,20 @@ class TickScheduleSubsystem(EngineComponent):
             return []
         if not rows:
             return []
-        current = knowledge.dependency_hash(*sorted(self.available_tools()))
+        avail = sorted(self.available_tools())
+        current = knowledge.dependency_hash(*avail)
         downgraded: list[dict[str, Any]] = []
         for row in rows:
             item = knowledge.from_row(row)
             if item is None:
                 continue
-            if not knowledge_review.needs_downgrade(row, current_dependency=current):
+            if not knowledge_review.needs_downgrade(row, available_tools=avail):
                 continue
             old = item.dependency
+            _ok, reason = knowledge.local_dependency_ok(item, avail)
             past = knowledge.deprecate(
                 item,
-                note=knowledge_review.downgrade_reason(old, current),
+                note=reason or knowledge_review.downgrade_reason(old, current),
                 now=stamp,
             )
             downgraded.append(await self.db.call("save_capability_experience", past.as_dict()))
@@ -4846,6 +4849,7 @@ class TickScheduleSubsystem(EngineComponent):
                 flags
                 and state.current_plan is None
                 and state.current_action is None
+                and state.state != STATE_DROWSY
                 and self._forced_plan_allowed(state)
             ):
                 for flag in flags:
@@ -5486,19 +5490,6 @@ class TickScheduleSubsystem(EngineComponent):
                 startled=int(state.startled_count or 0),
             )
             state.sleep_started_at = 0
-            # 睡醒给她一次机会说早安（发不发、发给谁由她自己定，一天一次）。
-            # 只在早上那几个小时里给：下午三点补醒说「早」听着像机器（用户 m01365），
-            # 这次机会直接作废，免得晚上又冒一句。
-            if 5 <= self.local_now().hour < 11:
-                await self._maybe_say_goodmorning(state, node, outcome)
-            else:
-                state.goodmorning_day = self.world_day_key(self._now())
-                await self._log_event(
-                    state,
-                    "goodmorning",
-                    {"said": False, "note": "醒得不是早上"},
-                    outcome=outcome,
-                )
 
         # 行动完成 -> 记忆
         if definition is not None:
@@ -5527,6 +5518,23 @@ class TickScheduleSubsystem(EngineComponent):
                     # 计划中途换过 / 已经有新的安排排到前面：这一步不是计划的了，
                     # 不能顺手把排在她前面的动作标成"做过了"
                     outcome.notes.append("计划已经有别的安排了，这一步不再往后推")
+
+        if definition is not None and definition.id == "sleep":
+            # 睡醒给她一次机会说早安（发不发、发给谁由她自己定，一天一次）。
+            # 只在早上那几个小时里给：下午三点补醒说「早」听着像机器（用户 m01365），
+            # 这次机会直接作废，免得晚上又冒一句。
+            # 放在 current_action / state 归零并推进计划之后：否则 `_tick_plan` 会因仍在睡觉而吞掉早安，
+            # 甚至让上面的 `advance(state)` 把刚生成的早安第一步误标成已完成。
+            if 5 <= self.local_now().hour < 11:
+                await self._maybe_say_goodmorning(state, node, outcome)
+            else:
+                state.goodmorning_day = self.world_day_key(self._now())
+                await self._log_event(
+                    state,
+                    "goodmorning",
+                    {"said": False, "note": "醒得不是早上"},
+                    outcome=outcome,
+                )
 
         await self._log_event(
             state,
@@ -5799,16 +5807,9 @@ class TickScheduleSubsystem(EngineComponent):
                     valence=state.valence,
                 )
             return
-        # 动作记忆流水账（P1）：同一处、同一个动作在配置窗口（默认 30 分钟）内合并成
-        # 一条，刷新时间与 occurrence，不再每个 tick 新写一行。
-        self.memory.remember_action(
-            session_id=state.session_id,
-            persona_id=str(action.get("persona_id", "")),
-            node_id=state.node_id,
-            label=label,
-            weight=0.3,
-            now=self._now(),
-        )
+        # Phase 2（ND-2）：日常自主动作流水账（发呆/散步/看书等）已在 daily_experiences /
+        # recent_events 中留痕，不再写入 node_memory，避免稀释真实对话记忆的召回名额。
+        return
 
     async def _autonomous_system_prompt(
         self,
@@ -5834,23 +5835,31 @@ class TickScheduleSubsystem(EngineComponent):
         # 上一拍有句话没送到：续说 / 追问这一轮也告诉她（取走即清，同一条只说一次）
         miss = self._take_delivery_miss_note(state)
         notes = ([miss] if miss else []) + list(extra_notes or [])
+        recent_chat = self.chat_window(state, home)
+        proactive_q, focus_uid = build_proactive_query(recent_chat)
+        recalled_memories, _ = await self.recall_memories_for_reply(
+            session_id=state.session_id,
+            persona_id="",
+            node_id=state.node_id,
+            focus_user=focus_uid,
+            query=proactive_q,
+            limit=3,
+            exclude_action_scenes=True,
+            include_superseded=memory_supersede.wants_history(proactive_q),
+            now=self._now(),
+        )
         return self.prompts.build_autonomous_system_prompt(
             persona_text=persona_text,
             state=state,
             node=self.node(state.node_id),
             available_tools=self.available_tools(),
-            memories=self.memory.recall(
-                session_id=state.session_id,
-                persona_id="",
-                node_id=state.node_id,
-                limit=3,
-            ),
+            memories=recalled_memories,
             engagement_hint=self.engagement.hint(state),
             max_messages=say_limit,
             # 取窗口的会话必须**和 current_session 是同一个**：不然这里按代表会话
             # 的额度取（目标会话的话被挤进"别处听到的"），她续说时聊的根本不是
             # 自己刚在说话的那个地方，已回应过的历史也补不齐。
-            recent_chat=self.chat_window(state, home),
+            recent_chat=recent_chat,
             reasoning=True,
             style_block=style_text,
             hidden_actions=blocked_actions,
@@ -6418,10 +6427,11 @@ class TickScheduleSubsystem(EngineComponent):
         outcome: TickOutcome,
         *,
         depth: int,
+        allow_drowsy: bool = False,
     ) -> None:
         if depth > self.world.limits.max_action_chain_depth:
             return
-        if state.state == STATE_DROWSY:
+        if state.state == STATE_DROWSY and not allow_drowsy:
             # 临睡期里计划不推进：她正打着盹，"睡觉"那一步已经揣在手里了，
             # 这时候放计划往前走就等于当晚没打盹——下一拍又直接躺下了。
             return
@@ -6577,7 +6587,7 @@ class TickScheduleSubsystem(EngineComponent):
             node = self.node(state.node_id) or self.node(self.default_node_id())
             if state.current_action is not None or active_plan(state) is not None:
                 return None
-            if state.is_sleeping:
+            if state.is_sleeping or state.state == STATE_DROWSY:
                 return None
             # 这一组的主会话可能根本收不到她的话（线上那回：组主页挂在 WebUI 测试私聊上，
             # 25 段主动开口全进了那儿，主人一条没收到）。开口之前先把"他现在在哪个会话"
@@ -6658,7 +6668,14 @@ class TickScheduleSubsystem(EngineComponent):
             elif not outcome.live_messages:
                 outcome.add_speech(outcome.narration, outcome.narration_target)
             outcome.narration = ""
-        if outcome.messages or outcome.live_messages or outcome.debug_messages:
+        if (
+            outcome.messages
+            or outcome.routed
+            or outcome.images
+            or outcome.routed_images
+            or outcome.live_messages
+            or outcome.debug_messages
+        ):
             await self._deliver(outcome)
         return outcome
 
@@ -7781,7 +7798,7 @@ class TickScheduleSubsystem(EngineComponent):
         但仍然守冷却和一个专门的每小时上限，避免来回走 + 反复决策把 token 烧光。
         """
 
-        if not self.world.decider.enabled or state.is_sleeping:
+        if not self.world.decider.enabled or state.is_sleeping or state.state == STATE_DROWSY:
             return
         if state.current_plan is not None or state.current_action is not None:
             return
@@ -7882,14 +7899,21 @@ class TickScheduleSubsystem(EngineComponent):
             plan_topic_note = await self.topic_hint(state, session_id=outcome.session_id)
         # 配额用尽的动作：计划里既不列出来，也不接受模型写它
         blocked_actions = self._hidden_actions(state)
+        plan_memories, _ = await self.recall_memories_for_reply(
+            session_id=state.session_id,
+            persona_id="",
+            node_id=state.node_id,
+            query="",
+            limit=4,
+            exclude_action_scenes=False,
+            now=self._now(),
+        )
         system_prompt = self.prompts.build_autonomous_system_prompt(
             persona_text=persona_text,
             state=state,
             node=node,
             available_tools=self.available_tools(),
-            memories=self.memory.recall(
-                session_id=state.session_id, persona_id="", node_id=state.node_id, limit=4
-            ),
+            memories=plan_memories,
             engagement_hint=self.engagement.hint(state),
             max_messages=say_limit,
             # 计划轮**没有**明确目标会话（她还没决定说给谁）：故意不传 session_id，
@@ -8193,9 +8217,22 @@ class TickScheduleSubsystem(EngineComponent):
             except Exception:
                 chat_lines = []
         situation = self._speech_situation(state, node)
+        proactive_q, focus_uid = build_proactive_query(
+            chat_rows or recent_chat,
+            extra_text=str(getattr(action, "intent", "") or ""),
+            focus_user=str(getattr(action, "target", "") or ""),
+        )
         try:
-            remembered = self.memory.recall(
-                session_id=state.session_id, persona_id="", node_id=state.node_id, limit=4
+            remembered, _ = await self.recall_memories_for_reply(
+                session_id=state.session_id,
+                persona_id="",
+                node_id=state.node_id,
+                focus_user=focus_uid,
+                query=proactive_q,
+                limit=4,
+                exclude_action_scenes=True,
+                include_superseded=memory_supersede.wants_history(proactive_q),
+                now=self._now(),
             )
         except Exception:
             remembered = []

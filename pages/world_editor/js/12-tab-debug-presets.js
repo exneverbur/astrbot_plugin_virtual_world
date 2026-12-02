@@ -715,7 +715,7 @@ function wizardTemperamentStep(body) {
   drawSliders();
   body.appendChild(grid);
   body.appendChild(
-    el("p", "muted", "先选整体感觉；想细调再拖下面的滑块。只改主动程度、群聊活跃度、黏人和一次说几句。"),
+    el("p", "muted", "先选整体感觉（改说话节奏）；想细调可拖下面的滑块（含生活丰富度）。"),
   );
   body.appendChild(sliderBox);
 }

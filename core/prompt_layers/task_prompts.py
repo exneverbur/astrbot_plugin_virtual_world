@@ -1320,10 +1320,6 @@ class TaskPromptsLayer(PromptLayerComponent):
             "- talk 只放**今天听到、以后能当谈资**的具体事（最多 3 条，每条 40 字以内）："
             "要有人做了什么、有什么结果；每条都给 quote（材料里那句原话的一小段），"
             "quote 对不上材料就别写——那是以后要往外说的素材，宁可少一条；\n"
-            "- trust 是**可选**的：只写「这几天这个人的话在她心里更可信 / 更不可信了一点」，"
-            "delta 在 -0.05~0.05 之间，每人每类最多一条，**必须给 evidence（材料里的原话）**，"
-            "核不上就整条不要；它是她心里的印象，**不是「要不要听他的」的概率**，"
-            "没人明显变可信/不可信就干脆不给这个字段；\n"
             "- 关系可以升也可以降：该升级就写升级，你自己想清楚了也可以写降级"
             "（朋友退回群友、恋人退回朋友、甚至翻脸）——同类关系（群友 / 朋友 / 闺蜜 / "
             "男友 / 女友）她身上只会留最新那条，旧的那条自动变成「曾经」，所以"
@@ -1371,14 +1367,12 @@ class TaskPromptsLayer(PromptLayerComponent):
                 '  "merge": [{"keep_id": 12, "drop_ids": [13, 14], "text": "合并后的一句"}],\n'
                 '  "supersede": [{"old": 12, "by": 13, "why": "一句话：为什么旧的那条作废"}],\n'
                 '  "facts": [{"user_id": "QQ号", "kind": "喜好|厌恶|习惯|基本信息|关系|约定|近况", '
-                '"text": "关于他的事", "evidence": "他的原话", "confidence": 0.8}],\n'
+                '"text": "关于他的事", "time_phrase": "可选：如明天/下周三", '
+                '"evidence": "他的原话", "confidence": 0.8}],\n'
                 '  "relations": [{"user_id": "QQ号", "type": "主人|男友|朋友|闺蜜|家人|讨厌的人…", '
                 '"asserted_by": "她的判断|他自称", "evidence": "原话", "confidence": 0.8}],\n'
                 '  "digests": {"QQ号": "这个人的画像速写（40 字内）"},\n'
                 '  "affinity": [{"user_id": "QQ号", "delta": 1, "reason": "为什么"}],\n'
-                '  "trust": [{"person_id": "QQ号", "delta": 0.03, '
-                '"kind": "promise|advice|help", "reason": "为什么", '
-                '"evidence": "材料里那句原话的一小段"}],\n'
                 '  "forget": [{"id": 31, "text": "折叠成一句要点", "reason": "为什么可以忘掉"}],\n'
                 '  "talk": [{"summary": "今天听到、以后能当谈资的一件事（40 字内，'
                 '谁做了什么、结果怎样）", "quote": "材料里那句原话的一小段"}],\n'
@@ -1402,6 +1396,16 @@ class TaskPromptsLayer(PromptLayerComponent):
         )
         return system, user
 
+    def _event_pronoun(self, pronoun: str = "") -> str:
+        """事件提示词里统一使用的人物代词（兼容 SimpleNamespace 桩调用）。"""
+
+        explicit = str(pronoun or "").strip()
+        if explicit:
+            return explicit
+        world = getattr(self, "world", None)
+        gender = getattr(world, "gender", None) if world is not None else None
+        return pronoun_for(gender) if gender else "她"
+
     def build_event_package_prompt(
         self,
         *,
@@ -1419,136 +1423,151 @@ class TaskPromptsLayer(PromptLayerComponent):
         chat_summary: str = "",
         current_action: str = "",
         recent_hooks: list[str] | None = None,
+        time_line: str = "",
+        weather_line: str = "",
+        retry_feedback: str = "",
+        pronoun: str = "",
     ) -> tuple[str, str]:
-        """让打杂模型编一件她身边发生的事（返回 system, user）。
+        """让打杂模型编一件角色身边发生的事（返回 system, user）。
 
-        这个提示词是**裁剪过**的：只带简易人设、她此刻在哪在做什么、这条线索的来龙去脉，
-        不带世界规则、动作表、聊天记录——编一件小事用不上那些，带了反而分散注意力。
-
-        T15-S1 起多带两样（都不是全量聊天记录）：
-        ``current_action`` 是她此刻手上正在做的事，``chat_summary`` 是最近几条对话的
-        摘要；新事件至少要跟其中之一、或者跟地点有一处能指认的关联，否则就是凭空
-        冒出的事。``stake`` 则要求模型写清"输了会失去什么"，质量闸要拿它把关。
+        按 ``tier`` 裁剪 JSON 字段与规则，注入此刻时段/天气及质检重试反馈，
+        并跟随角色性别代词保持视角一致。
         """
 
+        p = self._event_pronoun(pronoun)
+        _tier_key = str(tier or "small").strip().lower()
+        if _tier_key not in ("micro", "small", "big"):
+            _tier_key = "small"
+
         tier_note = {
-            "micro": "微事件：只影响她自己的状态，不需要她做选择（options 留空）。",
-            "small": "小事件：她要做个选择，给 2~3 个选项。",
-            "big": "大事件：影响比较大，她可能需要找人商量，给 2~3 个选项。",
-        }.get(str(tier), "小事件：她要做个选择，给 2~3 个选项。")
-        # T15：大事件不留"全身而退"的选项（用户 2026-10-23：大事得有点分量、带点危险）。
-        # 小事件仍留退路，否则日常每件都变成赌命；微事件没有选项，这条整条不出。
-        _tier_key = str(tier).strip().lower()
-        if _tier_key == "big":
-            escape_note = (
-                "- 最多留一个「先躲开」，**不许给「全身而退」的路**：大事件没有"
-                "「不管就没事了」这种选项；躲开的那一条也要在 risk 里写清代价"
-                "（这事会找上门 / 机会就没了 / 对方记恨她）；\n"
+            "micro": f"微事件：只影响{p}自己的状态，不需要做选择（不输出 options）。",
+            "small": f"小事件：{p}要做个选择，给 2~3 个选项。",
+            "big": f"大事件：影响比较大，{p}可能需要找人商量，给 2~3 个选项。",
+        }[_tier_key]
+
+        if _tier_key == "micro":
+            json_template = (
+                "{\n"
+                '  "title": "这件事的短标题（8 字以内）",\n'
+                f'  "scene": "一句话：{p}此刻在哪、在做什么",\n'
+                f'  "lead": "一句话：这件事是从哪儿来的（{p}本来在做什么 / 什么东西先有了动静 / '
+                '谁先开的口）——不依赖上下文就能读懂",\n'
+                f'  "place_name": "这件事发生在哪（优先写{p}此刻所在的地名；只有顺着当前动作或最近聊天明显指向别处时，才写别处）",\n'
+                '  "hook": "一句话：发生了什么（具体、有画面，不要抽象）",\n'
+                '  "tier": "micro",\n'
+                '  "mode": "real|imagined",\n'
+                '  "outcome": "直接发生的结果（一句话，具体）",\n'
+                '  "effects": {"valence": -0.02},\n'
+                '  "abilities": {"dexterity": -0.01},\n'
+                f'  "memory": "{p}自己会以第一人称「我」记住的一句话（可以留空）"\n'
+                "}\n"
             )
-        elif _tier_key == "micro":
-            escape_note = ""
+            tier_rules = (
+                f"- 只写{p}当下碰到的一点小波澜或小体验：不用拆选项，直接写出 `outcome`、`effects`、`abilities`；\n"
+                "- abilities 只能从 stamina（体力）/ wits（智力）/ dexterity（灵巧）/ "
+                "composure（心性）里选，幅度保持微小（±0.02 以内）；\n"
+                "- effects 只改受影响的项（valence/affect/energy/loneliness/curiosity/boredom），"
+                "同样保持微小（±0.05 以内）；\n"
+            )
         else:
-            escape_note = (
-                "- 选项里要有一个「先放一放」的退路（no_check: true），"
-                "但它的 risk 也要写清代价（事情黄了、机会没了）；\n"
+            if _tier_key == "big":
+                escape_note = (
+                    "- 最多留一个「先躲开」，**不许给「全身而退」的路**：大事件没有"
+                    "「不管就没事了」这种选项；躲开的那一条也要在 risk 里写清代价"
+                    f"（这事会找上门 / 机会就没了 / 对方记恨{p}）；\n"
+                    "- **必须带来真实的冲突、风险或两难**（不要写成轻松顺遂、皆大欢喜的好事）："
+                    f"{p}必须承受压力或代价；凡事涉纠葛、判断会分岔的，鼓励设成 `need_intervene` 向人求助；\n"
+                )
+                escape_option = (
+                    '              {"desc": "换个更稳的做法", "abilities": ["composure"],'
+                    ' "risk": "…"}],\n'
+                )
+            else:
+                escape_note = (
+                    "- 选项里要有一个「先放一放」的退路（no_check: true），"
+                    "但它的 risk 也要写清代价（事情黄了、机会没了）；\n"
+                    "- **要写具体麻烦、卡壳、失误、冲突或两难取舍**（例如东西被浪冲走、设备卡住、被路人纠缠、两头为难），"
+                    "**禁止写成毫无压力的纯正面小确幸**（纯放松或偶遇好评留给 `micro` 微事件）；"
+                    "遇到拿不准或有人帮忙会更好的情况，鼓励设为 `need_intervene`；\n"
+                )
+                escape_option = (
+                    '              {"desc": "先不管，去干别的", "no_check": true,'
+                    ' "risk": "…"}],\n'
+                )
+
+            json_template = (
+                "{\n"
+                '  "title": "这件事的短标题（8 字以内）",\n'
+                f'  "scene": "一句话：{p}此刻在哪、在做什么",\n'
+                f'  "lead": "一句话：这件事是从哪儿来的（{p}本来在做什么 / 什么东西先有了动静 / '
+                '谁先开的口）——不依赖上下文就能读懂",\n'
+                f'  "place_name": "这件事发生在哪（优先写{p}此刻所在的地名；只有顺着当前动作或最近聊天明显指向别处时，才写别处）",\n'
+                '  "hook": "一句话：发生了什么（具体、有画面，不要抽象）",\n'
+                f'  "stake": "这件事要是没成，{p}会失去什么（一句话、具体、不超过 30 字）",\n'
+                '  "stake_kind": "energy|relation|item|opportunity|none",\n'
+                f'  "tier": "{_tier_key}",\n'
+                '  "kind": "solo|need_intervene",\n'
+                '  "mode": "real|imagined",\n'
+                '  "span": "scene|hours|days",\n'
+                '  "exclusivity": "ambient|exclusive",\n'
+                '  "difficulty": 0.5,\n'
+                '  "critical": false,\n'
+                f'  "options": [{{"desc": "{p}会怎么处理（写动作，别写台词）",\n'
+                '               "abilities": ["wits"],\n'
+                f'               "risk": "这个做法要是没成，{p}会失去什么（≤15 字）"}},\n'
+                '              {"desc": "另一个做法", "abilities": ["dexterity"], "risk": "…"},\n'
+                + escape_option
+                + '  "followup": {"success": "如果成了，下一步会怎样",\n'
+                '               "fail": "如果没成，会怎样"},\n'
+                f'  "memory": "{p}自己会以第一人称「我」记住的一句话（可以留空）"\n'
+                "}\n"
             )
-        # T16：范例里的最后一个选项也跟着档位走——big 档**不能**示范 no_check，
-        # 否则模型照着抄，代码里的护栏（解析时强剥 no_check）就白设了。
-        if _tier_key == "big":
-            escape_option = (
-                '              {"desc": "换个更稳的做法", "abilities": ["composure"],'
-                ' "risk": "…"}],\n'
+            tier_rules = (
+                "- abilities 只能从 stamina（体力）/ wits（智力）/ dexterity（灵巧）/ "
+                "composure（心性）里选；\n"
+                + escape_note
+                + "- difficulty 是这件事本身的难度：0.2 很轻松，0.5 得费点劲，0.8 相当棘手；\n"
+                f"- critical 只有在这件事**危险或紧急、{p}必须先处理完**时才填 true"
+                "（例如被人跟着、正在下大雨回不去、屋里进了一只大虫子）；\n"
+                "- span 是这件事要拖多久：**这一回合里就能收尾**的写 scene；"
+                "要拖上几个钟头（等一趟车、陪人排一次队、做一顿费事的饭）写 hours；"
+                "要跨天才完（等一个回信、等零件寄到、一件件收拾旧东西）写 days；拿不准就写 scene；\n"
+                f"- exclusivity 只有在这件事**会占满{p}全部心思、别的事都插不进来**时才写 exclusive"
+                "（例如正在处理一场急事、正在跟人谈一件要紧的事）；顺路碰上、随手做掉的小事一律 ambient；\n"
+                f"- 涉及判断、涉及别人、结果会分岔的事用 need_intervene（{p}会开口找人商量）；\n"
+                f"- **stake 是{p}真会失去的东西**（≤30 字）：别写「一切」「尊严」「很重要」这种套话；\n"
+                f"- **每个选项都要写 risk**（≤15 字）：这个做法没成会失去什么，要跟 stake 对得上，别所有选项都写同一句；\n"
+                f"- **stake_kind 必须归类**：energy（耗体力）/ relation（伤关系）/ "
+                "item（丢坏东西）/ opportunity（错过机会）/ none（说不清）；没成时系统按此扣代价；\n"
             )
-        else:
-            escape_option = (
-                '              {"desc": "先不管，去干别的", "no_check": true,'
-                ' "risk": "…"}],\n'
-            )
+
+        common_rules = (
+            "- 事件必须符合此刻的时段与天气（大晴天不要写突然被雨淋，大白天不要写走夜路、夜市或末班地铁）；\n"
+            f"- 只有发生在想象、游戏、剧情里的事才用 mode: imagined（{p}的实际位置不变）；\n"
+            f"- **地点自洽**：优先写在{p}此刻所在的地点，只能使用这里本来就有的东西和设施；"
+            f"只有顺着{p}此刻正在做的事或最近聊天，事情才可发生在别处并把 place_name 写成那个别处；\n"
+            "- **人物指代要清晰**：出现别人时，必须是场景里的具体角色（店员、邻居、同事、路人…）并写明是谁；"
+            f"**禁止**写「对方」「他」「你」做了某事——那会让{p}误以为是正在聊天的群友做的；\n"
+            f"- **lead 和 hook 分工**：lead 写清来路（{p}本来在做什么 / 什么先有了动静，优先接上"
+            f"{p}手头正在做的事，并明说出来因为群里看不见系统动作），hook 只写这一刻发生了什么，"
+            "两条不许互相复述，不要写「不知怎么的」「莫名其妙」；\n"
+            "- **一件小事只写一个细节**：不要用「先…然后…」把两件事串成因果总结；"
+            "题材里给的例子只是方向，禁止照抄物件、人物或地点；\n"
+            f"- **memory 是唯一用第一人称「我」写的字段**：写事实（在哪、发生了什么、怎么处理、结果），"
+            "不要写成经验或教训（不要出现「应该」「下次要」）；\n"
+            f"- 不要写{p}的台词，也不要提到「选项」「判定」「概率」。"
+        )
+
         system = (
-            "你在给一个角色编一件她身边刚发生的事。可以是一件小事，"
-            "也可以是一件需要她认真对待的事——不是任务、不是剧情大纲、不是给用户看的命题作文。\n"
+            f"你在给一个角色编一件{p}身边刚发生的事。可以是一件小事，"
+            "也可以是一件需要认真对待的事——不是任务、不是剧情大纲、不是命题作文。\n"
             "只输出一个 JSON 对象，不要解释、不要 Markdown 代码块。\n"
             "输出格式：\n"
-            "{\n"
-            '  "title": "这件事的短标题（8 字以内）",\n'
-            '  "scene": "一句话：她此刻在哪、在做什么",\n'
-            '  "lead": "一句话：这件事是从哪儿来的（她本来在做什么 / 什么东西先有了动静 / '
-            '谁先开的口）——不依赖上下文就能读懂",\n'
-            '  "place_name": "这件事发生在哪（就在她现在这个地方就写那个地名；发生在别处或者外面，'
-            '就写别处，例如「商业街」）",\n'
-            '  "hook": "一句话：发生了什么（具体、有画面，不要抽象）",\n'
-            '  "stake": "这件事要是没成，她会失去什么（一句话、具体、不超过 30 字）",\n'
-            '  "stake_kind": "energy|relation|item|opportunity|none",\n'
-            '  "tier": "micro|small|big",\n'
-            '  "kind": "solo|need_intervene",\n'
-            '  "mode": "real|imagined",\n'
-            '  "span": "scene|hours|days",\n'
-            '  "exclusivity": "ambient|exclusive",\n'
-            '  "difficulty": 0.5,\n'
-            '  "critical": false,\n'
-            '  "options": [{"desc": "她会怎么处理（写动作，别写台词）",\n'
-            '               "abilities": ["wits"],\n'
-            '               "risk": "这个做法要是没成，她会失去什么（≤15 字）"},\n'
-            '              {"desc": "另一个做法", "abilities": ["dexterity"], "risk": "…"},\n'
-            + escape_option
-            + '  "followup": {"success": "如果成了，下一步会怎样",\n'
-            '               "fail": "如果没成，会怎样"},\n'
-            '  "outcome": "微事件专用：直接发生的结果",\n'
-            '  "effects": {"valence": -0.02},\n'
-            '  "abilities": {"dexterity": -0.01},\n'
-            '  "memory": "她自己会记住的一句话（可以留空）"\n'
-            "}\n"
-            "规则：\n"
+            + json_template
+            + "规则：\n"
             f"- {tier_note}\n"
-            "- abilities 只能从 stamina（体力）/ wits（智力）/ dexterity（灵巧）/ "
-            "composure（心性）里选；\n"
-            + escape_note
-            + "- difficulty 是这件事本身的难度：0.2 很轻松，0.5 得费点劲，0.8 相当棘手；\n"
-            "- critical 只有在这件事**危险或紧急、她必须先处理完**时才填 true"
-            "（例如被人跟着、正在下大雨回不去、屋里进了一只大虫子）；\n"
-            "- span 是这件事要拖多久：**这一回合里就能收尾**的写 scene；"
-            "要拖上几个钟头（等一趟车、陪人排一次队、做一顿费事的饭）写 hours；"
-            "要跨天才完（养伤、等一个回信、一件件收拾旧东西）写 days；拿不准就写 scene；\n"
-            "- exclusivity 只有在这件事**会占满她全部心思、别的事都插不进来**时才写 exclusive"
-            "（例如正在处理一场急事、正在跟人谈一件要紧的事）；顺路碰上、随手做掉的小事一律 ambient；\n"
-            "- 涉及判断、涉及别人、结果会分岔的事用 need_intervene（她会开口找人商量）；\n"
-            "- 只有发生在想象、游戏、剧情里的事才用 mode: imagined（她的实际位置不变）；\n"
-            "- **这件事必须和上面那个地点的描述对得上**：只能用那里本来就有的东西和设施，"
-            "不要凭空给这个地点加东西（书房里不会突然出现自动售货机）；"
-            "想不出合适的事，就写一件这里常见的小事；\n"
-            "- **这件事里如果还有别人，必须是这个地点里的具体角色**（店员、邻居、同事、"
-            "公交上的人、路上的小孩…），并且明确写清是谁；**绝对不要**写「对方」「他」「你」"
-            "做了某个动作——那会让她以为正在跟她聊天的人做了这件事，开始对着用户抱怨一个"
-            "用户根本没做过的动作。跟她聊天的人不在这件事里；\n"
-            "- 结果要具体，别写「发生了一些事」这种空话；\n"
-            "- **lead 和 hook 分工**：lead 交代来路（她本来在做什么 / 什么东西先有了动静 / "
-            "谁先开的口），hook 只写这一刻发生了什么；两条不许互相复述；\n"
-            "- **来路必须写实**：lead 里的那件事她真做过、或者亲眼看见过（刚才也行，"
-            "今天早些时候也行）；不要拿她没经历过的背景当前因，也不要写「不知怎么的」"
-            "「莫名其妙」这种一开口就断了的话；\n"
-            "- **新事件要接得上她此刻正在做的事**：她手上正拿着什么、正在忙什么，"
-            "这件事就从那儿起头（动作本身可以是起因、是打断、是做到一半出的岔子）；\n"
-            "- **但用户看不见她此刻在做什么**——她那些动作只在系统里，聊天里没人看得见。"
-            "所以 lead 必须把这件事明说出来（她本来在做什么、手边是什么东西），"
-            "不能假设听众已经知道她在忙什么；\n"
-            "- 实在接不上手头的事，就写此刻这个地方本来就会发生的一件小事，"
-            "同样要能从 lead 一句话看懂它为什么发生；\n"
-            "- stake 要具体：写清「这件事要是没成，她会失去什么」（≤30 字），"
-            "不要写「一切」「尊严」「很重要」这种套话；\n"
-            "- **stake 是她真会失去的东西**：这件事没成，stake 里写的那样就没了——"
-            "所以选项要按「拿什么去赌」来设计，别把她输不起的东西当修辞用；\n"
-            "- 每个选项都要写 risk：这个做法要是没成，她会失去什么（≤15 字）；"
-            "risk 要跟 stake 对得上，别所有选项都写同一句；\n"
-            "- **stake_kind 是 stake 的归类，必须填**：energy（耗她的体力）/ "
-            "relation（伤她跟某个人的关系）/ item（丢了、坏了东西）/ "
-            "opportunity（错过一次机会）/ none（实在说不清）；"
-            "没成的时候系统按这个扣代价，填错就等于她白输一场；\n"
-            "- 题材里给的例子只是**方向**：禁止照抄其中任何一条，"
-            "写出来的物件、人物、地点必须跟它们不一样；\n"
-            "- **一件小事只写一个细节**：不要用「先…然后…」把两件事串成因果总结；\n"
-            "- memory 要用**第一人称**写她经历的这件事（在哪、发生了什么、她怎么做、结果如何），"
-            "写事实，不要写成经验或建议（不要出现「应该」「下次要」）；\n"
-            "- 不要写她的台词，也不要提到「选项」「判定」「概率」。"
+            + tier_rules
+            + common_rules
         )
         if genre:
             name = str(genre.get("name") or "").strip()
@@ -1573,7 +1592,7 @@ class TaskPromptsLayer(PromptLayerComponent):
             if places:
                 system += (
                     f"- 通常发生在：{'、'.join(places)}"
-                    "（也可以就在她现在这个地方，但得跟场景描述对得上）\n"
+                    f"（**优先就地改编在{p}此刻所在的地点**；只有当前动作或聊到的事明确指向别处时，才改写到别处）\n"
                 )
             cast = _values(genre.get("cast"))
             if cast:
@@ -1590,20 +1609,33 @@ class TaskPromptsLayer(PromptLayerComponent):
             if genre_scale.strip():
                 system += f"- 尺度：{genre_scale.strip()}\n"
         blocks = [
-            "# 她是谁（摘要）\n"
+            f"# {p}是谁（摘要）\n"
             f"{persona_brief or '（没有人设摘要，按常识演一个普通角色）'}"
         ]
         if state_line:
-            blocks.append(f"# 她此刻\n{state_line}")
+            blocks.append(f"# {p}此刻\n{state_line}")
         if current_action:
-            blocks.append(f"# 她此刻正在做什么（新事件要接得上这里）\n{current_action}")
+            blocks.append(f"# {p}此刻正在做什么（新事件要接得上这里）\n{current_action}")
         if chat_summary:
             blocks.append(
-                "# 她最近在聊什么（新事件可以接着这个话题，别硬凑）\n"
+                f"# {p}最近在聊什么（新事件可以接着这个话题，别硬凑）\n"
                 + str(chat_summary).strip()[-400:]
             )
-        if scene_line:
-            blocks.append(f"# 场景\n{scene_line}")
+        time_weather_lines = [
+            str(item).strip()
+            for item in (time_line, weather_line)
+            if str(item or "").strip()
+        ]
+        if time_weather_lines:
+            blocks.append(
+                "# 此刻时间与天气（事件必须符合这个时段和天气）\n"
+                + "\n".join(time_weather_lines)
+            )
+        scene_text = str(scene_line or "").strip()
+        if scene_text.startswith("你在【"):
+            scene_text = f"{p}在【" + scene_text[len("你在【"):]
+        if scene_text:
+            blocks.append(f"# 场景\n{scene_text}")
         if thread_digest:
             blocks.append(f"# 这件事的来龙去脉（新事件要跟它接得上）\n{thread_digest}")
         if recent_titles:
@@ -1618,7 +1650,7 @@ class TaskPromptsLayer(PromptLayerComponent):
             )
         if recent_memories:
             blocks.append(
-                "# 她最近的记忆（可以当素材，别硬凑）\n"
+                f"# {p}最近的记忆（可以当素材，别硬凑）\n"
                 + "\n".join(f"- {item}" for item in list(recent_memories)[:4])
             )
         if red_lines:
@@ -1627,6 +1659,11 @@ class TaskPromptsLayer(PromptLayerComponent):
             )
         if seed:
             blocks.append(f"# 这次要编的方向（用户指定的，必须照着来）\n{seed}")
+        if str(retry_feedback or "").strip():
+            blocks.append(
+                "# 上一稿未通过质检，请针对以下问题修正后再输出\n"
+                + str(retry_feedback).strip()
+            )
         blocks.append("请按上面的 JSON 格式输出这一件事。")
         return system, "\n\n".join(blocks)
 
@@ -1649,18 +1686,9 @@ class TaskPromptsLayer(PromptLayerComponent):
         stake: str = "",
         tier: str = "",
         failures: str = "",
+        trust_block: str = "",
     ) -> tuple[str, str]:
-        """她自己的抉择（返回 system, user）。
-
-        这里**不给概率数字**，只给「她觉得行不行」的人话：她只管选，
-        成不成由判定说了算。
-
-        ``action_lines`` 非空时，她这一轮可以先用一个动作去查清楚/做点准备
-        （``phase="act"``），把结果吃进去之后再拿主意（``phase="decide"``）。
-
-        T15：``stake`` 是她输不起的那件东西，``failures`` 是她最近在这类事上栽过的
-        记录——都写进提示词，让她在选之前真掂量代价，而不是"反正失败了也没事"。
-        """
+        """角色自己的抉择（返回 system, user，全程统一第二人称「你」）。"""
 
         persona = (persona_text or "").strip()
         stake_text = str(stake or "").strip()
@@ -1668,7 +1696,7 @@ class TaskPromptsLayer(PromptLayerComponent):
         big_event = str(tier or "").strip().lower() == "big"
         risk_note = (
             "- 这件事**没有「不管就没事了」的退路**：最稳的那条做法也要付代价，"
-            "别替她挑最省事的；\n"
+            "别挑最省事的；\n"
             if big_event
             else "- 想保本就选「先放一放」，但要记住：放下的也要付代价（机会没了、事情凉了）；\n"
         )
@@ -1676,7 +1704,7 @@ class TaskPromptsLayer(PromptLayerComponent):
             (persona + "\n\n" if persona else "")
             + "你现在没在跟人聊天，而是自己遇上了一件事，得决定怎么办。\n"
             "用你自己的性格和习惯来选，别当老实人，也别为了稳妥一律挑最保守的。\n"
-            "但你也不是赌徒：会让她失去要紧东西的做法，她会先掂量代价再决定要不要赌。\n"
+            "但你也不是赌徒：会让你失去要紧东西的做法，先掂量代价再决定要不要赌。\n"
             "只输出一个 JSON 对象，不要解释、不要 Markdown。\n"
             "先判断：现在就拿主意（phase=\"decide\"），还是先去做点什么再决定"
             "（phase=\"act\"，比如查一下、试一下——只有在给了「可以先用它做点什么」的时候才能这么写）。\n"
@@ -1706,16 +1734,16 @@ class TaskPromptsLayer(PromptLayerComponent):
             "- say 里的话要像在群里随口讲的（只说一句、带你的语气、可以带情绪），"
             "不要用「先…然后…」把两件事串成因果总结；"
             "**群里没人知道你刚遇上了什么**：别只写一句反应，用半句话把前因带上"
-            "（「有人想拿本小姐当免费传话筒，想得美」比「本小姐又不是跑腿的」清楚得多），"
+            "（「刚有人想拿我当免费传话筒，哪有这种好事」比「我又不是跑腿的」清楚得多），"
             "也别把事件标题原样当名词念；\n"
             "- 不要写成旁白、不要报流水账、不要提「选项」「判定」「概率」这类词；\n"
             "- delay 是隔几秒再发下一条（0~10 秒）；\n"
-            "- **reason 要写清她怕失去什么、值不值这个代价**，"
+            "- **reason 要写清你怕失去什么、值不值这个代价**，"
             "不许写成「这样最稳」这种空话；选之前先看每个选项的 risk，"
-            "那是这个做法真会让她失去的东西；\n"
+            "那是这个做法真会让你失去的东西；\n"
             + risk_note
             + (
-                "- 她在这类事上栽过（见下面「你最近在这类事上栽过」）："
+                "- 你在这类事上栽过（见下面「你最近在这类事上栽过」）："
                 "同样的坑别踩第二次，也别装作没发生过；\n"
                 if failures_text
                 else ""
@@ -1738,7 +1766,7 @@ class TaskPromptsLayer(PromptLayerComponent):
         if options:
             blocks.append("# 你能想到的做法\n" + "\n".join(options))
         if stake_text:
-            # 让她在选之前知道自己在赌什么：这句就是"畏惧"的来源，不是装饰。
+            # 让你在选之前知道自己在赌什么：这句就是"畏惧"的来源，不是装饰。
             blocks.append(
                 "# 你输不起的东西（这件事要是没成，这样东西就真的没了）\n" + stake_text
             )
@@ -1759,6 +1787,8 @@ class TaskPromptsLayer(PromptLayerComponent):
                 "# 你刚才做的事、拿到的结果（用来判断这件事怎么办，不用跟人复述格式）\n"
                 + observations
             )
+        if str(trust_block or "").strip():
+            blocks.append(str(trust_block).strip())
         if suggestions:
             blocks.append("# 群里刚有人回了话（不一定要听，自己判断）\n" + suggestions)
         if session_directory:
@@ -1789,12 +1819,14 @@ class TaskPromptsLayer(PromptLayerComponent):
         next_step_hint: str = "",
         fail_menu: list[str] | None = None,
         must_continue: bool = False,
+        pronoun: str = "",
     ) -> tuple[str, str]:
         """结算：这件事到底怎么样了（返回 system, user）。
 
         这一步**不写台词**——台词是主模型的事。这里只产出事实、数值变化和有没有后续。
         """
 
+        p = self._event_pronoun(pronoun)
         fail_block = ""
         menu = [str(item) for item in list(fail_menu or []) if str(item).strip()]
         if menu:
@@ -1818,17 +1850,17 @@ class TaskPromptsLayer(PromptLayerComponent):
             '  "state_delta": {"valence": -0.03, "affect": 0.05},\n'
             '  "new_method": false,\n'
             '  "followup": "如果还有下一步，一句话说明；没有就留空字符串",\n'
-            '  "memory": "她以第一人称记下的这件事（可以留空）"\n'
+            f'  "memory": "{p}以第一人称记下的这件事（可以留空）"\n'
             "}\n"
             "规则：\n"
-            "- outcome 必须和「她选的做法 + 判定档位」对得上：大成功要写出超预期的好，"
+            f"- outcome 必须和「{p}选的做法 + 判定档位」对得上：大成功要写出超预期的好，"
             "勉强成功要带点代价，失败要写出具体损失；\n"
             + fail_block
-            + "- memory 用**第一人称**写她经历的这件事（在哪、发生了什么、她怎么做、结果如何）："
+            + f"- memory 用**第一人称**写{p}经历的这件事（在哪、发生了什么、{p}怎么做、结果如何）："
             "写事实，不要写成经验或建议（不要出现「应该」「下次要」）；\n"
-            "- 失败也要有信息量：写清她**知道了什么 / 下次会怎么做**，别只写「没成功」；\n"
+            f"- 失败也要有信息量：写清{p}**知道了什么 / 下次会怎么做**，别只写「没成功」；\n"
             "- ability_delta 每项在 ±0.05 以内，只改真的被这件事影响的项；"
-            "**失败默认不长能力值**——只有她这次真学会了一种新做法，才写 "
+            f"**失败默认不长能力值**——只有{p}这次真学会了一种新做法，才写 "
             '"new_method": true（那也只相当于 +0.01，别指望靠失败变强）；\n'
             + continue_rule
             + "- state_delta 每项在 ±0.1 以内，只写受影响的那几项："
@@ -1838,10 +1870,10 @@ class TaskPromptsLayer(PromptLayerComponent):
             "已经了结就留空；\n"
             "- 不要写台词、不要写旁白、不要提到「判定」「概率」「选项」。"
         )
-        blocks = [f"# 这件事\n{title}：{hook}", f"# 她最后选的做法\n{desc}"]
+        blocks = [f"# 这件事\n{title}：{hook}", f"# {p}最后选的做法\n{desc}"]
         blocks.append(f"# 结果档位\n{tier_label}")
         if state_line:
-            blocks.append(f"# 她此刻\n{state_line}")
+            blocks.append(f"# {p}此刻\n{state_line}")
         if suggestions_digest:
             blocks.append(f"# 群友给过的建议（影响过这件事）\n{suggestions_digest}")
         if next_step_hint:
@@ -1932,7 +1964,7 @@ class TaskPromptsLayer(PromptLayerComponent):
         if audience:
             blocks.append(f"# 这些人知道多少\n{audience}")
         if last_line:
-            blocks.append(f"# 她上一幕自己记下的\n{last_line}")
+            blocks.append(f"# 你上一幕自己记下的\n{last_line}")
         blocks.append(
             "# 现在\n"
             + (
@@ -1951,6 +1983,7 @@ class TaskPromptsLayer(PromptLayerComponent):
         hook: str,
         lead: str = "",
         recent_chat: list[dict[str, Any]] | None = None,
+        trust_block: str = "",
     ) -> tuple[str, str]:
         """她开口求助时说的那一两句（返回 system, user）。
 
@@ -1992,6 +2025,7 @@ class TaskPromptsLayer(PromptLayerComponent):
             + "- 用你自己的语气，可以带一点情绪，但别客套、别解释设定、别提「事件」「选项」。"
         )
         where = " ".join(str(lead or "").split())
+        trust_text = str(trust_block or "").strip()
         prompt = (
             (f"# 来龙去脉\n{where}\n\n" if where else "")
             + (
@@ -1999,6 +2033,7 @@ class TaskPromptsLayer(PromptLayerComponent):
                 if chat_lines
                 else ""
             )
+            + (f"{trust_text}\n\n" if trust_text else "")
             + f"# 你遇上的事\n{title}\n{hook}\n\n"
             "写你要发到群里的那一两句（JSON）。"
         )
@@ -2048,13 +2083,15 @@ class TaskPromptsLayer(PromptLayerComponent):
         her_plan: str,
         messages: list[str],
         red_lines: list[str] | None = None,
+        pronoun: str = "",
     ) -> tuple[str, str]:
         """分拣群友的回应（返回 system, user）。
 
         只丢「和这件事完全无关」的：起哄、打趣、打气、建议都要留下——
-        她需要被起哄激将、需要有人打气，这些也是这件事的一部分。
+        角色需要被起哄激将、需要有人打气，这些也是这件事的一部分。
         """
 
+        p = self._event_pronoun(pronoun)
         system = (
             "你在分拣一群人针对某件事说的话。判断标准只有一条："
             "**这条是不是针对这件事说的**（不是有没有用）。\n"
@@ -2062,11 +2099,11 @@ class TaskPromptsLayer(PromptLayerComponent):
             "输出格式：\n"
             "{\n"
             '  "related": [{"from": "说话人昵称", "kind": "suggestion|tease|cheer",\n'
-            '               "point": "这条说了什么（30 字以内，写成她能照着做的样子）"}],\n'
+            f'               "point": "这条说了什么（30 字以内，写成{p}能照着做的样子）"}}],\n'
             '  "irrelevant": [{"from": "说话人昵称", "point": "为什么与这件事无关"}]\n'
             "}\n"
             "规则：\n"
-            "- 给具体做法的算 suggestion；起哄、看热闹、拿她开玩笑的算 tease；"
+            f"- 给具体做法的算 suggestion；起哄、看热闹、拿{p}开玩笑的算 tease；"
             "单纯加油鼓劲的算 cheer；\n"
             "- 起哄和打趣**一定要留下**（哪怕它没用），它们也是这件事的一部分；\n"
             "- 同一个人连发几条就合并成一条；\n"
@@ -2079,7 +2116,7 @@ class TaskPromptsLayer(PromptLayerComponent):
             )
         blocks = [
             f"# 这件事\n{title}：{hook}",
-            f"# 她打算怎么做\n{her_plan or '（还没定）'}",
+            f"# {p}打算怎么做\n{her_plan or '（还没定）'}",
             "# 群里的回应\n" + ("\n".join(messages) if messages else "（没有）"),
             "请按上面的 JSON 格式输出。",
         ]
