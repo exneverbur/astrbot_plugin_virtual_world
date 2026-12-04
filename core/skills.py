@@ -65,6 +65,7 @@ IDLE_INJECT_SECONDS = 600.0
 
 HEADER = "【这类事可以照着做】"
 IDLE_HEADER = "【这些事有现成做法】"
+LEARNED_HEADER = "【我实操跑通过的拿手能力（同类型任务我都做得到，不限于上次的具体主题）】"
 
 
 def _text(value: Any) -> str:
@@ -399,6 +400,10 @@ CAPABILITY_ALIASES: dict[str, tuple[str, ...]] = {
     # `deepseek_web_search`（用户 m5221：内置两条一直显示"缺 web_search / agent_task"）。
     "web_search": ("web_search", "web_fetch", "search", "browse"),
     "agent_task": ("agent_task",),
+    "astrbot_file_write_tool": ("astrbot_file_write_tool", "vw_write_artifact", "write_file", "file_write"),
+    "astrbot_upload_file": ("astrbot_upload_file", "vw_send_artifact", "send_file", "send_artifact"),
+    "vw_write_artifact": ("vw_write_artifact", "astrbot_file_write_tool"),
+    "vw_send_artifact": ("vw_send_artifact", "astrbot_upload_file"),
 }
 
 
@@ -566,6 +571,73 @@ def prompt_block(
     return header + "\n" + "\n".join(lines)
 
 
+def pick_learned(
+    skills: Iterable[Skill],
+    *,
+    situation: Any = "",
+    available: Iterable[Any] = (),
+    limit: int = 5,
+) -> list[Skill]:
+    """选出实操验证过的「同类泛化能力」（source=agent/derived、可用且能力齐全）。"""
+
+    usable_rows = [
+        skill
+        for skill in (skills or ())
+        if skill
+        and skill.active
+        and skill.source in (SOURCE_AGENT, SOURCE_DERIVED)
+        and not missing_capabilities(skill, available)
+    ]
+    if not usable_rows:
+        return []
+    text = _text(situation)
+    scored: list[tuple[int, int, float, Skill]] = []
+    for skill in usable_rows:
+        mlen = match_length(skill, text) if text else 0
+        scored.append((-mlen, -int(skill.use_count), -float(skill.updated_at), skill))
+    scored.sort(key=lambda item: (item[0], item[1], item[2], item[3].title))
+    return [item[3] for item in scored[: max(1, int(limit or 5))]]
+
+
+def learned_capability_block(
+    skills: Iterable[Skill],
+    *,
+    situation: Any = "",
+    available: Iterable[Any] = (),
+    max_chars: int = 700,
+) -> str:
+    """渲染她已经跑通并沉淀下来的「同类能力清单」，让她在陌生话题里也认得自己能办。"""
+
+    picked = pick_learned(skills, situation=situation, available=available, limit=5)
+    if not picked:
+        return ""
+    budget = max(120, int(max_chars or 700)) - len(LEARNED_HEADER) - 1
+    lines: list[str] = []
+    for skill in picked:
+        line = f"- {skill.title}"
+        if skill.summary:
+            line += f"：{_clip(skill.summary, 110)}"
+        if skill.note:
+            line += f"（{_clip(skill.note, 64)}）"
+        if budget - (len(line) + 1) < 0:
+            break
+        lines.append(line)
+        budget -= len(line) + 1
+    if not lines:
+        return ""
+    text = _text(situation)
+    first = picked[0]
+    if text and match_length(first, text) > 0:
+        for line in render_steps(first).split("\n"):
+            if not line:
+                continue
+            if budget - (len(line) + 1) < 0:
+                break
+            lines.append(line)
+            budget -= len(line) + 1
+    return LEARNED_HEADER + "\n" + "\n".join(lines)
+
+
 def render(skill: Skill, *, include_steps: bool = True) -> str:
     """一条 skill 的完整渲染（详情页/测试用；提示词走 :func:`prompt_block`）。"""
 
@@ -611,209 +683,233 @@ def revoke(skill: Skill, *, note: str = "", now: float = 0.0) -> Skill:
 
 #: 内置 skill：稳定的方法，随插件发布，**不允许被派生版本覆盖**。
 #:
-#: 每条都必须有 summary / when_not / verify / steps（每步带 action），
-#: 因为这些字段现在真的会进提示词（见 render_line / render_steps）。
+#: 每条都必须有 summary（≤40字） / when_not / verify / 3~5 条 steps（每步对齐真实动作或工具 id），
+#: 因为这些字段都会直接进提示词并接受工具能力检查。
 BUILTIN_SKILLS: tuple[dict[str, Any], ...] = (
     {
         "title": "查清一件事再回答",
-        "summary": "拿不准的事先查，别凭印象答；查完用自己的话讲，讲不出来就承认没查到。",
-        "when_to_use": ("查一下", "搜一下", "是什么", "怎么回事"),
-        "when_not": "闲聊、情绪安慰、你已经确定答案的小事——这种时候去查反而显得生分。",
+        "summary": "拿不准的事先查，用自己话讲；没查到就直说。",
+        "when_to_use": ("查一下", "搜一下", "最新消息", "查清楚"),
+        "when_not": "日常闲聊、情绪陪伴、已经确定答案的小事——这种时候去搜反而生分。",
         "steps": (
-            {"text": "先确定要查什么（人/时间/方面）", "action": ""},
-            {"text": "用搜索工具查一次", "action": "web_search"},
-            {"text": "把结果用自己的话讲清楚，讲不出来就说没查到", "action": ""},
+            {"text": "先提炼清楚要核实的关键词（人名/时间/方面）", "action": ""},
+            {"text": "用搜索工具检索一手资料", "action": "web_search"},
+            {"text": "对照来源用自己口吻讲清，查不到就直说没查到", "action": ""},
         ),
         "capabilities": ("web_search",),
-        "verify": "回答里提到具体数字/日期/名字时，回头看一眼来源支不支持这个说法。",
+        "verify": "提到的数字、日期或出处均可在搜索回执里找到依据。",
         "tags": ("搜索", "核实"),
         "scope": "info",
-        "note": "能力发现与信息查询的通用方法",
+        "note": "通用信息检索与事实核实方法",
     },
     {
-        "title": "缺信息先问一句",
-        "summary": "信息不够就先问最关键的那一个，别自己编一个前提往下做。",
-        "when_to_use": ("不太确定", "不知道", "帮我做"),
-        "when_not": "对方明显在撒娇、发泄、随口一说——这种时候追问会扫兴。",
+        "title": "缺关键信息先问一句",
+        "summary": "缺关键信息就问最核心那一句，别自己瞎编前提。",
+        "when_to_use": ("不太确定", "没说明白", "要哪种", "选哪个"),
+        "when_not": "对方在倾诉情绪、闲聊调侃或参数已经齐全——直接回应，别盘问。",
         "steps": (
-            {"text": "先看自己手上有没有现成信息", "action": ""},
-            {"text": "没有就问一句关键的那个问题", "action": ""},
-            {"text": "只问一次，别追着问", "action": ""},
+            {"text": "先确认手头是不是真缺决定方案的关键条件", "action": ""},
+            {"text": "只问最核心的那个选择或参数，一句话问清", "action": ""},
+            {"text": "拿到明确答复后再动手执行", "action": ""},
         ),
         "capabilities": (),
-        "verify": "确认对方回答了你要的那个关键点，再动手。",
+        "verify": "只追问一次最关键的问题，不重复发散询问。",
         "tags": ("澄清",),
         "scope": "talk",
-        "note": "澄清方法",
+        "note": "关键前提澄清方法",
     },
     {
-        "title": "做一件要动手的事",
-        "summary": "要真动手的事（写文件、查资料、跑代码）走执行器，别只在嘴上答应。",
-        "when_to_use": ("帮我整理", "做个", "生成一份"),
-        "when_not": "一句话就能答完的事，不必开任务。",
+        "title": "派 Agent 动手并当好甲方",
+        "summary": "要动手的活交给执行器，看回执追派或组合收尾。",
+        "when_to_use": ("整理一份", "生成一份", "写一份", "写个脚本", "查并整理"),
+        "when_not": "一句话就能说清的闲聊问答，不必大动干戈开任务。",
         "steps": (
-            {"text": "先说清楚做成什么样", "action": ""},
-            {"text": "一步一步做，每步留下结果", "action": "agent_task"},
-            {"text": "做完把结果交回去，没做成要如实说", "action": ""},
+            {"text": "先说清目标与期望成品，调执行器动手去做", "action": "agent_task"},
+            {"text": "拿到回执先当甲方审阅成果质量，不足时按 parent_task_id 追派", "action": "agent_task"},
+            {"text": "验收满意后按需组合收尾：记重点结论或私聊发给主人", "action": "save_note"},
         ),
         "capabilities": ("agent_task",),
-        "verify": "任务回执是 succeeded，产物真的发到对方手上。",
-        "tags": ("执行器",),
+        "verify": "任务状态 succeeded，且交付前审阅过真实工具回执，不编造不存在的文件。",
+        "tags": ("执行器", "审阅"),
         "scope": "work",
-        "note": "动作创建与执行方法",
+        "note": "多轮 Agent 甲方协作方法",
     },
     {
-        "title": "交出去之前自己验一遍",
-        "summary": "发出去之前自己看一遍：数字对不对、文件开得开、有没有漏。",
-        "when_to_use": ("发我", "交给我", "整理好"),
-        "when_not": "随手分享一张图、一句吐槽——这种不用验收。",
+        "title": "交出去之前先验成品",
+        "summary": "发文件前先核对字节、回执和正文，别交半成品。",
+        "when_to_use": ("发文件", "交给我", "传给我", "发出来"),
+        "when_not": "随口发一句文字或普通表情包，不需要文件验收。",
         "steps": (
-            {"text": "核对关键数字与来源", "action": ""},
-            {"text": "确认没有把半成品交出去", "action": ""},
-            {"text": "说清哪些没做到", "action": ""},
+            {"text": "核对任务回执里的产物文件名、字节数与完成状态", "action": ""},
+            {"text": "确认核心要点完整无占位符（TODO/空段落）", "action": ""},
+            {"text": "调用发文件动作/工具将确认可用的产物发出", "action": "astrbot_upload_file"},
         ),
-        "capabilities": (),
-        "verify": "自己打开一次发给对方的东西，看起来正常再发。",
-        "tags": ("验收",),
+        "capabilities": ("astrbot_file_write_tool", "astrbot_upload_file"),
+        "verify": "发送回执成功且文件名与最新产出版本完全对应。",
+        "tags": ("验收", "交付"),
         "scope": "work",
-        "note": "测试验收方法",
+        "note": "产物交付前自检方法",
     },
     {
-        "title": "出问题时先看证据",
-        "summary": "先读真实错误，再决定重试、换路子还是如实说做不了；别猜原因、别反复重试同一个错。",
-        "when_to_use": ("失败了", "没成", "报错"),
-        "when_not": "对方只是在情绪上抱怨一句「烦死了」——先接情绪，不用立刻排查。",
+        "title": "出问题先看回执再换路子",
+        "summary": "先读真实报错原因再换方案，不拿错参数死磕。",
+        "when_to_use": ("失败了", "没做成", "报错", "卡住了"),
+        "when_not": "别人只是抱怨心情不好，先接情绪不用急着排错。",
         "steps": (
-            {"text": "先看工具回执里的真实错误", "action": ""},
-            {"text": "分清是没权限、没工具还是网络问题", "action": ""},
-            {"text": "再决定重试还是换个办法", "action": ""},
+            {"text": "先读取工具或动作回执里的真实报错细节", "action": ""},
+            {"text": "分清是缺权限/没开工具、缺资料还是参数格式错", "action": ""},
+            {"text": "换一种可行做法或如实向对方说明卡点在哪", "action": ""},
         ),
         "capabilities": (),
-        "verify": "你能说清这次失败的真实原因，而不是一句「出错了」。",
+        "verify": "能说出明确具体的卡点原因，而不是空泛说「出错了」。",
         "tags": ("诊断",),
         "scope": "work",
-        "note": "故障诊断与维护方法",
+        "note": "故障排查与止损方法",
     },
     {
-        "title": "写一个插件给自己加本事",
-        "summary": "要的是「以后一直在的能力」就走工坊：先拿骨架，再一文件一文件改，别一次糊一大坨。",
-        "when_to_use": ("给你加个功能", "写个插件", "做个插件", "以后都能"),
-        "when_not": "一次性的任务（查一下、写一份文件）不该写插件——写插件是给「以后每次都要用」的本事。",
+        "title": "请示主人后写或改插件",
+        "summary": "想添或改长期插件能力时，先私聊问主人再进工坊。",
+        "when_to_use": ("做个插件", "写个插件", "改一下插件", "加个工具", "以后都能"),
+        "when_not": "一次性查资料或写文档用普通任务就行，不需要专门开发插件。",
         "steps": (
-            {"text": "先把「要长期留着的能力」说成一句人话（记什么、查什么、提醒什么）", "action": ""},
-            {"text": "调 vw_plugin_draft：先只给 name 和 tool_name，拿一份骨架", "action": "vw_plugin_draft"},
-            {"text": "一次改一个文件（main.py 里的工具函数、metadata.yaml 的说明）", "action": "vw_plugin_draft"},
-            {"text": "改完调 vw_plugin_draft 再验证一遍（装之前先过校验）", "action": "vw_plugin_draft"},
+            {"text": "先用 send_to 私聊主人说明想做什么/改什么功能，得到同意再动手", "action": "send_to"},
+            {"text": "若是修改已有工坊插件，先读清已有源码与结构", "action": "vw_plugin_read"},
+            {"text": "调 vw_plugin_draft 写骨架或逐文件修改并通过校验", "action": "vw_plugin_draft"},
         ),
         "capabilities": ("vw_plugin_draft",),
-        "verify": "草稿里 main.py + metadata.yaml 都在，校验通过；工具名与动作名是她看得懂的人话。",
+        "verify": "动手前已有主人同意记录，且草稿 main.py 与 metadata.yaml 校验通过。",
         "tags": ("插件", "工坊"),
         "scope": "build",
-        "note": "插件工坊：写草稿",
+        "note": "插件工坊：先请示再开发/改造",
     },
     {
-        "title": "把插件装上并真的用起来",
-        "summary": "装完不算完，要用一次证明它真能干活；装不上就如实说卡在哪一步。",
-        "when_to_use": ("装上", "装好", "能用了"),
-        "when_not": "草稿还没校验通过时别装——装进去也是坏的。",
+        "title": "装上插件并当场试跑验收",
+        "summary": "装好插件后立刻真调一次工具验收，再汇报主人。",
+        "when_to_use": ("装上插件", "装好试试", "启用插件"),
+        "when_not": "草稿校验没通过或主人未批准自动安装时，绝不强行安装。",
         "steps": (
-            {"text": "调 vw_plugin_install（slug 用草稿的目录名）", "action": "vw_plugin_install"},
-            {"text": "看回执里的动作 id 与工具名（ext_xxx / vw_xxx）", "action": ""},
-            {"text": "立刻用那个工具办一件小事，证明真的能用", "action": ""},
-            {"text": "回报主人：装上了、试过了、结果是什么", "action": ""},
+            {"text": "确认主人允许安装且草稿校验已通过", "action": ""},
+            {"text": "调用 vw_plugin_install 装入宿主并挂载成世界动作", "action": "vw_plugin_install"},
+            {"text": "立刻真试一次新工具证明可用，再向主人回报结果", "action": ""},
         ),
         "capabilities": ("vw_plugin_install",),
-        "verify": "工具调用回执 ok，且返回的是这次真正办成的结果。",
-        "tags": ("插件", "安装"),
+        "verify": "安装与实测调用回执均为 ok，新动作与工具可正常响应。",
+        "tags": ("插件", "验收"),
         "scope": "build",
-        "note": "插件工坊：安装与验收",
+        "note": "插件工坊：安装与上线验收",
     },
     {
-        "title": "把一次经验凝练成标准流程",
-        "summary": "一件真做成过的事，拆成下次能照着走的三五步，再存成流程。",
-        "when_to_use": ("学会了", "以后这样", "记个规矩"),
-        "when_not": "随口聊天、一次性的小事、还没做成就想总结——这些先别写成流程。",
+        "title": "给世界加新场景或新动作",
+        "summary": "想扩充世界地图或新动作，先看现有再备份改并实走。",
+        "when_to_use": ("加个场景", "加个地方", "新场景", "加个动作", "改世界", "新地区"),
+        "when_not": "只是在当前房间逛逛或正常聊天，不必改动世界结构。",
         "steps": (
-            {"text": "翻出那一次的真实经过（哪次、用了什么、结果如何）", "action": "vw_experience_lookup"},
-            {"text": "把方法拆成 3~5 步，一步只做一件事", "action": ""},
-            {"text": "每一步写清用哪个动作或工具；对不上就说明这步还不算方法", "action": ""},
-            {"text": "补上什么时候用、什么时候不用、做完怎么检查", "action": ""},
-            {"text": "拿一个真实情境对一遍触发词，对不中就改，别硬存", "action": ""},
+            {"text": "改动敏感或较大时先征询主人意见，再用 vw_world_inspect 看清现有 id", "action": "vw_world_inspect"},
+            {"text": "调用 vw_world_edit 添或改场景/连线/动作（自动备份并热加载）", "action": "vw_world_edit"},
+            {"text": "新场景建好后顺路走过去看一眼验收可达性", "action": "walk_to"},
         ),
-        "capabilities": (),
-        "verify": "新流程里每个动词都能对上一个已注册的动作或工具 id；有一个对不上就还没凝练好。",
-        "tags": ("流程", "复盘"),
-        "scope": "meta",
-        "note": "元流程：把经验写成流程",
-    },
-    {
-        "title": "给世界加内容",
-        "summary": "要加东西，先看清现有的，再一次只加一个，然后让她自己走一遍。",
-        "when_to_use": ("加个地方", "加个动作", "剧情"),
-        "when_not": "只是问一句这个动作怎么用、或者临时改一句台词——不用加新东西。",
-        "steps": (
-            {"text": "先看现有的节点和动作，别重复造一个已经有了的", "action": ""},
-            {"text": "一次只加一个动作或一个节点，加完立刻保存", "action": ""},
-            {"text": "reload 一次，确认配置读进来了、没报错", "action": ""},
-            {"text": "让她在那个地点走一遍这个动作，看回执对不对", "action": ""},
-        ),
-        "capabilities": (),
-        "verify": "新动作有她能看懂的一句说明；新节点在配置里有边连着，走得过去。",
-        "tags": ("世界", "增改"),
+        "capabilities": ("vw_world_edit",),
+        "verify": "世界编辑器/配置备份已生成，热加载无警告，且新场景连通可达。",
+        "tags": ("世界", "扩展"),
         "scope": "world",
-        "note": "世界内容的增改流程",
+        "note": "Solis 世界地图与自定义动作扩展流程",
     },
     {
-        "title": "查过的事要留下",
-        "summary": "查完别只回一句就走：把结论摘成一句留在知识里，下次先翻它再查。",
-        "when_to_use": ("查完", "记下来"),
-        "when_not": "没查到、或者只是随手扫了一眼——别把没把握的东西写进知识。",
+        "title": "把跑通的做法与结论留下来",
+        "summary": "有价值的结论存笔记，跑通的好方法沉淀成泛化技能。",
+        "when_to_use": ("记下来", "学会了", "以后这样", "总结规律"),
+        "when_not": "还没做成验证、或无意义闲聊，不要往知识笔记和技能里硬塞。",
         "steps": (
-            {"text": "查完先写结论：一句话，说清是什么", "action": ""},
-            {"text": "从工具回执里挑一句原文当摘要，别自己改写", "action": "web_search"},
-            {"text": "存成一条知识卡（关键数字/日期/名字要留着）", "action": ""},
-            {"text": "下次遇到同一件事，先翻这张卡，别再查一遍", "action": ""},
+            {"text": "先核对刚才任务与工具回执里的真实经历依据", "action": "vw_experience_lookup"},
+            {"text": "有长期价值的事实或参数用 save_note 记成笔记", "action": "save_note"},
+            {"text": "若沉淀出可泛化复用的一类做法，用 save_skill 存成通用流程", "action": "save_skill"},
         ),
-        "capabilities": ("web_search",),
-        "verify": "摘要能在工具回执里原样找到（是子串），不是你脑补的说法。",
-        "tags": ("知识", "留档"),
+        "capabilities": ("agent_task",),
+        "verify": "笔记不编造未核实数字；新技能不绑死单个主题词且步骤对齐工具。",
+        "tags": ("沉淀", "复用"),
+        "scope": "meta",
+        "note": "经验记笔记与技能泛化方法",
+    },
+    {
+        "title": "读书与知识库要点提炼",
+        "summary": "读书先翻知识库原文提炼心得；库空时私聊请主人放书。",
+        "when_to_use": ("看书", "读书", "知识库", "翻翻书", "查书里"),
+        "when_not": "纯闲聊放松、并不打算检索或学习知识库内容时不必强行翻书。",
+        "steps": (
+            {"text": "先调用 read_knowledge 按主题检索 AstrBot 原生知识库原文", "action": "read_knowledge"},
+            {"text": "严格对照检出的原文段落摘录与反思，绝不编造书名", "action": "save_note"},
+            {"text": "若知识库为空或搜不到内容，主动 send_to 私聊主人请帮忙放点书", "action": "send_to"},
+        ),
+        "capabilities": (),
+        "verify": "要么引用了真实知识库片段并存成心得，要么已诚实私聊请主人补书。",
+        "tags": ("读书", "知识库"),
         "scope": "info",
-        "note": "查询结果的沉淀方法",
+        "note": "阅读知识库与空库求补书方法",
     },
     {
-        "title": "改设置前先备份",
-        "summary": "动设置之前先复制一份，改完要能重新启动；不对劲就拿备份盖回去。",
-        "when_to_use": ("改一下设置", "关了"),
-        "when_not": "只是看一眼当前设置、或者改一个显示开关——不用备份。",
+        "title": "查资料并写一份可交付文档",
+        "summary": "检索核实资料再写成结构化文档，自检无误后发出。",
+        "when_to_use": ("攻略", "调研报告", "对比表", "学习笔记", "清单指南"),
+        "when_not": "只需两句口头解释的问题，不用专门写文档。",
         "steps": (
-            {"text": "先找到要改的那个配置文件/那一项", "action": ""},
-            {"text": "复制一份带日期的备份（.bak 或 .json）", "action": ""},
-            {"text": "只改这一处，别顺手改别的", "action": ""},
-            {"text": "重启或重新加载一次，确认还能起来、这一项真的变了", "action": ""},
-            {"text": "起不来就立刻用备份盖回去，再说清哪一步出的问题", "action": ""},
+            {"text": "先搜集并交叉核实关键事实与参数，避免主观臆测", "action": "web_search"},
+            {"text": "整理为结构清晰、可直接阅读的文档写进任务产物目录", "action": "astrbot_file_write_tool"},
+            {"text": "确认内容完整无占位后发给对方或私聊主人分享", "action": "astrbot_upload_file"},
         ),
-        "capabilities": (),
-        "verify": "有备份文件，且改完能正常启动、那一项确实按预期变了。",
-        "tags": ("维护", "备份"),
-        "scope": "maintain",
-        "note": "改配置的保守流程",
+        "capabilities": ("web_search", "astrbot_file_write_tool"),
+        "verify": "文档结构完整无 TODO，关键数据来自真实检索且已成功产出或发送。",
+        "tags": ("文档", "调研"),
+        "scope": "work",
+        "note": "通用调研整理写文档交付流程",
     },
     {
-        "title": "给扩展加能力（不是写插件）",
-        "summary": "要挂进自己的流程里就写扩展；只在需要长期对外的工具时才写插件。",
-        "when_to_use": ("扩展", "钩子", "on_tick"),
-        "when_not": "要的是一个能被别的插件调用的工具——那是插件，不是扩展。",
+        "title": "翻聊天留档与复盘过往经历",
+        "summary": "回顾聊过什么或最近干了啥，先翻真实记录再回答。",
+        "when_to_use": ("之前说过", "上次聊", "聊天记录", "最近干了啥", "翻记录"),
+        "when_not": "要回顾的话就在眼皮底下的最近几句里，直接看当前对话即可。",
         "steps": (
-            {"text": "先判断：这是挂进自己的提示词/回合，还是要一个对外工具", "action": ""},
-            {"text": "写扩展声明：钩子点（on_tick / 提示词层）与它给的值", "action": ""},
-            {"text": "跑一次契约测试，确认声明与引擎要的形状一致", "action": ""},
-            {"text": "装上，让她走一个回合，看她真的看得见扩展给的那几个数", "action": ""},
+            {"text": "按关键词或时间翻查真实聊天留档记录", "action": "vw_history_lookup"},
+            {"text": "需要对照做过的事时再翻每日经历账确认细节", "action": "vw_experience_lookup"},
+            {"text": "只按查到的记录转述，查不到范围如实说没找到", "action": ""},
+        ),
+        "capabilities": ("vw_history_lookup",),
+        "verify": "引用的原话或事件都在查询回执里存在，未靠印象猜细节。",
+        "tags": ("记录", "复盘"),
+        "scope": "info",
+        "note": "历史留档与日常经历真实回溯方法",
+    },
+    {
+        "title": "盘点自己会什么与能力边界",
+        "summary": "被问能做什么或闲暇自省时，盘点真能力并诚实说明边界。",
+        "when_to_use": ("你会什么", "你能干什么", "能做哪些", "行不行", "盘点技能"),
+        "when_not": "已经明确在干某一件事的半路上，不必突然打断停下来盘点清单。",
+        "steps": (
+            {"text": "先用 reflect_skills 汇总已学会的泛化技能、内置能力与宿主 Skill", "action": "reflect_skills"},
+            {"text": "对具体的某个动作或工具拿不准时用 inspect_capability 查清门槛", "action": "inspect_capability"},
+            {"text": "把同类型能办到的活和真实短板边界清晰坦诚地告诉对方", "action": ""},
         ),
         "capabilities": (),
-        "verify": "契约测试通过，且这一轮的提示词里真的出现了扩展给的值。",
-        "tags": ("扩展", "契约"),
-        "scope": "build",
-        "note": "扩展与插件的分界",
+        "verify": "说清了跑通过的整类能力与依赖门槛，没答应目前未开通的权限。",
+        "tags": ("自省", "边界"),
+        "scope": "meta",
+        "note": "全局能力自省与边界告知方法",
+    },
+    {
+        "title": "开发与挂载 Solis 扩展插件",
+        "summary": "按 Solis v2 扩展标准编写 WorldExtension 插件草稿并校验安装。",
+        "when_to_use": ("Solis扩展", "开发扩展", "写扩展", "WorldExtension", "扩展插件", "加个扩展"),
+        "when_not": "只是给世界加一个普通场景、路径或静态动作时，优先用 vw_world_edit 直接改世界配置，不必写扩展插件。",
+        "steps": (
+            {"text": "先读取内置官方开发规范技能 solis-extension-dev（WorldExtension、solis_ext 总线与锁安全红线）", "action": "vw_official_skill_manage"},
+            {"text": "查看已有插件草稿避免重复造轮子", "action": "vw_plugin_read"},
+            {"text": "按规范编写 Star + WorldExtension 的 main.py 与 metadata.yaml 并校验保存草稿", "action": "vw_plugin_draft"},
+            {"text": "若已开启自装开关则装入宿主生效，否则请主人在 WebUI 插件草稿页审阅安装", "action": "vw_plugin_install"},
+        ),
+        "capabilities": ("vw_plugin_draft",),
+        "verify": "草稿通过语法与规范校验，包含 WorldExtension 注册与 terminate 注销逻辑、遵守锁安全规范，并已保存草稿或成功加载。",
+        "tags": ("扩展", "插件"),
+        "scope": "work",
+        "note": "Solis v2 扩展插件标准开发与挂载流程",
     },
 )
 

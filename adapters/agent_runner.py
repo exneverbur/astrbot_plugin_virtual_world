@@ -1,0 +1,414 @@
+"""AstrBot 官方 ToolLoopAgentRunner 适配层（AgentRunnerPort 实现，支持中途打断与 Follow-up 插话）。"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import time
+from collections import defaultdict, deque
+from typing import TYPE_CHECKING, Any, Mapping
+
+from ..core import agent_tools as agent_policy
+from ..core.ports import AgentRunResult, AgentStepRecord
+
+if TYPE_CHECKING:
+    from ..main import VirtualWorldPlugin
+
+_ARTIFACT_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    "astrbot_file_write_tool": {
+        "description": "把生成的 Markdown/文本产物写入当前任务专属的产物目录（必填 name 和 content）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "纯文件名（不含路径斜杠），如 guide.md"},
+                "content": {"type": "string", "description": "文件完整正文内容"},
+            },
+            "required": ["name", "content"],
+        },
+    },
+    "astrbot_file_edit_tool": {
+        "description": "更新写入当前任务产物目录的文件（提供 name 和更新后的 content）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "文件名"},
+                "content": {"type": "string", "description": "文件正文内容"},
+            },
+            "required": ["name", "content"],
+        },
+    },
+    "astrbot_upload_file": {
+        "description": "发送当前任务已生成的产物文件给用户（不传 filename 时默认发最近一份产物）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "产物文件名"},
+                "caption": {"type": "string", "description": "附带说明文字（可选）"},
+            },
+        },
+    },
+}
+
+
+def _extract_call_result_text(tool_result: Any) -> tuple[bool, str]:
+    """从 MCP CallToolResult 提取 (ok, 文本摘要)。"""
+
+    if tool_result is None:
+        return True, ""
+    is_error = bool(getattr(tool_result, "isError", False))
+    parts: list[str] = []
+    for item in list(getattr(tool_result, "content", None) or ()):
+        txt = getattr(item, "text", None)
+        if txt:
+            parts.append(str(txt))
+    text = "\n".join(parts).strip()
+    return (not is_error), text
+
+
+def _build_internal_bridge_tool(name: str, spec: Mapping[str, Any], handler: Any) -> Any:
+    """把插件内部能力封装成 AstrBot FunctionTool，交由 ToolLoopAgentRunner 统一调度。"""
+
+    import mcp
+    from astrbot.core.agent.tool import FunctionTool
+
+    class _VWBridgeTool(FunctionTool):
+        async def call(self, context: Any, **kwargs: Any) -> mcp.types.CallToolResult:
+            fn = object.__getattribute__(self, "_vw_handler")
+            res = await fn(dict(kwargs or {}))
+            if isinstance(res, tuple) and len(res) == 2:
+                ok_flag, body = bool(res[0]), str(res[1] or "")
+            else:
+                ok_flag, body = True, str(res or "")
+            return mcp.types.CallToolResult(
+                isError=not ok_flag,
+                content=[mcp.types.TextContent(type="text", text=body or ("完成" if ok_flag else "失败"))],
+            )
+
+    params = dict(spec.get("parameters") or {"type": "object", "properties": {}})
+    if "type" not in params:
+        params["type"] = "object"
+    params.setdefault("properties", {})
+    tool = _VWBridgeTool(
+        name=name,
+        description=str(spec.get("description") or name),
+        parameters=params,
+    )
+    object.__setattr__(tool, "_vw_handler", handler)
+    return tool
+
+
+def _collect_host_tools(manager: Any, allowed: Mapping[str, str], skip: set[str]) -> list[Any]:
+    """从 AstrBot FunctionToolManager 挑出在允许清单里的宿主 / 插件 / MCP 工具。"""
+
+    if manager is None:
+        return []
+    found: list[Any] = []
+    seen = set(skip)
+    candidates: list[Any] = list(getattr(manager, "func_list", None) or ())
+    iterator = getattr(manager, "iter_builtin_tools", None)
+    if callable(iterator):
+        try:
+            candidates.extend(list(iterator() or ()))
+        except Exception:
+            pass
+    for tool in candidates:
+        tname = str(getattr(tool, "name", "") or "").strip()
+        if not tname or tname in seen or tname not in allowed:
+            continue
+        if not bool(getattr(tool, "active", True)):
+            continue
+        seen.add(tname)
+        found.append(tool)
+    return found
+
+
+def _append_native_skills_hint(system_prompt: str, tool_set: Any, *, skills_root: Any = None) -> str:
+    """若宿主激活了原生 SKILL.md 且当前有读取/执行/官方技能管理工具，拼接官方 Skills 清单。"""
+
+    has_reader = any(
+        tool_set.get_tool(name) is not None
+        for name in (
+            agent_policy.OFFICIAL_SKILL_MANAGE_TOOL,
+            "astrbot_file_read_tool",
+            "astrbot_execute_shell",
+            "astrbot_shell_session",
+        )
+    )
+    if not has_reader:
+        return system_prompt
+    try:
+        from astrbot.core.skills.skill_manager import build_skills_prompt
+
+        from ..core.astrbot_skills_bridge import _manager
+
+        mgr = _manager(skills_root)
+        skills = mgr.list_skills(active_only=True)
+        if not skills:
+            return system_prompt
+        block = build_skills_prompt(skills)
+        if block:
+            return (system_prompt + "\n\n" + block).strip()
+    except Exception:
+        pass
+    return system_prompt
+
+
+class AstrBotAgentRunner:
+    """直接驱动 AstrBot 官方 ``ToolLoopAgentRunner``，支持工具执行、打断与插话。"""
+
+    def __init__(self, plugin: "VirtualWorldPlugin") -> None:
+        self.plugin = plugin
+        self._active_runners: dict[str, Any] = {}
+
+    def request_stop(self, task_id: str) -> bool:
+        runner = self._active_runners.get(str(task_id or ""))
+        if runner is None or not hasattr(runner, "request_stop"):
+            return False
+        runner.request_stop()
+        return True
+
+    def follow_up(self, task_id: str, message_text: str) -> bool:
+        runner = self._active_runners.get(str(task_id or ""))
+        if runner is None or not hasattr(runner, "follow_up"):
+            return False
+        ticket = runner.follow_up(message_text=str(message_text or ""))
+        return ticket is not None
+
+    async def _resolve_provider_id(self, context: Any, session_id: str) -> str:
+        getter = getattr(self.plugin, "_configured_agent_provider_id", None)
+        pid = str(getter() if callable(getter) else "" or "").strip()
+        if not pid:
+            pid = str(getattr(self.plugin, "llm_provider_id", "") or "").strip()
+        if not pid and session_id:
+            try:
+                pid = str(await context.get_current_chat_provider_id(session_id) or "").strip()
+            except Exception:
+                pid = ""
+        return pid
+
+    async def run_task(
+        self,
+        *,
+        session_id: str,
+        task_id: str,
+        goal: str,
+        prompt: str,
+        system_prompt: str,
+        allowed_tools: Mapping[str, str],
+        internal_handlers: Mapping[str, Any],
+        max_steps: int,
+        call_timeout: float,
+        total_seconds: float,
+    ) -> AgentRunResult:
+        context = getattr(self.plugin, "context", None)
+        if context is None or not hasattr(context, "provider_manager"):
+            return AgentRunResult(ok=False, used_official_runner=False, error="no_context")
+        event = self.plugin.nearby_event(session_id) or self.plugin.last_event_any()
+        if event is None:
+            return AgentRunResult(ok=False, used_official_runner=False, error="no_event")
+        provider_id = await self._resolve_provider_id(context, session_id)
+        if not provider_id:
+            return AgentRunResult(ok=False, used_official_runner=False, error="no_provider")
+
+        from astrbot.core.agent.hooks import BaseAgentRunHooks
+        from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
+        from astrbot.core.agent.tool import ToolSet
+        from astrbot.core.astr_agent_context import AgentContextWrapper, AstrAgentContext
+        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+        from astrbot.core.provider.entities import ProviderRequest
+        from astrbot.core.provider.provider import Provider
+
+        prov = await context.provider_manager.get_provider_by_id(provider_id)
+        if not prov or not isinstance(prov, Provider):
+            return AgentRunResult(
+                ok=False,
+                used_official_runner=True,
+                error="provider_not_found",
+                final_text=f"找不到指定的模型提供商：{provider_id}",
+            )
+
+        tool_set = ToolSet()
+        registered: set[str] = set()
+        handlers_dict = dict(internal_handlers or {})
+        fallback_host_aliases = {"astrbot_file_write_tool", "astrbot_file_edit_tool", "astrbot_upload_file"}
+
+        # 1) 先注册插件自建 vw_* 核心内部工具（包括 vw_write_artifact / vw_send_artifact）
+        for tname, handler in handlers_dict.items():
+            if tname in fallback_host_aliases or tname not in allowed_tools:
+                continue
+            spec = agent_policy.INTERNAL_TOOL_SPECS.get(tname) or _ARTIFACT_TOOL_SCHEMAS.get(tname)
+            if not spec:
+                continue
+            tool_set.add_tool(_build_internal_bridge_tool(tname, spec, handler))
+            registered.add(tname)
+
+        # 2) 再接入 AstrBot 宿主 / 沙盒电脑 / MCP / 插件工具（让沙盒写代码与 vw_write_artifact 各司其职）
+        manager = None
+        try:
+            manager = context.get_llm_tool_manager()
+        except Exception:
+            manager = None
+        for host_tool in _collect_host_tools(manager, allowed_tools, registered):
+            tool_set.add_tool(host_tool)
+            registered.add(str(getattr(host_tool, "name", "") or ""))
+
+        # 3) 若宿主未提供沙盒写文件/发文件工具，再用内置产物台账处理器兜底别名
+        for alias in fallback_host_aliases:
+            if alias in registered or alias not in allowed_tools or alias not in handlers_dict:
+                continue
+            spec = _ARTIFACT_TOOL_SCHEMAS.get(alias)
+            if spec:
+                tool_set.add_tool(_build_internal_bridge_tool(alias, spec, handlers_dict[alias]))
+                registered.add(alias)
+
+        if tool_set.empty():
+            return AgentRunResult(
+                ok=False,
+                used_official_runner=True,
+                error="no_tools",
+                final_text="当前任务没有任何允许调用的工具，无法动手执行。",
+            )
+
+        skills_root = getattr(self.plugin, "_official_skills_root", None)
+        if not skills_root and getattr(self.plugin, "engine", None) is not None:
+            skills_root = getattr(self.plugin.engine, "_official_skills_root", None)
+        final_sys = _append_native_skills_hint(system_prompt, tool_set, skills_root=skills_root)
+
+        request = ProviderRequest(
+            prompt=prompt,
+            func_tool=tool_set,
+            system_prompt=final_sys,
+        )
+        agent_context = AstrAgentContext(context=context, event=event)
+        run_context = AgentContextWrapper(
+            context=agent_context,
+            tool_call_timeout=max(5, int(call_timeout or 60)),
+        )
+        with contextlib.suppress(Exception):
+            from astrbot.core.tools.computer_tools.util import (
+                LOCAL_NETWORK_POLICY_NOTICE,
+                get_local_permission_policy,
+                is_local_runtime,
+            )
+
+            if (
+                any(
+                    (t := tool_set.get_tool(n)) is not None and t.active
+                    for n in ("astrbot_execute_shell", "astrbot_shell_session", "astrbot_execute_python")
+                )
+                and is_local_runtime(run_context)
+            ):
+                local_policy = get_local_permission_policy(run_context)
+                if (
+                    local_policy.allow_execution
+                    and not local_policy.allow_network
+                    and LOCAL_NETWORK_POLICY_NOTICE not in request.system_prompt
+                ):
+                    request.system_prompt += f"\n{LOCAL_NETWORK_POLICY_NOTICE}\n"
+
+        starts: dict[str, deque[float]] = defaultdict(deque)
+        steps: list[AgentStepRecord] = []
+
+        class _VWRecordingHooks(BaseAgentRunHooks):
+            async def on_tool_start(self, rc: Any, tool: Any, tool_args: dict | None) -> None:
+                starts[str(getattr(tool, "name", "") or "")].append(time.time())
+
+            async def on_tool_end(
+                self, rc: Any, tool: Any, tool_args: dict | None, tool_result: Any
+            ) -> None:
+                tname = str(getattr(tool, "name", "") or "")
+                q = starts.get(tname)
+                started_at = q.popleft() if q else time.time()
+                ok_flag, text = _extract_call_result_text(tool_result)
+                steps.append(
+                    AgentStepRecord(
+                        tool=tname,
+                        params=dict(tool_args or {}),
+                        ok=ok_flag,
+                        summary=text[:200],
+                        started_at=started_at,
+                        finished_at=time.time(),
+                    )
+                )
+
+        agent_runner = ToolLoopAgentRunner()
+        tool_executor = FunctionToolExecutor()
+        extra_kw: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            from astrbot.core.utils.astrbot_path import get_astrbot_system_tmp_path
+
+            if tool_set.get_tool("astrbot_file_read_tool") is not None:
+                extra_kw["tool_result_overflow_dir"] = get_astrbot_system_tmp_path()
+                extra_kw["read_tool"] = tool_set.get_tool("astrbot_file_read_tool")
+
+        await agent_runner.reset(
+            provider=prov,
+            request=request,
+            run_context=run_context,
+            tool_executor=tool_executor,
+            agent_hooks=_VWRecordingHooks(),
+            streaming=False,
+            **extra_kw,
+        )
+        self._active_runners[str(task_id)] = agent_runner
+        set_self = getattr(self.plugin, "set_self_initiated", None)
+        token = set_self() if callable(set_self) else None
+
+        async def _drive() -> None:
+            async for _ in agent_runner.step_until_done(max(1, int(max_steps or 1))):
+                pass
+
+        try:
+            limit_s = float(total_seconds or 0.0)
+            await (asyncio.wait_for(_drive(), timeout=limit_s) if limit_s > 0 else _drive())
+        except asyncio.TimeoutError:
+            agent_runner.request_stop()
+            return AgentRunResult(
+                ok=False,
+                steps=steps,
+                used_official_runner=True,
+                error="time_budget",
+                final_text=f"官方 Agent 运行超过总耗时上限（{total_seconds:.0f} 秒），已中止。",
+            )
+        except Exception as exc:
+            return AgentRunResult(
+                ok=False,
+                steps=steps,
+                used_official_runner=True,
+                error="runner_error",
+                final_text=f"官方 Agent 执行异常：{exc}",
+            )
+        finally:
+            self._active_runners.pop(str(task_id), None)
+            clear_self = getattr(self.plugin, "reset_self_initiated", None)
+            if token is not None and callable(clear_self):
+                try:
+                    clear_self(token)
+                except Exception:
+                    pass
+
+        if agent_runner.was_aborted():
+            return AgentRunResult(
+                ok=False,
+                cancelled=True,
+                steps=steps,
+                used_official_runner=True,
+                error="user_cancelled",
+                final_text="任务已在中途按请求停止（已完成的步骤已记录）。",
+            )
+        llm_resp = agent_runner.get_final_llm_resp()
+        if not llm_resp:
+            return AgentRunResult(
+                ok=False,
+                steps=steps,
+                used_official_runner=True,
+                error="empty_response",
+                final_text="官方 Agent 未返回最终结论。",
+            )
+        text = str(getattr(llm_resp, "completion_text", "") or "").strip()
+        return AgentRunResult(
+            ok=True,
+            final_text=text or "已完成任务。",
+            steps=steps,
+            used_official_runner=True,
+        )

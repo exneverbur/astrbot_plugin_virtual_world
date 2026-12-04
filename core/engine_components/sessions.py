@@ -1801,6 +1801,13 @@ class SessionSubsystem(EngineComponent):
         text = " ".join(str(value or "").split()).strip()
         if not text:
             return fallback
+        if text.lower() in ("owner", "master") or text in ("主人", "私聊主人", "给主人", "找主人"):
+            owner_fn = getattr(self, "owner_user_id", None)
+            owner_uid = str(owner_fn() or "").strip() if callable(owner_fn) else ""
+            if owner_uid:
+                dm = self.dm_session_id(owner_uid, session_id=here or state.session_id)
+                if dm:
+                    return dm
         # ① 完整会话 id（"Nickname:FriendMessage:123"）：最明确的说法，先认它
         if ":" in text and "message:" in text.lower():
             candidate = text.split()[0]

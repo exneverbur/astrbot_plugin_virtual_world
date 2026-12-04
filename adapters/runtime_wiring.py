@@ -1040,18 +1040,26 @@ class PluginRuntimeWiring(PluginComponent):
                 "reason": f"宿主加载失败，已经退回（没留下半个插件）：{error or '未知错误'}",
             }
 
-        added = self.engine.add_action_to_world(spec)
-        if not added.get("ok"):
+        if spec.get("id") and any(str(t or "").strip() for t in (spec.get("tool_names") or ())):
+            added = self.engine.add_action_to_world(spec)
+            if not added.get("ok"):
+                return {
+                    "ok": False,
+                    "reason": f"插件装上了，但动作没挂上：{added.get('reason')}（插件目录 {dir_name} 还留着）",
+                }
             return {
-                "ok": False,
-                "reason": f"插件装上了，但动作没挂上：{added.get('reason')}（插件目录 {dir_name} 还留着）",
+                "ok": True,
+                "dir": dir_name,
+                "action_id": added.get("action_id"),
+                "action": dict(spec),
+                "updated": bool(added.get("updated")),
+                "files": copied,
+                "warnings": list(added.get("warnings") or []),
             }
         return {
             "ok": True,
             "dir": dir_name,
-            "action_id": added.get("action_id"),
-            "action": dict(spec),
-            "updated": bool(added.get("updated")),
+            "kind": "solis_extension",
             "files": copied,
-            "warnings": list(added.get("warnings") or []),
+            "warnings": [],
         }

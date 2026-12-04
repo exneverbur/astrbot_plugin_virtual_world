@@ -125,6 +125,7 @@ from .core.json_actions import join_wrapped, loads_json_repaired, raw_output_fie
 from .core.prompt import clip_line, prompt_section_index, readable_caption
 from .core.state import FORWARD_SUMMARY_MARK
 from .core.timeline import TIMELINE_SPAN_LABELS, build_agent_runs, build_timeline
+from .adapters.agent_runner import AstrBotAgentRunner
 
 PLUGIN_NAME = "astrbot_plugin_virtual_world"
 # 状态页那些按钮（推进 tick / 触发决策 / 打断 / 叫醒）最多等这么久：
@@ -803,6 +804,7 @@ class VirtualWorldPlugin(Star):
                 if self._configured_agent_provider_id()
                 else None
             ),
+            agent_runner=AstrBotAgentRunner(self),
             helper_llm=(
                 AstrBotLLM(
                     self,
@@ -905,6 +907,10 @@ class VirtualWorldPlugin(Star):
 
     async def initialize(self) -> None:
         if not self.enabled:
+            try:
+                self.engine.teardown_managed_official_skills()
+            except Exception as exc:
+                self.logger.debug(f"[virtual_world] 禁用时清理官方 Skills 失败（不影响使用）：{exc}")
             self.logger.info("[virtual_world] 插件已禁用（enabled=false）")
             return
         self.extension_host.bind_bus()
@@ -976,6 +982,10 @@ class VirtualWorldPlugin(Star):
                 self.logger.debug(f"[virtual_world] 启动瘦身：{trimmed}")
         except Exception as exc:  # noqa: BLE001 - 瘦身失败绝不许挡住启动
             self.logger.debug(f"[virtual_world] 启动瘦身失败（不影响使用）：{exc}")
+        try:
+            await self.engine.sync_managed_official_skills_on_start()
+        except Exception as exc:
+            self.logger.debug(f"[virtual_world] 启动同步官方 Skills 失败（不影响使用）：{exc}")
         if self._tick_task is None or self._tick_task.done():
             self._tick_task = asyncio.create_task(self._tick_loop())
         self.logger.info(
@@ -993,6 +1003,10 @@ class VirtualWorldPlugin(Star):
         self._retired = True
         try:
             self.extension_host.unbind_bus()
+        except Exception:
+            pass
+        try:
+            self.engine.teardown_managed_official_skills()
         except Exception:
             pass
         task, self._tick_task = self._tick_task, None

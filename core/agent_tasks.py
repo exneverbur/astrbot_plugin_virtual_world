@@ -80,6 +80,10 @@ TERMINAL_STATUSES = (TASK_SUCCEEDED, TASK_FAILED, TASK_CANCELLED, TASK_BUDGET_EX
 """终态：到了这里就不再变（`:func:`finish_task` 落地一次）。"""
 
 AGENT_TASK_ACTION_ID = "agent_task"
+SEND_ARTIFACT_ACTION_ID = "send_artifact"
+REFLECT_SKILLS_ACTION_ID = "reflect_skills"
+SAVE_NOTE_ACTION_ID = "save_note"
+SAVE_SKILL_ACTION_ID = "save_skill"
 """她自己动手干活的入口动作。
 
 **不在** ``DEFAULT_WORLD["actions"]`` 里（老存档里永远不会有这一条），所以照 M2
@@ -165,6 +169,7 @@ class TaskBrief:
     experiences: tuple[str, ...] = ()
     session_id: str = ""
     parent_task_id: str = ""
+    previous_summary: str = ""
     schema_version: int = BRIEF_SCHEMA_VERSION
 
     def missing(self) -> tuple[str, ...]:
@@ -184,7 +189,7 @@ class TaskBrief:
         return not self.missing()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": int(self.schema_version),
             "goal": self.goal,
             "deliver": self.deliver,
@@ -194,6 +199,9 @@ class TaskBrief:
             "session_id": self.session_id,
             "parent_task_id": self.parent_task_id,
         }
+        if _text(self.previous_summary):
+            payload["previous_summary"] = _text(self.previous_summary)
+        return payload
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False)
@@ -203,6 +211,8 @@ class TaskBrief:
 
         lines = ["# 要办的事" + NEWLINE + (_text(self.goal) or "（没写清楚）")]
         lines.append("# 交付形态" + NEWLINE + DELIVER_LABELS.get(self.deliver, self.deliver))
+        if _text(self.previous_summary):
+            lines.append("# 上一轮进展与产物" + NEWLINE + _text(self.previous_summary))
         if self.constraints:
             lines.append("# 硬约束" + NEWLINE + NEWLINE.join("- " + item for item in self.constraints))
         if self.tools:
@@ -224,6 +234,7 @@ def brief_from(
     experiences: Any = None,
     session_id: Any = "",
     parent_task_id: Any = "",
+    previous_summary: Any = "",
 ) -> TaskBrief:
     """从原始参数**宽进严出**地造一个任务包：认不出的交付形态退回 ``report``。"""
 
@@ -240,6 +251,7 @@ def brief_from(
         ),
         session_id=_text(session_id),
         parent_task_id=_text(parent_task_id),
+        previous_summary=_text(previous_summary)[:1200],
     )
 
 
@@ -263,6 +275,7 @@ def brief_from_row(row: Mapping[str, Any] | None) -> TaskBrief | None:
         experiences=data.get("experiences"),
         session_id=data.get("session_id"),
         parent_task_id=data.get("parent_task_id"),
+        previous_summary=data.get("previous_summary"),
     )
 
 

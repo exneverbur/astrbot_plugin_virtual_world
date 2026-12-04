@@ -2008,7 +2008,13 @@ class ReplySubsystem(EngineComponent):
                     state.session_id, situation=ctx.text, path="reply"
                 )
                 if not bool(getattr(self.world, "skills_in_chat_enabled", False)):
-                    reply_notes["skills_block"] = ""
+                    # 日常闲聊不塞内置运维流程，但允许注入实操沉淀下来的「同类泛化能力」
+                    try:
+                        reply_notes["skills_block"] = await self.learned_skills_prompt_block(
+                            ctx.text, session_id=state.session_id, path="reply"
+                        )
+                    except Exception:
+                        reply_notes["skills_block"] = ""
                 system_prompt = self.prompts.build_autonomous_system_prompt(
                     persona_text=persona_text,
                     state=state,

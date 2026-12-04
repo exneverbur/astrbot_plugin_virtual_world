@@ -797,6 +797,14 @@ class WorldState:
     """事件带来的短暂现实后遗症 ``[{kind, label, expires_at, created_at}]``（Module 3）。"""
     social_receipts: list[dict[str, Any]] = field(default_factory=list)
     """24~48 小时短期群友战绩账本（记仇 / 救场偏心 / 群冷漠），按人或 ``__group__`` 存放（Module 4）。"""
+    kb_book_ask_at: float = 0.0
+    """上次读书发现知识库为空并向主人撒娇讨书的时间戳（防刷屏冷却）。"""
+    skill_reflect_at: float = 0.0
+    """上次主动盘点自己技能与能力的时间戳。"""
+    proactive_agent_day: str = ""
+    """自主发起 agent_task 的按日计数日期键（YYYY-MM-DD）。"""
+    proactive_agent_count: int = 0
+    """今天已自主发起 root 级 agent_task 的次数。"""
 
     boredom: float = 0.3
     desire: float = 0.2
@@ -1678,6 +1686,10 @@ class WorldState:
                 dict(item) for item in self.social_receipts if isinstance(item, dict)
             ][-16:]
         self.node_since = max(0.0, float(self.node_since or 0.0))
+        self.kb_book_ask_at = max(0.0, float(self.kb_book_ask_at or 0.0))
+        self.skill_reflect_at = max(0.0, float(self.skill_reflect_at or 0.0))
+        self.proactive_agent_day = str(self.proactive_agent_day or "")
+        self.proactive_agent_count = max(0, int(self.proactive_agent_count or 0))
         if not isinstance(self.pending_memory, list):
             self.pending_memory = []
         else:

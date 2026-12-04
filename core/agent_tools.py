@@ -146,17 +146,44 @@ PLUGIN_INSTALL_TOOL = "vw_plugin_install"
 由人在页面上按下"装上"——这一层是用户 m31581 说的"要在主人的许可下"。
 """
 
+PLUGIN_READ_TOOL = "vw_plugin_read"
+"""读取她自己插件工坊写过的草稿清单与源码文件（只读），便于增改已有插件。"""
+
+WORLD_INSPECT_TOOL = "vw_world_inspect"
+"""只读查看 Solis 世界当前已有的区域、场景节点、连通路线与动作清单。"""
+
+WORLD_EDIT_TOOL = "vw_world_edit"
+"""受控增改删与回滚 Solis 世界配置（场景节点、路线连接、区域、自定义动作），每次改前自动备份并热重载。"""
+
+ARTIFACT_WRITE_TOOL = "vw_write_artifact"
+"""把要发给用户的最终文档/指南写入当前任务专属产物目录并登记台账（与沙盒工作区文件工具分开，互不冲突）。"""
+
+ARTIFACT_SEND_TOOL = "vw_send_artifact"
+"""将当前任务已生成并登记台账的产物文件发送给用户或当前会话。"""
+
+OFFICIAL_SKILL_MANAGE_TOOL = "vw_official_skill_manage"
+"""直接查看、新增、修改、启停或删除 AstrBot 官方 SkillManager（SKILL.md）里的技能文档。"""
+
 INTERNAL_TOOLS: dict[str, str] = {
     HISTORY_LOOKUP_TOOL: TIER_READ,
     EXPERIENCE_LOOKUP_TOOL: TIER_READ,
+    WORLD_INSPECT_TOOL: TIER_READ,
+    WORLD_EDIT_TOOL: TIER_ARTIFACT,
+    ARTIFACT_WRITE_TOOL: TIER_ARTIFACT,
+    ARTIFACT_SEND_TOOL: TIER_SEND,
+    OFFICIAL_SKILL_MANAGE_TOOL: TIER_ARTIFACT,
+    PLUGIN_READ_TOOL: TIER_READ,
     PLUGIN_DRAFT_TOOL: TIER_ARTIFACT,
     PLUGIN_INSTALL_TOOL: TIER_ARTIFACT,
 }
 """插件自带工具 → 档位（档位决定它吃哪个子开关）。"""
 
 INTERNAL_REQUIRED_SWITCHES: dict[str, tuple[str, ...]] = {
+    PLUGIN_READ_TOOL: ("plugin_forge_enabled",),
     PLUGIN_DRAFT_TOOL: ("plugin_forge_enabled",),
     PLUGIN_INSTALL_TOOL: ("plugin_forge_enabled", "plugin_forge_auto_install"),
+    WORLD_EDIT_TOOL: ("world_edit_enabled", "artifact_generation_enabled"),
+    OFFICIAL_SKILL_MANAGE_TOOL: ("world_edit_enabled", "artifact_generation_enabled"),
 }
 """少数工具要**同时**满足几个开关（按档位只够用一个）。
 
@@ -165,6 +192,100 @@ INTERNAL_REQUIRED_SWITCHES: dict[str, tuple[str, ...]] = {
 """
 
 INTERNAL_TOOL_SPECS: dict[str, dict[str, Any]] = {
+    HISTORY_LOOKUP_TOOL: {
+        "description": "翻查当前会话或目标群的聊天留档记录（只读），用来回顾之前聊过什么。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "要查的关键词、人名或话题（可留空查看最近记录）"},
+                "days": {"type": "integer", "description": "往前查几天（默认 7）"},
+                "limit": {"type": "integer", "description": "最多返回条数（默认 20）"},
+            },
+        },
+    },
+    EXPERIENCE_LOOKUP_TOOL: {
+        "description": "翻查自己最近做过的任务、动作经历与成败记录（只读）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "date": {"type": "string", "description": "日期 YYYY-MM-DD（可留空查最近）"},
+                "query": {"type": "string", "description": "关键词过滤（可选）"},
+                "limit": {"type": "integer", "description": "最多返回条数（默认 15）"},
+            },
+        },
+    },
+    WORLD_INSPECT_TOOL: {
+        "description": "查看 Solis 虚拟世界当前已有的区域(zones)、场景地点(nodes)、连通路线(edges)和动作(actions)清单（只读）。动世界配置前先调用它确认现有 id，别重复造。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "description": "过滤部分：all / nodes / actions / zones（默认 all）"},
+            },
+        },
+    },
+    WORLD_EDIT_TOOL: {
+        "description": (
+            "受控新增、修改、删除或回滚 Solis 世界内容（区域、场景地点、连通路线、自定义动作）。"
+            "每次写入前会自动备份并做 Pydantic 校验与热重载；禁止修改或删除内置核心动作。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": [
+                        "add_node",
+                        "update_node",
+                        "delete_node",
+                        "add_edge",
+                        "remove_edge",
+                        "add_zone",
+                        "update_zone",
+                        "add_action",
+                        "update_action",
+                        "delete_action",
+                        "rollback_last_edit",
+                    ],
+                    "description": "要执行的世界编辑操作类型",
+                },
+                "id": {"type": "string", "description": "目标区域/场景/动作的唯一英文 id（下划线字母数字，如 rooftop_observatory）"},
+                "name": {"type": "string", "description": "中文显示名（如「天台观星台」「看星星」）"},
+                "zone_id": {"type": "string", "description": "add_node 时所属区域 id（可留空自动用现有主场区域）"},
+                "prompt": {"type": "string", "description": "场景地点提示词 / 氛围描写（add_node / update_node 用）"},
+                "connect_to": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "add_node 时顺手连向的已有场景 id 列表（双向连通，避免新场景走不过去）",
+                },
+                "from_node": {"type": "string", "description": "add_edge 起点场景 id"},
+                "to_node": {"type": "string", "description": "add_edge 终点场景 id"},
+                "ticks": {"type": "integer", "description": "路线耗时 tick 数（默认 1）"},
+                "bidirectional": {"type": "boolean", "description": "路线是否双向连通（默认 true）"},
+                "note": {"type": "string", "description": "add_zone / update_zone 时的区域说明"},
+                "scope": {"type": "string", "enum": ["global", "node"], "description": "动作生效范围（add_action / update_action 用，默认 node）"},
+                "nodes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "当动作 scope=node 时允许做这个动作的场景 id 列表",
+                },
+                "description": {"type": "string", "description": "动作说明（写清楚什么时候适合做）"},
+                "template": {"type": "string", "description": "动作播报模板（可选）"},
+                "category": {"type": "string", "enum": ["instant", "continuous"], "description": "动作类型 instant 或 continuous（默认 instant）"},
+                "duration_ticks": {"type": "integer", "description": "持续动作时长（默认 1）"},
+            },
+            "required": ["op"],
+        },
+    },
+    PLUGIN_READ_TOOL: {
+        "description": "读取插件工坊 drafts/ 里已有插件草稿清单及指定源码文件（只读），方便在原有插件基础上直接修改。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "slug": {"type": "string", "description": "草稿 slug（留空则返回全部草稿列表）"},
+                "filename": {"type": "string", "description": "要读的文件相对路径，如 main.py（留空则返回该草稿内文件清单）"},
+            },
+        },
+    },
     PLUGIN_DRAFT_TOOL: {
         "description": (
             "写一份 AstrBot 插件草稿（只写进 drafts/，不装）。"
@@ -215,6 +336,46 @@ INTERNAL_TOOL_SPECS: dict[str, dict[str, Any]] = {
             "required": ["slug"],
         },
     },
+    ARTIFACT_WRITE_TOOL: {
+        "description": "把最终要交给用户阅读或发送的 Markdown/文本成品写进当前任务产物目录并登记台账（与沙盒开发写代码文件独立分开）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "纯文件名（不含斜杠），如 report.md"},
+                "content": {"type": "string", "description": "完整文档正文内容"},
+            },
+            "required": ["name", "content"],
+        },
+    },
+    ARTIFACT_SEND_TOOL: {
+        "description": "把当前任务已经登记在产物台账里的文件发送给用户或群聊（不传 filename 时默认发最近产出的那份）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "要发送的产物文件名"},
+                "caption": {"type": "string", "description": "随文件附带的一句说明（可选）"},
+            },
+        },
+    },
+    OFFICIAL_SKILL_MANAGE_TOOL: {
+        "description": "直接查看、新增、修改、启停或删除 AstrBot 官方 SkillManager（SKILL.md）里的可复用技能，使其对 AstrBot 官方 Agent 立即可见可用（不允许覆盖只读/插件或沙盒预设 Skill）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["list", "read", "upsert", "set_active", "delete"],
+                    "description": "操作类型：list / read / upsert / set_active / delete",
+                },
+                "name": {"type": "string", "description": "Skill 唯一英文/数字标识名，如 weekly_summary_guide"},
+                "description": {"type": "string", "description": "一句话适用描述（AstrBot 靠这句决定何时触发该 SKILL.md，upsert 时必填）"},
+                "body": {"type": "string", "description": "SKILL.md 正文步骤、规范与注意事项（upsert 时必填）"},
+                "active": {"type": "boolean", "description": "是否启用该 Skill（默认 true）"},
+                "active_only": {"type": "boolean", "description": "list 时是否仅列已启用的 Skill"},
+            },
+            "required": ["op"],
+        },
+    },
 }
 """插件自带工具的参数说明书（宿主里没有它们，规划模型得靠这份知道怎么调）。
 
@@ -236,6 +397,12 @@ def internal_tools(
     flags = switches if isinstance(switches, Mapping) else {}
     picked: dict[str, str] = {}
     for name, tier in INTERNAL_TOOLS.items():
+        if name == WORLD_INSPECT_TOOL:
+            if flags.get("history_lookup_enabled") is True or (
+                flags.get("world_edit_enabled") is True and flags.get("artifact_generation_enabled") is True
+            ):
+                picked[name] = tier
+            continue
         required = INTERNAL_REQUIRED_SWITCHES.get(name)
         if required:
             if all(flags.get(key) is True for key in required):

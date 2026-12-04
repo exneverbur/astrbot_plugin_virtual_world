@@ -1963,6 +1963,11 @@ class AgentKnowledgeRepository(RepoComponent):
             self._ensure_open()
             return delete_vw_skill(self._conn, skill_id)
 
+    def bump_vw_skills_usage(self, skill_ids: Any, *, now: float = 0.0) -> int:
+        with self._lock:
+            self._ensure_open()
+            return bump_vw_skills_usage(self._conn, skill_ids, now=now)
+
     def save_capability_experience(self, row: Mapping[str, Any]) -> dict[str, Any] | None:
         with self._lock:
             self._ensure_open()

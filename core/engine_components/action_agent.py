@@ -542,6 +542,7 @@ class ActionAgentSubsystem(EngineComponent):
         extra = (
             self._meme_action_ids(blocked)
             | self._agent_action_ids(blocked)
+            | self._agent_collab_action_ids(blocked)
             | self._inspect_action_ids(blocked)
         )
         if not bool(self.world.remote_action_travel):
@@ -1219,7 +1220,11 @@ class ActionAgentSubsystem(EngineComponent):
             outcome.notes.append("动作链超过深度上限，已停止")
             return False
         executed = False
-        max_actions = self.world.limits.max_actions_per_message
+        max_actions = (
+            max(int(self.world.limits.max_actions_per_message or 3), 4)
+            if getattr(outcome, "agent_review_active", False)
+            else self.world.limits.max_actions_per_message
+        )
         queued_actions = list(actions)[:max_actions]
         # `agent_task` 最长能跑十分钟：她这一轮的话（「好嘞，我这就写好发你」）是"答应"
         # 这件事本身，必须排在它前面——不然群里会先收到文件、几秒后才听见这句
@@ -1277,7 +1282,33 @@ class ActionAgentSubsystem(EngineComponent):
                 # 先把她这一轮要说的话当场发出去（慢工具那套口径，见 `_flush_say`）：
                 # 任务跑起来是几分钟的事，答应的话不该等文件都发完了才冒出来。
                 await self._flush_say(outcome)
-                await self._run_agent_task(state, outcome, action)
+                prev_ctx = (
+                    getattr(outcome, "_agent_depth", None),
+                    getattr(outcome, "_agent_autonomous", None),
+                )
+                outcome._agent_depth = depth
+                outcome._agent_autonomous = autonomous
+                try:
+                    await self._run_agent_task(state, outcome, action)
+                finally:
+                    outcome._agent_depth, outcome._agent_autonomous = prev_ctx
+                await self._drain_waiting_vw_tasks(state, outcome, depth=depth)
+                executed = True
+                continue
+            if action.type == agent_ledger.SEND_ARTIFACT_ACTION_ID:
+                await self._run_send_artifact(state, outcome, action)
+                executed = True
+                continue
+            if action.type == agent_ledger.SAVE_NOTE_ACTION_ID:
+                await self._run_save_note(state, outcome, action)
+                executed = True
+                continue
+            if action.type == agent_ledger.SAVE_SKILL_ACTION_ID:
+                await self._run_save_skill(state, outcome, action)
+                executed = True
+                continue
+            if action.type == agent_ledger.REFLECT_SKILLS_ACTION_ID:
+                await self._run_reflect_skills(state, outcome, action, depth=depth)
                 executed = True
                 continue
             if action.type == INSPECT_CAPABILITY_ACTION_ID:
@@ -3557,6 +3588,7 @@ class ActionAgentSubsystem(EngineComponent):
         forge = {
             "plugin_forge_enabled": self.plugin_forge_enabled(),
             "plugin_forge_auto_install": self.plugin_forge_auto_install(),
+            "world_edit_enabled": self.world_edit_enabled(),
         }
         allowed.update(
             agent_policy.internal_tools(
@@ -3610,6 +3642,54 @@ class ActionAgentSubsystem(EngineComponent):
             self._log("debug", f"Agent 工具清单读不出来，按没有工具处理：{exc}")
             return set()
         return ids
+
+    def _agent_collab_action_ids(self, blocked: set[str] | None = None) -> set[str]:
+        """与 Agent 协作配套的动作（审阅发文件 / 存笔记 / 技能自省），关总开关即空集。"""
+
+        if not self.agent_action_enabled():
+            return set()
+        skip = blocked or set()
+        ids: set[str] = {
+            agent_ledger.REFLECT_SKILLS_ACTION_ID,
+            agent_ledger.SAVE_NOTE_ACTION_ID,
+            agent_ledger.SAVE_SKILL_ACTION_ID,
+        }
+        if bool(self.agent_switches().get("file_send_enabled", False)):
+            ids.add(agent_ledger.SEND_ARTIFACT_ACTION_ID)
+        return {item for item in ids if item not in skip}
+
+    def agent_capability_summary(self) -> str:
+        """动态汇总她此刻真正可用的 Agent 能力清单（仅按开关与宿主工具决定）。"""
+
+        if not self.agent_action_enabled():
+            return ""
+        allowed = self.agent_allowed_tools()
+        if not allowed:
+            return ""
+        caps: list[str] = []
+        if agent_policy.HISTORY_LOOKUP_TOOL in allowed or agent_policy.EXPERIENCE_LOOKUP_TOOL in allowed:
+            caps.append("翻看群聊与每日经历记录")
+        if any(str(name).startswith("astr_kb_") for name in allowed):
+            caps.append("检索 AstrBot 原生知识库(astr_kb_search)")
+        if any(
+            tier == agent_policy.TIER_READ
+            and not str(name).startswith("astr_kb_")
+            and name not in (agent_policy.HISTORY_LOOKUP_TOOL, agent_policy.EXPERIENCE_LOOKUP_TOOL)
+            and agent_policy.is_research_tool(name)
+            for name, tier in allowed.items()
+        ):
+            caps.append("联网搜资料/读网页")
+        if any(tier == agent_policy.TIER_ARTIFACT for tier in allowed.values()):
+            caps.append("写笔记与文档产物")
+        if any(tier == agent_policy.TIER_SEND for tier in allowed.values()):
+            caps.append("把产物文件发到群里或私聊主人")
+        if any(tier == agent_policy.TIER_CODE for tier in allowed.values()):
+            caps.append("在受限环境运行代码算数据")
+        if agent_policy.PLUGIN_DRAFT_TOOL in allowed:
+            caps.append("给自己写新插件草稿")
+        if agent_policy.PLUGIN_INSTALL_TOOL in allowed:
+            caps.append("自动安装生效新插件")
+        return "、".join(caps)
 
     def _switch_is_on(self, value: Any) -> bool:
         """世界配置里的开关：**只有 ``True`` 才算开**（与 B3 的 ``is True`` 同一套口径）。
@@ -4285,6 +4365,14 @@ class ActionAgentSubsystem(EngineComponent):
             item["cancel"] = True
         if text:
             item["amend"] = text
+        runner = getattr(self, "agent_runner", None)
+        if runner is not None:
+            if cancel and hasattr(runner, "request_stop"):
+                with contextlib.suppress(Exception):
+                    runner.request_stop(task_id)
+            if text and hasattr(runner, "follow_up"):
+                with contextlib.suppress(Exception):
+                    runner.follow_up(task_id, text)
         return {"ok": True, "task_id": task_id, "control": dict(item)}
 
     @staticmethod
@@ -9557,79 +9645,6 @@ class ActionAgentSubsystem(EngineComponent):
         catalog = self.agent_tool_catalog(allowed)
         return tool_catalog.render_prompt_lines(catalog)
 
-    async def _agent_ask_plan(
-        self,
-        state: WorldState,
-        *,
-        goal: str,
-        allowed: Mapping[str, str],
-        history: list[str],
-        steps_left: int,
-        timeout: float,
-    ) -> tuple[bool, dict[str, Any]]:
-        """问模型"下一步做什么"：``(有没有问成, 解析出来的计划)``。
-
-        超时 / 被取消都走 `_await_cancellable`（与工具调用同一条路）：等不动就作废，
-        迟到的回复不写回任何东西。问不成返回 ``(False, {})``，调用方按失败收尾。
-        """
-
-        # P1-1：交给规划模型的是**任务包**（目标/交付/约束/工具/经验），不是一整句目标
-        brief = getattr(self, "_active_brief", None)
-        if brief is not None:
-            prompt = self.prompts.agent_plan_prompt(
-                goal=brief.goal,
-                tools=self._agent_tool_lines(allowed),
-                history=list(history),
-                steps_left=steps_left,
-                brief_text=brief.render(),
-            )
-        else:
-            prompt = self.prompts.agent_plan_prompt(
-                goal=goal,
-                tools=self._agent_tool_lines(allowed),
-                history=list(history),
-                steps_left=steps_left,
-            )
-        got, reply = await self._await_cancellable(
-            state.session_id,
-            self._ask_llm(
-                state.session_id,
-                self.prompts.agent_plan_system(
-                    self.plugin_forge_guide(goal=(brief.goal if brief is not None else goal))
-                ),
-                prompt,
-                call_kind="agent_plan", stage="agent_step",
-            ),
-            what="Agent 规划",
-            timeout=timeout,
-            state=state,
-        )
-        if not got:
-            return False, {}
-        # P1-2：读 v2（有类型的步骤），再**规范化**成循环认识的老形状。
-        # 老格式（tool/steps/done/note）在新读法里逐字节等价，所以不会把老用例读坏。
-        parsed = agent_ledger.parse_plan_v2(reply)
-        tool_steps = [dict(step) for step in parsed.get("steps") or ()
-                      if str(step.get("type")) == agent_ledger.STEP_TOOL]
-        ask = next(
-            (dict(step) for step in parsed.get("steps") or ()
-             if str(step.get("type")) == agent_ledger.STEP_ASK_VW),
-            None,
-        )
-        says = [str(step.get("messages") or []) for step in parsed.get("steps") or ()
-                if str(step.get("type")) == agent_ledger.STEP_SAY]
-        return True, {
-            "plan": str(parsed.get("plan") or ""),
-            "steps": tool_steps,
-            "done": bool(parsed.get("done")),
-            "note": str(parsed.get("note") or ""),
-            "stop": bool(parsed.get("stop")),
-            "stop_reason": str(parsed.get("stop_reason") or ""),
-            "unknown_type": str(parsed.get("unknown_type") or ""),
-            "ask": ask or {},
-            "says": says,
-        }
-
     async def _run_inspect_capability(
         self, state: WorldState, outcome: TickOutcome, action: PlannedAction, *, depth: int = 0
     ) -> None:
@@ -9738,21 +9753,90 @@ class ActionAgentSubsystem(EngineComponent):
             raw = [item for item in raw.split(",") if item.strip()]
         return [str(item).strip() for item in raw if str(item or "").strip()][:6]
 
+    async def _parent_task_context(self, parent_task_id: str) -> tuple[dict[str, Any] | None, str]:
+        """读取上一轮任务摘要与产物正文预览，供多轮协作接续。"""
+
+        pid = str(parent_task_id or "").strip()
+        if not pid:
+            return None, ""
+        try:
+            row = await self.db.call("get_agent_task", pid)
+        except Exception:
+            row = None
+        if not row:
+            try:
+                artifacts = await self.db.call("list_agent_artifacts", task_id=pid, limit=4) or []
+            except Exception:
+                artifacts = []
+            if not artifacts:
+                return None, ""
+            parts = []
+            base_dir = self.agent_artifact_base()
+            for item in artifacts:
+                name = str(item.get("name") or "")
+                aid = str(item.get("artifact_id") or "")
+                line = f"已有产物：{name}（{aid}）"
+                preview = self._read_artifact_preview(base_dir, pid, name, max_chars=450)
+                if preview:
+                    line += f"\n内容摘录：\n{preview}"
+                parts.append(line)
+            return None, "\n".join(parts)[:1100]
+        parent = dict(row)
+        parts: list[str] = []
+        note = " ".join(str(parent.get("note") or "").split())
+        if note:
+            parts.append(f"上一轮结论：{note[:300]}")
+        try:
+            artifacts = await self.db.call("list_agent_artifacts", task_id=pid, limit=4) or []
+        except Exception:
+            artifacts = []
+        base_dir = self.agent_artifact_base()
+        for item in artifacts:
+            name = str(item.get("name") or "")
+            aid = str(item.get("artifact_id") or "")
+            line = f"已有产物：{name}（{aid}）"
+            preview = self._read_artifact_preview(base_dir, pid, name, max_chars=450)
+            if preview:
+                line += f"\n内容摘录：\n{preview}"
+            parts.append(line)
+        return parent, "\n".join(parts)[:1100]
+
+    def _read_artifact_preview(
+        self, base_dir: Path | None, task_id: str, name: str, *, max_chars: int = 1000
+    ) -> str:
+        if not base_dir or not task_id or not name:
+            return ""
+        ext = Path(name).suffix.lower()
+        if ext and ext not in (".md", ".txt", ".json", ".csv", ".py", ".yaml", ".yml", ".log", ".html"):
+            return ""
+        blob = agent_files.read_artifact(base_dir, task_id, name)
+        if not blob:
+            return ""
+        try:
+            text = blob.decode("utf-8", errors="replace").strip()
+        except Exception:
+            return ""
+        if len(text) > max_chars:
+            return text[:max_chars] + "\n…（后续已省略）"
+        return text
+
     async def _run_agent_task(
-        self, state: WorldState, outcome: TickOutcome, action: PlannedAction
+        self,
+        state: WorldState,
+        outcome: TickOutcome,
+        action: PlannedAction,
+        *,
+        depth: int | None = None,
+        autonomous: bool | None = None,
     ) -> None:
-        """内置动作「这件事你自己动手做」（B3，方案 §2）。
+        """内置动作「这件事你自己动手做」（B3，方案 §2 + 多轮甲方审阅协作）。"""
 
-        一次调用 = 一个任务：先把 ``params.goal`` 交给模型规划一步，跑完把结果带回
-        去问下一步，直到她说做完了 / 步数用尽 / 总耗时到点 / 被打断。
-        终止条件与额度见方案 §2 的"终止条件"与"额度"两段。
-
-        每一步都留证据：工具调用走 `_call_tool`（权威回执，带同一个 `task_id`），
-        插件自己做的两档（写产物 / 发产物）也走 `_record_tool_result`；任务本身
-        另落一条收尾回执。**整个过程包在 try 里**：任何异常都落成 ``failed`` +
-        一句中文原因，绝不炸掉这一轮 tick（方案 §2.5）。
-        """
-
+        eff_depth = int(getattr(outcome, "_agent_depth", 0) or 0) if depth is None else int(depth or 0)
+        eff_autonomous = (
+            bool(getattr(outcome, "_agent_autonomous", False))
+            if autonomous is None
+            else bool(autonomous)
+        )
         params = dict(action.params or {})
         goal = " ".join(
             str(
@@ -9765,18 +9849,35 @@ class ActionAgentSubsystem(EngineComponent):
         )
         started = float(self._now())
         task_id = self._agent_new_task_id()
+        max_followups = max(0, int(self._agent_number("max_followup_rounds", 2, int) or 0))
+        max_rounds = 1 + max_followups
+        parent_task_id = str(params.get("parent_task_id") or "").strip()
+        chain_root_id = task_id
+        chain_round = 1
+        if parent_task_id:
+            parent_row, prev_summary = await self._parent_task_context(parent_task_id)
+            if parent_row:
+                pcp = agent_ledger.checkpoint_of(parent_row)
+                chain_root_id = str(pcp.get("chain_root_id") or parent_task_id)
+                chain_round = max(1, int(pcp.get("chain_round") or 1)) + 1
+            else:
+                chain_round = 2
+        elif getattr(outcome, "agent_review_active", False) and int(getattr(outcome, "agent_chain_round", 0) or 0) > 0:
+            parent_task_id = str(getattr(outcome, "agent_last_task_id", "") or "").strip()
+            chain_root_id = str(getattr(outcome, "agent_chain_root_id", "") or parent_task_id or task_id)
+            chain_round = int(getattr(outcome, "agent_chain_round", 1) or 1) + 1
+            _, prev_summary = await self._parent_task_context(parent_task_id)
+        else:
+            prev_summary = ""
 
         async def report(
-            ok: bool, summary: str, *, speak: bool = True, tid: str = ""
+            ok: bool,
+            summary: str,
+            *,
+            speak: bool = True,
+            tid: str = "",
+            task_row: dict[str, Any] | None = None,
         ) -> None:
-            """落收尾回执，顺手把结论交回给她说一句。
-
-            **说完不说话是最难受的**：她写了 ``agent_task``，用户看到的却是一片安静
-            ——"到底做没做成"只能靠翻日志。所以成功、失败、以及"干不了"这几种早退
-            都走这里：账里记一条回执，再让主模型用自己的话交代一句（``speak=False``
-            给等待态用：那时候问题/交接已经发出去了，再补一句就成复读）。
-            """
-
             await self._agent_receipt(
                 state,
                 outcome,
@@ -9788,7 +9889,15 @@ class ActionAgentSubsystem(EngineComponent):
             )
             if speak:
                 await self._agent_tell_result(
-                    state, outcome, ok=ok, summary=summary, started=started
+                    state,
+                    outcome,
+                    ok=ok,
+                    summary=summary,
+                    started=started,
+                    task=task_row,
+                    chain_round=chain_round,
+                    max_rounds=max_rounds,
+                    depth=eff_depth,
                 )
 
         if not self.agent_action_enabled():
@@ -9803,9 +9912,25 @@ class ActionAgentSubsystem(EngineComponent):
                 "干不了：你没说清要做什么（params.goal 写一句你想做成什么）。",
             )
             return
+        if chain_round > max_rounds:
+            await report(
+                False,
+                f"这件事的追派协作轮次已达上限（{max_rounds}/{max_rounds} 轮），不再继续追派，请按现有成果收尾。",
+            )
+            return
+        if eff_autonomous and chain_round == 1:
+            daily_limit = max(0, int(self._agent_number("proactive_tasks_per_day", 3, int) or 0))
+            day_key = self.world_day_key(started)
+            if str(getattr(state, "proactive_agent_day", "") or "") != day_key:
+                state.proactive_agent_day = day_key
+                state.proactive_agent_count = 0
+            if daily_limit <= 0 or int(getattr(state, "proactive_agent_count", 0) or 0) >= daily_limit:
+                await report(
+                    False,
+                    f"今天自己主动开的任务已经到上限了（{int(getattr(state, 'proactive_agent_count', 0) or 0)}/{daily_limit} 次），明天再折腾吧。",
+                )
+                return
         allowed = self.agent_allowed_tools()
-        # P1-1：先把**任务包**造出来（目标 / 交付形态 / 约束 / 候选工具 / 经验）。
-        # 它是后面每一步规划的唯一交接物：不再把"一整句话"当任务，也不带人格/聊天/世界。
         brief = agent_ledger.brief_from(
             goal=goal,
             deliver=params.get("deliver") or self._brief_deliver_for(params),
@@ -9813,9 +9938,16 @@ class ActionAgentSubsystem(EngineComponent):
             tools=sorted(str(name) for name in (allowed or {})),
             experiences=self._brief_experiences(params),
             session_id=state.session_id,
+            parent_task_id=parent_task_id,
+            previous_summary=prev_summary,
         )
+        briefs = getattr(self, "_active_briefs", None)
+        if briefs is None:
+            briefs = self._active_briefs = {}
+        briefs[task_id] = brief
         self._active_brief = brief
         if not allowed:
+            briefs.pop(task_id, None)
             await report(
                 False,
                 "干不了：现在一个能用的工具都没有（四个能力开关全是关的，"
@@ -9826,6 +9958,7 @@ class ActionAgentSubsystem(EngineComponent):
             state.session_id, now=started
         )
         if not quota_ok:
+            briefs.pop(task_id, None)
             await report(
                 False,
                 (
@@ -9836,8 +9969,11 @@ class ActionAgentSubsystem(EngineComponent):
                 ),
             )
             return
+        if eff_autonomous and chain_round == 1:
+            state.proactive_agent_count = int(getattr(state, "proactive_agent_count", 0) or 0) + 1
         with self.agent_task_in_flight(state.session_id) as free:
             if not free:
+                briefs.pop(task_id, None)
                 await report(
                     False,
                     "她手上还有一件事没做完，这个先不接：等她做完再说。",
@@ -9846,13 +9982,18 @@ class ActionAgentSubsystem(EngineComponent):
             task = agent_ledger.build_task(
                 state.session_id, goal, now=started, task_id=task_id, brief=brief
             )
-            # 谁提的要求（用户 m31581）：主人裁决要靠它判断"是不是主人自己让做的"。
+            task["checkpoint_json"] = json.dumps(
+                {
+                    "chain_root_id": chain_root_id,
+                    "chain_round": chain_round,
+                    "parent_task_id": parent_task_id,
+                    "previous_summary": prev_summary,
+                },
+                ensure_ascii=False,
+            )
             task["requested_by"] = str(getattr(outcome, "requester_user", "") or "")
-            # 用户 m10183：把"这一会话正在跑哪个任务"记下来，回复路径才能在
-            # "算了别弄了"的时候找到它、只打标记不硬打断。
             _busy_key = self.state_key(state.session_id)
             self._agent_task_ids[_busy_key] = task_id
-            # 「等会儿」的完成判定只认动作侧：真开了任务才把 goal / task_id 记下来
             try:
                 setattr(
                     action,
@@ -9871,7 +10012,6 @@ class ActionAgentSubsystem(EngineComponent):
                     started=started,
                 )
             except asyncio.CancelledError:
-                # 进程收尾 / 整个世界那一拍被取消：账里不能留一条永远 running 的行
                 with contextlib.suppress(Exception):
                     await self._agent_save_task(
                         agent_ledger.finish_task(
@@ -9882,6 +10022,7 @@ class ActionAgentSubsystem(EngineComponent):
                             now=self._now(),
                         )
                     )
+                briefs.pop(task_id, None)
                 raise
             except Exception as exc:
                 self._log("warning", f"Agent 任务出错（已按失败收尾）：{exc}")
@@ -9898,16 +10039,82 @@ class ActionAgentSubsystem(EngineComponent):
                 self._agent_task_ids.pop(_busy_key, None)
                 self._agent_task_control.pop(task_id, None)
                 self._agent_draft_seen.pop(task_id, None)
+
+        briefs.pop(task_id, None)
         summary = str(result.get("note") or "") or "这件事做完了。"
         status = str(result.get("status") or "")
-        # 等待态（等她回话 / 等世界那边回答 / 暂缓）：问题或交接已经发出去了，
-        # 这里只记回执，不再补一句"我做成了没"——那会变成复读。
         await report(
             status == agent_ledger.TASK_SUCCEEDED,
             summary,
             speak=not agent_ledger.is_waiting(result),
             tid=str(result.get("task_id") or ""),
+            task_row=dict(result),
         )
+
+    async def _drain_waiting_vw_tasks(
+        self,
+        state: WorldState,
+        outcome: TickOutcome,
+        *,
+        depth: int = 0,
+    ) -> int:
+        """修复 ask_vw 断头路：批量动作/tick 收口时自动处理 waiting_vw / resume_ready 任务。"""
+
+        if not self.agent_action_enabled():
+            return 0
+        try:
+            rows = list(await self.db.call("list_agent_tasks", session_id=state.session_id, limit=5) or [])
+        except Exception:
+            return 0
+        max_followups = max(0, int(self._agent_number("max_followup_rounds", 2, int) or 0))
+        max_rounds = 1 + max_followups
+        handled = 0
+        for row in rows:
+            tid = str(row.get("task_id") or "").strip()
+            if not tid:
+                continue
+            current = dict(row)
+            status = str(current.get("status") or "")
+            if status not in (agent_ledger.TASK_WAITING_VW, agent_ledger.TASK_RESUME_READY):
+                continue
+            for _ in range(2):
+                status = str(current.get("status") or "")
+                try:
+                    if status == agent_ledger.TASK_WAITING_VW:
+                        await self.handle_agent_question(state.session_id, tid, now=self._now())
+                        fresh = await self.db.call("get_agent_task", tid)
+                        if not fresh:
+                            break
+                        current = dict(fresh)
+                        status = str(current.get("status") or "")
+                    if status == agent_ledger.TASK_RESUME_READY:
+                        resumed = await self.resume_agent_task(state.session_id, tid, now=self._now())
+                        if isinstance(resumed, dict) and isinstance(resumed.get("task"), dict):
+                            current = dict(resumed["task"])
+                            handled += 1
+                            continue
+                    fresh = await self.db.call("get_agent_task", tid)
+                    if fresh:
+                        current = dict(fresh)
+                except Exception as exc:
+                    self._log("debug", f"自动处理 ask_vw 失败：{exc}")
+                break
+            if agent_ledger.is_terminal(current):
+                cp = agent_ledger.checkpoint_of(current)
+                c_round = max(1, int(cp.get("chain_round") or 1))
+                c_note = str(current.get("note") or "") or "这件事做完了。"
+                await self._agent_tell_result(
+                    state,
+                    outcome,
+                    ok=str(current.get("status") or "") == agent_ledger.TASK_SUCCEEDED,
+                    summary=c_note,
+                    started=float(current.get("created_at") or self._now()),
+                    task=current,
+                    chain_round=c_round,
+                    max_rounds=max_rounds,
+                    depth=depth,
+                )
+        return handled
 
     def _agent_wait_ttl(self) -> float:
         """等待/暂缓最多挂多久（秒）。0 = 不设上限（靠取消或恢复收场）。"""
@@ -10341,71 +10548,6 @@ class ActionAgentSubsystem(EngineComponent):
             "spoken": spoken,
             "reason": str(result.get("reason") or ""),
         }
-
-    async def _agent_run_step(
-        self,
-        state: WorldState,
-        outcome: TickOutcome,
-        *,
-        task_id: str,
-        tool: str,
-        tier: str,
-        params: dict[str, Any],
-        timeout: float,
-    ) -> tuple[ToolResult | None, ToolCallResult | None]:
-        """跑一步：``(信封, 工具结果)``；等不动（超时/取消）时信封是 ``None``。
-
-        按档分派，**四档各有各的走法**（方案 §2 的允许工具集那张表）：
-
-        * 只读 / 执行代码：走 `_call_tool`（宿主工具，权威回执就在这里产出）；
-        * 生成文件：**插件自己写**进 `data/artifacts/<task_id>/`（越界一律拒），
-          不去调宿主的写文件工具——那条路会让"只许写在这里"变成一句空话；
-        * 发送文件：同样插件自己发（`MessagePort.send_file`），而且只许发**这次任务
-          自己登记过**的产物（拿台账当审计，模型编一个路径也发不出去）。
-        """
-
-        if tool in (agent_policy.PLUGIN_DRAFT_TOOL, agent_policy.PLUGIN_INSTALL_TOOL):
-            # 插件工坊（用户 m31581）：插件自己执行，不落到宿主的 `_call_tool`——
-            # 写草稿要么成功要么什么都不留；安装要通过外壳端口，引擎不直接摸
-            # `data/plugins`。两档都排在"生成文件"之前，否则会被当成产物写盘。
-            handler = (
-                self._agent_plugin_draft
-                if tool == agent_policy.PLUGIN_DRAFT_TOOL
-                else self._agent_plugin_install
-            )
-            return await handler(state, task_id=task_id, params=params), None
-        if tier in (agent_policy.TIER_ARTIFACT, agent_policy.TIER_SEND):
-            envelope = await (
-                self._agent_write_artifact(state, task_id=task_id, tool=tool, params=params)
-                if tier == agent_policy.TIER_ARTIFACT
-                else self._agent_send_artifact(state, task_id=task_id, tool=tool, params=params)
-            )
-            return envelope, None
-        if tool == agent_policy.HISTORY_LOOKUP_TOOL:
-            # B2：插件自己的只读工具，走插件内部实现（宿主里没有这个工具，
-            # `_call_tool` 认不出来）。同样产出权威回执，账本照记一步。
-            return await self._agent_history_lookup(state, task_id=task_id, params=params), None
-        if tool == agent_policy.EXPERIENCE_LOOKUP_TOOL:
-            # E3：同一档的另一个插件自带工具——翻**自己的经历账**（今天做过什么）。
-            return await self._agent_experience_lookup(state, task_id=task_id, params=params), None
-        got, call = await self._await_cancellable(
-            state.session_id,
-            self._call_tool(
-                agent_ledger.AGENT_TASK_ACTION_ID,
-                dict(params or {}),
-                state,
-                tool_name=tool,
-                task_id=task_id,
-            ),
-            what=f"工具 {tool}",
-            timeout=timeout,
-            state=state,
-        )
-        if not got:
-            return None, None
-        return self._agent_envelope_from_call(
-            state, task_id=task_id, tool=tool, call=call
-        ), call
 
     def _plugin_tool_result(
         self,
@@ -10879,6 +11021,136 @@ class ActionAgentSubsystem(EngineComponent):
             task_id=task_id,
         )
 
+    async def _agent_world_inspect(
+        self,
+        state: WorldState,
+        *,
+        task_id: str,
+        params: Mapping[str, Any] | None,
+    ) -> ToolResult:
+        """内置只读工具 ``vw_world_inspect``：查看当前世界的区域、场景、连线与动作。"""
+
+        started = float(self._now())
+        scope = str((params or {}).get("scope") or "all").strip()
+        res = self.inspect_world_content(scope=scope)
+        finished = float(self._now())
+        body = json.dumps(res, ensure_ascii=False, indent=2)
+        return self._tool_result_envelope(
+            tool_call_id=self._new_tool_call_id(int(finished * 1000)),
+            tool=agent_policy.WORLD_INSPECT_TOOL,
+            action=agent_ledger.AGENT_TASK_ACTION_ID,
+            target=str(getattr(state, "session_id", "") or ""),
+            result=ToolCallResult(
+                tool=agent_policy.WORLD_INSPECT_TOOL, ok=bool(res.get("ok", True)), text=body
+            ),
+            started_at=started,
+            finished_at=finished,
+            task_id=task_id,
+        )
+
+    async def _agent_world_edit(
+        self,
+        state: WorldState,
+        *,
+        task_id: str,
+        params: Mapping[str, Any] | None,
+    ) -> ToolResult:
+        """内置受控工具 ``vw_world_edit``：写前自动备份、Pydantic 校验、热加载更新世界。"""
+
+        started = float(self._now())
+        raw = dict(params or {})
+        op = str(raw.get("op") or "").strip()
+        res = self.edit_world_content(op, raw)
+        finished = float(self._now())
+        ok = bool(res.get("ok"))
+        body = str(res.get("summary") or "")
+        if ok and res.get("backup"):
+            body += f"（已自动备份：{res.get('backup')}，配置已热加载）"
+        reason = str(res.get("reason") or "世界编辑未完成")
+        return self._tool_result_envelope(
+            tool_call_id=self._new_tool_call_id(int(finished * 1000)),
+            tool=agent_policy.WORLD_EDIT_TOOL,
+            action=agent_ledger.AGENT_TASK_ACTION_ID,
+            target=str(getattr(state, "session_id", "") or ""),
+            result=ToolCallResult(
+                tool=agent_policy.WORLD_EDIT_TOOL,
+                ok=ok,
+                text=body if ok else "",
+                error="" if ok else reason,
+            ),
+            started_at=started,
+            finished_at=finished,
+            task_id=task_id,
+        )
+
+    async def _agent_plugin_read(
+        self,
+        state: WorldState,
+        *,
+        task_id: str,
+        params: Mapping[str, Any] | None,
+    ) -> ToolResult:
+        """内置只读工具 ``vw_plugin_read``：查看插件工坊里的草稿与源码。"""
+
+        started = float(self._now())
+        raw = dict(params or {})
+        res = self.read_plugin_draft_files(
+            slug=str(raw.get("slug") or ""),
+            filename=str(raw.get("filename") or ""),
+        )
+        finished = float(self._now())
+        ok = bool(res.get("ok"))
+        body = json.dumps(res, ensure_ascii=False, indent=2) if ok else ""
+        reason = str(res.get("reason") or "读取草稿失败")
+        return self._tool_result_envelope(
+            tool_call_id=self._new_tool_call_id(int(finished * 1000)),
+            tool=agent_policy.PLUGIN_READ_TOOL,
+            action=agent_ledger.AGENT_TASK_ACTION_ID,
+            target=str(getattr(state, "session_id", "") or ""),
+            result=ToolCallResult(
+                tool=agent_policy.PLUGIN_READ_TOOL,
+                ok=ok,
+                text=body,
+                error="" if ok else reason,
+            ),
+            started_at=started,
+            finished_at=finished,
+            task_id=task_id,
+        )
+
+    async def _agent_official_skill_manage(
+        self,
+        state: WorldState,
+        *,
+        task_id: str,
+        params: Mapping[str, Any] | None,
+    ) -> ToolResult:
+        """内置工具 ``vw_official_skill_manage``：直接读写增删 AstrBot 官方 SKILL.md。"""
+
+        started = float(self._now())
+        raw = dict(params or {})
+        op = str(raw.get("op") or "list").strip().lower()
+        res = self.manage_official_skills(op, raw)
+        finished = float(self._now())
+        ok = bool(res.get("ok"))
+        body = json.dumps(res, ensure_ascii=False, indent=2) if ok else ""
+        reason = str(res.get("reason") or "操作 AstrBot 官方 Skill 失败")
+        return self._tool_result_envelope(
+            tool_call_id=self._new_tool_call_id(int(finished * 1000)),
+            tool=agent_policy.OFFICIAL_SKILL_MANAGE_TOOL,
+            action=agent_ledger.AGENT_TASK_ACTION_ID,
+            target=str(getattr(state, "session_id", "") or ""),
+            result=ToolCallResult(
+                tool=agent_policy.OFFICIAL_SKILL_MANAGE_TOOL,
+                ok=ok,
+                text=body,
+                error="" if ok else reason,
+            ),
+            started_at=started,
+            finished_at=finished,
+            task_id=task_id,
+        )
+
     def _moment_text(self, moment: float) -> str:
         """把**任意时刻**写成 ``HH:MM``（经历账里的人话时间；算不出来就给空串）。
 
@@ -11102,7 +11374,13 @@ class ActionAgentSubsystem(EngineComponent):
                 summary="发不了：这个发送通道不支持发文件。",
                 target=str(state.session_id or ""),
             )
-        session_id = str(state.session_id or "")
+        base_session = str(state.session_id or "")
+        target_raw = str(params.get("send_to") or params.get("target") or "").strip()
+        session_id = (
+            self.resolve_send_to(state, target_raw, fallback=base_session, here=base_session)
+            if target_raw
+            else base_session
+        )
         try:
             receipt = as_receipt(
                 await sender(
@@ -11201,6 +11479,394 @@ class ActionAgentSubsystem(EngineComponent):
             state, envelope, tool=agent_ledger.AGENT_TASK_ACTION_ID, params=dict(params or {})
         )
 
+    async def _build_agent_review_package(
+        self,
+        task: Mapping[str, Any] | None,
+        *,
+        ok: bool,
+        summary: str,
+        chain_round: int,
+        max_rounds: int,
+        followups_left: int,
+    ) -> str:
+        """把本轮 Agent 的结论、产物内容预览与剩余追派次数打成结构化交付包。"""
+
+        row = dict(task or {})
+        task_id = str(row.get("task_id") or "").strip()
+        goal = " ".join(str(row.get("goal") or "").split())
+        lines: list[str] = [
+            f"任务状态：{'已完成' if ok else '未完成/失败'}",
+            f"协作轮次：第 {int(chain_round)}/{int(max_rounds)} 轮（剩余可追派次数：{int(followups_left)} 次）",
+        ]
+        if task_id:
+            lines.append(f"任务编号：{task_id}")
+        if goal:
+            lines.append(f"任务目标：{goal}")
+        lines.append(f"结论摘要：{summary}")
+
+        artifacts: list[dict[str, Any]] = []
+        if task_id:
+            try:
+                artifacts = list(
+                    await self.db.call("list_agent_artifacts", task_id=task_id, limit=10) or []
+                )
+            except Exception:
+                artifacts = []
+        if artifacts:
+            lines.append("产物清单：")
+            base_dir = self.agent_artifact_base()
+            preview_count = 0
+            for item in artifacts:
+                name = str(item.get("name") or "").strip()
+                aid = str(item.get("artifact_id") or "").strip()
+                size = int(item.get("size_bytes") or 0)
+                sent_at = float(item.get("sent_at") or 0.0)
+                sent_label = "已发送" if sent_at > 0 else "未发送"
+                lines.append(f"- {name}（artifact_id={aid}，{size} 字节，{sent_label}）")
+                if preview_count < 3 and name:
+                    preview = self._read_artifact_preview(base_dir, task_id, name, max_chars=900)
+                    if preview:
+                        preview_count += 1
+                        lines.append(f"  [{name} 正文预览]\n{preview}")
+        if followups_left > 0:
+            lines.append(
+                f"【甲方质量验收要求】（所有动作一律放进顶层 JSON 数组 \"actions\": [...]）：\n"
+                f"请先对照「任务目标」检查上面的「结论摘要」和「产物正文预览」：\n"
+                f"- 若内容存在明显遗漏、TODO/待补充或未达到目标要求：优先先不把半成品发出，而在 \"actions\" 里派发 `agent_task`"
+                f"（`params`: {{\"goal\": \"写清需要补充或修改的具体要求\", \"parent_task_id\": \"{task_id}\"}}，剩余可追派 {int(followups_left)} 次），可顺便用 `say` 或 `save_note` 说明。\n"
+                f"- 若成果已完整达标：可以在同一轮 \"actions\" 里多选组合收尾：\n"
+                f"  1. `send_artifact`（`params`: {{\"artifact_id\": \"...\", \"send_to\": \"主人\"}}，或发当前聊天）；\n"
+                f"  2. `save_note`（`params`: {{\"content\": \"核心结论\", \"tag\": \"...\"}}）；\n"
+                f"  3. `say`（群里自然分享，或加 \"send_to\": \"主人\" 私聊主人汇报/请教）。"
+            )
+        else:
+            lines.append(
+                "剩余可追派次数：0 次（本次协作已达轮次上限，不可再派 `agent_task`）。\n"
+                "请用顶层 \"actions\" 里的 `say`（可带 \"send_to\": \"主人\"）、`send_artifact`、`save_note` 组合收尾（可多选）。"
+            )
+        return "\n".join(lines)
+
+    async def _run_send_artifact(
+        self, state: WorldState, outcome: TickOutcome, action: PlannedAction
+    ) -> None:
+        """VW 审阅阶段把本会话已有产物直接发到群里或私聊主人（可与别的动作组合）。"""
+
+        params = dict(getattr(action, "params", None) or {})
+        session_id = str(getattr(state, "session_id", "") or "")
+        if not self.agent_action_enabled() or not bool(self.agent_switches().get("file_send_enabled", False)):
+            outcome.notes.append("发产物没成：发文件开关关着。")
+            return
+        wanted = " ".join(
+            str(
+                params.get("artifact_id")
+                or params.get("name")
+                or params.get("filename")
+                or params.get("file")
+                or getattr(action, "target", "")
+                or ""
+            ).split()
+        )
+        task_id = str(
+            params.get("task_id") or getattr(outcome, "agent_last_task_id", "") or ""
+        ).strip()
+        try:
+            if task_id:
+                rows = list(await self.db.call("list_agent_artifacts", task_id=task_id, limit=20) or [])
+            else:
+                rows = list(await self.db.call("list_agent_artifacts", session_id=session_id, limit=20) or [])
+        except Exception as exc:
+            outcome.notes.append(f"发产物没成：产物台账读不出来（{exc}）。")
+            return
+        if not rows and task_id:
+            try:
+                rows = list(await self.db.call("list_agent_artifacts", session_id=session_id, limit=20) or [])
+            except Exception:
+                rows = []
+        picked: dict[str, Any] | None = None
+        for row in rows:
+            if str(row.get("session_id") or "") != session_id:
+                continue
+            if wanted and wanted not in (
+                str(row.get("name") or ""),
+                str(row.get("artifact_id") or ""),
+            ):
+                continue
+            picked = dict(row)
+            break
+        if picked is None:
+            outcome.notes.append(f"发产物没成：当前会话里找不到这个产物（{wanted or '未指定文件名'}）。")
+            return
+        row_tid = str(picked.get("task_id") or "")
+        row_name = str(picked.get("name") or "")
+        safe_path = agent_policy.safe_artifact_path(self.agent_artifact_base(), row_tid, row_name)
+        disk_path = Path(str(picked.get("path") or ""))
+        if safe_path is None or not safe_path.is_file():
+            if not disk_path.is_file() or safe_path is None:
+                outcome.notes.append(f"发产物没成：文件不在产物安全目录或已不存在（{row_name}）。")
+                return
+            path = disk_path
+        else:
+            path = safe_path
+        sender = getattr(self.messenger, "send_file", None)
+        if not callable(sender):
+            outcome.notes.append("发产物没成：当前通道不支持发文件。")
+            return
+        target_raw = str(params.get("send_to") or params.get("target") or "").strip()
+        dest = (
+            self.resolve_send_to(state, target_raw, fallback=session_id, here=session_id)
+            if target_raw
+            else session_id
+        )
+        try:
+            receipt = as_receipt(
+                await sender(
+                    dest,
+                    str(path),
+                    name=row_name or path.name,
+                    mime=str(picked.get("mime") or ""),
+                ),
+                target=dest,
+                attachments=1,
+            )
+        except Exception as exc:
+            self._log("warning", f"审阅发产物失败：{exc}")
+            outcome.notes.append(f"发产物失败（{row_name}）：{exc}")
+            return
+        status = str(getattr(receipt, "status", "") or "")
+        if status in (SEND_ACCEPTED, SEND_DELIVERED):
+            with contextlib.suppress(Exception):
+                await self.db.call(
+                    "mark_agent_artifact_sent",
+                    artifact_id=str(picked.get("artifact_id") or ""),
+                    now=float(self._now()),
+                )
+            outcome.notes.append(f"已发送产物 {row_name} → {dest}（{status}）")
+            envelope = self._agent_synthetic_envelope(
+                task_id=row_tid,
+                action=agent_ledger.SEND_ARTIFACT_ACTION_ID,
+                status=ToolStatus.OK,
+                summary=f"已发出：{row_name} → {dest}",
+                target=dest,
+            )
+            await self._record_tool_result(
+                state,
+                envelope,
+                tool=agent_ledger.SEND_ARTIFACT_ACTION_ID,
+                params={"artifact_id": str(picked.get("artifact_id") or ""), "send_to": dest},
+            )
+            return
+        outcome.notes.append(
+            f"发产物没发出去（{row_name}）：{getattr(receipt, 'error', '') or status or '平台没收下'}"
+        )
+
+    async def _run_save_note(
+        self, state: WorldState, outcome: TickOutcome, action: PlannedAction
+    ) -> None:
+        """把审阅/研究得出的关键结论存成一条长期记忆。"""
+
+        params = dict(getattr(action, "params", None) or {})
+        raw = (
+            params.get("content")
+            or params.get("text")
+            or params.get("note")
+            or getattr(action, "content", "")
+            or getattr(action, "intent", "")
+            or ""
+        )
+        content = " ".join(str(raw).split())[:500].strip()
+        if not content:
+            outcome.notes.append("记笔记没写成：没有给出要记住的内容（params.content）。")
+            return
+        tag = " ".join(str(params.get("tag") or "").split())[:30]
+        formatted = f"[{tag}] {content}" if tag else content
+        session_id = str(getattr(state, "session_id", "") or "")
+        node_id = str(getattr(state, "node_id", "") or "")
+        if self.memory is not None and hasattr(self.memory, "remember"):
+            try:
+                self.memory.remember(
+                    session_id=session_id,
+                    persona_id="",
+                    node_id=node_id,
+                    content=formatted,
+                    memory_type=INNER,
+                    emotion=str(getattr(state, "mood", "平静") or "平静"),
+                    weight=0.78,
+                )
+            except Exception as exc:
+                self._log("debug", f"save_note 写记忆失败：{exc}")
+        with contextlib.suppress(Exception):
+            self.note_memory_hint(state, formatted[:120])
+        outcome.notes.append(f"已记下结论笔记：{formatted[:80]}")
+
+    async def _run_save_skill(
+        self, state: WorldState, outcome: TickOutcome, action: PlannedAction
+    ) -> None:
+        """让模型把跑通的一类做法主动沉淀成可复用的「同类通用流程」（Skill）。"""
+
+        params = dict(getattr(action, "params", None) or {})
+        title = " ".join(str(params.get("title") or params.get("name") or "").split())[:60]
+        steps_raw = params.get("steps") or ()
+        if isinstance(steps_raw, str):
+            steps_raw = [line.strip() for line in steps_raw.splitlines() if line.strip()]
+        if not title or not steps_raw:
+            outcome.notes.append("存 Skill 没成：至少需要写清 params.title 与 params.steps。")
+            return
+        pool = set(self.skill_capability_pool())
+        caps_raw = params.get("capabilities") or ()
+        if isinstance(caps_raw, str):
+            caps_raw = [item.strip() for item in caps_raw.replace("、", ",").split(",") if item.strip()]
+        wanted_caps = [str(item).strip() for item in caps_raw if str(item or "").strip()]
+        invalid_caps = [
+            cap for cap in wanted_caps if not skill_policy.capability_present(cap, pool)
+        ]
+        if invalid_caps:
+            outcome.notes.append(
+                f"存 Skill 没成：清单里没有这些真实能力（{'、'.join(invalid_caps)}），不能写进 Skill。"
+            )
+            return
+        stamp = float(self._now())
+        builtin_ids = {skill.skill_id for skill in self.builtin_skills(now=stamp)}
+        probe = skill_policy.build(
+            title=title,
+            when_to_use=params.get("when_to_use") or params.get("triggers") or (title,),
+            steps=steps_raw,
+            capabilities=wanted_caps,
+            summary=params.get("summary") or "",
+            when_not=params.get("when_not") or "",
+            verify=params.get("verify") or "",
+            tags=("自主沉淀", "泛化能力"),
+            scope="general",
+            source=skill_policy.SOURCE_AGENT,
+            status=skill_policy.STATUS_ACTIVE,
+            note=params.get("note") or "",
+            now=stamp,
+        )
+        if not probe.skill_id:
+            outcome.notes.append("存 Skill 没成：步骤或标题无效。")
+            return
+        if probe.skill_id in builtin_ids:
+            outcome.notes.append("存 Skill 没成：不能覆盖系统内置流程。")
+            return
+        existing = None
+        with contextlib.suppress(Exception):
+            existing = await self.db.call("get_vw_skill", probe.skill_id)
+        if existing and str(existing.get("status") or "") == skill_policy.STATUS_REVOKED:
+            outcome.notes.append(f"存 Skill 跳过：「{title}」曾被手动撤销。")
+            return
+        final_skill = probe
+        if existing:
+            old = skill_policy.from_row(existing)
+            if old is not None:
+                final_skill = skill_policy.Skill(
+                    **{
+                        **probe.__dict__,
+                        "version": int(old.version) + 1,
+                        "use_count": int(old.use_count),
+                        "last_used_at": float(old.last_used_at),
+                        "created_at": float(old.created_at or stamp),
+                    }
+                )
+        await self.db.call("save_vw_skill", final_skill.as_dict())
+        with contextlib.suppress(Exception):
+            from .. import astrbot_skills_bridge
+
+            astrbot_skills_bridge.sync_vw_skill_to_official(
+                final_skill, skills_root=getattr(self, "_official_skills_root", None)
+            )
+        outcome.notes.append(f"已沉淀泛化技能「{final_skill.title}」（{final_skill.skill_id}）")
+
+    async def _run_reflect_skills(
+        self,
+        state: WorldState,
+        outcome: TickOutcome,
+        action: PlannedAction,
+        *,
+        depth: int = 0,
+    ) -> None:
+        """真实自省：盘点当前真实工具/技能与缺口；想添新能力必须先私聊主人请示。"""
+
+        params = dict(getattr(action, "params", None) or {})
+        focus = " ".join(
+            str(params.get("focus") or params.get("topic") or getattr(action, "intent", "") or "").split()
+        )
+        now = float(self._now())
+        state.skill_reflect_at = now
+        cap_summary = self.agent_capability_summary() or "（当前没有启用任何助手工具）"
+        allowed = self.agent_allowed_tools()
+        tool_names = sorted(str(k) for k in (allowed or {}).keys())
+        try:
+            skills = await self.active_skills(now=now)
+        except Exception:
+            skills = []
+        learned_lines: list[str] = []
+        builtin_lines: list[str] = []
+        for sk in skills or ():
+            if isinstance(sk, Mapping):
+                src = str(sk.get("source") or "")
+                sname = str(sk.get("name") or sk.get("title") or sk.get("skill_id") or "")
+                sdesc = str(sk.get("summary") or sk.get("description") or "")[:90]
+                snote = str(sk.get("note") or "")[:60]
+                uc = int(sk.get("use_count") or 0)
+            else:
+                src = str(getattr(sk, "source", "") or "")
+                sname = str(getattr(sk, "name", "") or getattr(sk, "title", "") or getattr(sk, "skill_id", "") or "")
+                sdesc = str(getattr(sk, "summary", "") or getattr(sk, "description", "") or "")[:90]
+                snote = str(getattr(sk, "note", "") or "")[:60]
+                uc = int(getattr(sk, "use_count", 0) or 0)
+            if not sname:
+                continue
+            line = f"- {sname}" + (f"：{sdesc}" if sdesc else "")
+            if src in (skill_policy.SOURCE_AGENT, skill_policy.SOURCE_DERIVED):
+                extra = f"（已用{uc}次" + (f"；{snote}" if snote else "") + "）"
+                learned_lines.append(line + extra)
+            else:
+                builtin_lines.append(line)
+        native_skills = self.astrbot_native_skills_summary()
+        native_lines = [
+            f"- {item['name']}" + (f"：{item['description'][:70]}" if item.get("description") else "")
+            for item in native_skills[:8]
+        ]
+        forge_on = bool(self.plugin_forge_enabled())
+        forge_auto = bool(self.plugin_forge_auto_install())
+        inv_lines = [
+            "【本轮事件：能力与技能自省盘点结果】",
+            f"能力总览：{cap_summary}",
+            f"当前放行工具（共 {len(tool_names)} 个）：{', '.join(tool_names[:20]) or '无'}",
+            "已学会的同类泛化能力（实操跑通过的同类型事我都能办）：\n"
+            + ("\n".join(learned_lines[:8]) if learned_lines else "- 暂无实操沉淀的泛化能力"),
+            "内置流程技能（前 8 项）：\n"
+            + ("\n".join(builtin_lines[:8]) if builtin_lines else "- 暂无内置流程技能"),
+        ]
+        if native_lines:
+            inv_lines.append("宿主 AstrBot 原生 Skill：\n" + "\n".join(native_lines))
+        inv_lines.append(
+            f"自写插件开关：{'开启' if forge_on else '关闭'}（自动安装：{'开启' if forge_auto else '关闭'}）"
+        )
+        if focus:
+            inv_lines.append(f"本次重点审视方向：{focus}")
+        inventory = "\n".join(inv_lines)
+        outcome.notes.append(f"完成一次能力自省（{len(tool_names)} 个工具）")
+        if self.llm is None or bool(getattr(self, "_silent_followup", False)):
+            return
+        hint = (
+            "【请直接针对上面的能力自省盘点结果作答，不要转移去做无关动作（如散步/发呆）】\n"
+            "你刚对照系统真实清单盘点了自己的能力与短板（只准按清单说话，绝不编造清单里没有的工具）。\n"
+            "如果重点审视方向或盘点中发现你正缺少某项想要的新功能/新插件/新技能：\n"
+            "【硬规则】绝不自己编写或安装！请立刻在顶层 \"actions\" 里输出一个 `say` 动作并设置 \"send_to\": \"主人\" 私聊主人请示，"
+            "例如「我想给自己做个 XX 功能/插件，行不行？」或先和主人商量同不同意；也可以顺手组合 `save_note` 记下这次盘点发现。"
+        )
+        await self._llm_followup(
+            state,
+            self.node(state.node_id) or self.node(self.default_node_id()),
+            outcome,
+            hint,
+            inventory,
+            depth=max(1, int(depth or 0) + 1),
+            execution_id=f"reflect_skills:{int(now * 1000)}",
+            agent_review=False,
+            agent_followups_left=0,
+        )
+
     async def _agent_tell_result(
         self,
         state: WorldState,
@@ -11209,17 +11875,12 @@ class ActionAgentSubsystem(EngineComponent):
         ok: bool,
         summary: str,
         started: float = 0.0,
+        task: Mapping[str, Any] | None = None,
+        chain_round: int = 1,
+        max_rounds: int = 3,
+        depth: int = 0,
     ) -> None:
-        """把 Agent 任务的结论交回给她，用自己的话说一句（成功与失败都说）。
-
-        为什么不能省：``agent_task`` 在派发时就 ``continue`` 掉了，**不走**别处那段
-        "工具结果要不要回话"的逻辑；以前它只落一条 ``tool_receipt`` 就结束，用户那边
-        一片安静——做成了不知道成了，没做成也不知道卡在哪。这里补上收尾那一步，
-        与指令动作失败续说（``_run_command_action`` 的 ``（这条没办成：…）``）
-        同一口径：**只让她讲真话，不给素材让她编**。
-
-        ``llm`` 没接上、或这一轮是"先去做点什么"的静默续接时只记 notes。
-        """
+        """把 Agent 任务的结论交回给她，用自己的话说一句或以甲方身份审阅后多选协同动作。"""
 
         text = " ".join(str(summary or "").split())
         if not text:
@@ -11227,11 +11888,68 @@ class ActionAgentSubsystem(EngineComponent):
         if self.llm is None or bool(getattr(self, "_silent_followup", False)):
             outcome.notes.append(f"Agent 结论（这一轮不开口）：{text}")
             return
-        hint = (
-            "刚才那件事做成了，用一句自然的话告诉她结果是什么"
-            "（别念步骤清单、别贴参数、别提工具名）。"
-            if ok
-            else FAILURE_HINT
+        has_task = task is not None
+        followups_left = max(0, int(max_rounds) - int(chain_round)) if has_task else 0
+        task_id = str((task or {}).get("task_id") or "").strip() if has_task else ""
+        if has_task:
+            tool_result = await self._build_agent_review_package(
+                task,
+                ok=ok,
+                summary=text,
+                chain_round=int(chain_round),
+                max_rounds=int(max_rounds),
+                followups_left=followups_left,
+            )
+            if ok:
+                if followups_left > 0:
+                    hint = (
+                        f"刚才派给助手的事做成了（第 {int(chain_round)}/{int(max_rounds)} 轮，剩余可追派 {followups_left} 次）。"
+                        "请像认真把关的甲方一样先检查上面的结论和产物正文预览（所有动作必须写在顶层 `actions` 数组里）："
+                        f"如果发现产物还缺内容、有 TODO 或没达到目标，先别发半成品，优先在 `actions` 里追派 `agent_task`（带 `parent_task_id=\"{task_id}\"`，还剩 {followups_left} 次追派机会）；"
+                        "如果成果已经完整达标，请在 `actions` 里【多选组合】`send_artifact`（可带 `send_to=\"主人\"`）、`save_note` 和 `say`（群里分享或 `send_to=\"主人\"` 私聊主人）。"
+                    )
+                else:
+                    hint = (
+                        f"刚才派给助手的事做成了（第 {int(chain_round)}/{int(max_rounds)} 轮，剩余可追派 0 次，已到追派上限）。"
+                        "请检查成果并在顶层 `actions` 里用 `say`（群里或 `send_to=\"主人\"`）、`send_artifact`、`save_note` 组合收尾，不要再派 `agent_task`。"
+                    )
+            else:
+                if followups_left > 0:
+                    hint = (
+                        f"{FAILURE_HINT} 当前第 {int(chain_round)}/{int(max_rounds)} 轮（剩余可追派 {followups_left} 次）："
+                        f"你可以换个要求用 `agent_task`（带 `parent_task_id=\"{task_id}\"`）补做，或直接用 `say` 告诉大家/私聊主人实情。"
+                    )
+                else:
+                    hint = f"{FAILURE_HINT} 本次追派次数已用完（0 次剩余），直接如实收尾吧。"
+        else:
+            tool_result = f"（这件事的结论：{text}）"
+            hint = (
+                "刚才那件事做成了，用一句自然的话告诉她结果是什么"
+                "（别念步骤清单、别贴参数、别提工具名）。"
+                if ok
+                else FAILURE_HINT
+            )
+
+        prev_review = (
+            getattr(outcome, "agent_review_active", False),
+            getattr(outcome, "agent_chain_root_id", ""),
+            getattr(outcome, "agent_chain_round", 0),
+            getattr(outcome, "agent_last_task_id", ""),
+            getattr(outcome, "agent_followups_left", 0),
+        )
+        if has_task:
+            cp = agent_ledger.checkpoint_of(task)
+            root_id = str(cp.get("chain_root_id") or task_id)
+            outcome.agent_review_active = True
+            outcome.agent_chain_root_id = root_id
+            outcome.agent_chain_round = int(chain_round)
+            outcome.agent_last_task_id = task_id
+            outcome.agent_followups_left = followups_left
+
+        exec_id = (
+            f"agent_review:{task_id}:{int(chain_round)}"
+            if task_id
+            else f"agent_review:anon:{int(chain_round)}:{int(float(started or self._now()) * 1000)}"
         )
         try:
             await self._llm_followup(
@@ -11239,8 +11957,11 @@ class ActionAgentSubsystem(EngineComponent):
                 self.node(state.node_id) or self.node(self.default_node_id()),
                 outcome,
                 hint,
-                f"（这件事的结论：{text}）",
-                depth=1,
+                tool_result,
+                depth=max(1, int(depth or 0) + 1),
+                execution_id=exec_id,
+                agent_review=has_task,
+                agent_followups_left=followups_left,
             )
         except Exception as exc:
             # 续说失败不能反过来把这一轮 tick 弄炸（回执已经落库了）
@@ -11252,6 +11973,14 @@ class ActionAgentSubsystem(EngineComponent):
             except Exception:
                 pass
             outcome.notes.append(f"Agent 结论没说出口：{text}")
+        finally:
+            (
+                outcome.agent_review_active,
+                outcome.agent_chain_root_id,
+                outcome.agent_chain_round,
+                outcome.agent_last_task_id,
+                outcome.agent_followups_left,
+            ) = prev_review
 
     def agent_section(self) -> dict[str, Any]:
         """Agent 能力的只读观测段（编辑器调试页与 ``/vw debug state`` 共用这一份）。

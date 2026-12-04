@@ -26,7 +26,13 @@ from ..state import (
 )
 from ..pathfinding import travel_cost
 from ..tool_policy import allowed_tools
-from ..agent_tasks import AGENT_TASK_ACTION_ID
+from ..agent_tasks import (
+    AGENT_TASK_ACTION_ID,
+    REFLECT_SKILLS_ACTION_ID,
+    SAVE_NOTE_ACTION_ID,
+    SAVE_SKILL_ACTION_ID,
+    SEND_ARTIFACT_ACTION_ID,
+)
 from ..meme_store import (
     COLLECT_ACTION_ID,
     COLLECT_BATCH_ACTION_ID,
@@ -34,7 +40,7 @@ from ..meme_store import (
     SEND_ACTION_ID,
 )
 
-from ._base import PromptLayerComponent, _prompt_builder_cls, AGENT_PLAN_SYSTEM_PROMPT, ANSWERED_CHAT_MAX, CAPABILITY_INDEX_AGENT_HEADING, CAPABILITY_INDEX_HEADING, CAPABILITY_INDEX_MAX_CHARS, CAPABILITY_INDEX_MAX_CONSTRAINTS, CAPABILITY_INDEX_TRUNCATED_NOTE, CHATTY_EVENT_ACTIONS, CHAT_LINE_CHARS, CHAT_THOUGHT_PREFIX, CHAT_THOUGHT_RULE, CONSTRAINT_MERGE_MIN_HITS, CapabilityIndex, ECHO_MIN_COUNT, ECHO_MIN_SENDERS, ECHO_TEXT_CHARS, ECHO_WINDOW_SECONDS, ELSEWHERE_CHAT_MAX, FORWARD_LINE_CHARS, GROUP_NORMS_DEFAULT, INSPECT_CAPABILITY_ACTION_ID, MEME_DESC_CHARS, MINE_LINE_CHARS, NEWLINE, NOTABLE_EVENT_KINDS, NO_MEMORY_TEXT, PERIOD_RANGES, REPLY_BATCH_LINE_CHARS, UNLIMITED_BUDGET, WEEKDAY_NAMES, _CAPTION_BLIND_MARKERS, _CONSTRAINT_BUCKETS, _PARAM_KEY_WORDS, _REASONING_LABELS, _REASONING_ORDER, _SENTENCE_TAILS, _TOOL_CATEGORY_ORDER, _TOOL_CATEGORY_WORDS, _addressing_hint, _addressing_labels, _affect_hint, _constraint_bucket, _duration_text, _dwell_text, _echo_key, _field, _fingerprint, _is_image_echo_row, _mentions_me, _one_line, _router_hint, _row_has_pictures, _short, _tool_category, _valence_hint, approx_tokens, clip_line, clock_line, clock_text, collapse_echo_chains, image_captions_of, lean_prompt, merge_repeated_constraints, period_of, prompt_section_index, readable_caption, render_capability_index, render_grouped_capability_index
+from ._base import PromptLayerComponent, _prompt_builder_cls, ANSWERED_CHAT_MAX, CAPABILITY_INDEX_AGENT_HEADING, CAPABILITY_INDEX_HEADING, CAPABILITY_INDEX_MAX_CHARS, CAPABILITY_INDEX_MAX_CONSTRAINTS, CAPABILITY_INDEX_TRUNCATED_NOTE, CHATTY_EVENT_ACTIONS, CHAT_LINE_CHARS, CHAT_THOUGHT_PREFIX, CHAT_THOUGHT_RULE, CONSTRAINT_MERGE_MIN_HITS, CapabilityIndex, ECHO_MIN_COUNT, ECHO_MIN_SENDERS, ECHO_TEXT_CHARS, ECHO_WINDOW_SECONDS, ELSEWHERE_CHAT_MAX, FORWARD_LINE_CHARS, GROUP_NORMS_DEFAULT, INSPECT_CAPABILITY_ACTION_ID, MEME_DESC_CHARS, MINE_LINE_CHARS, NEWLINE, NOTABLE_EVENT_KINDS, NO_MEMORY_TEXT, PERIOD_RANGES, REPLY_BATCH_LINE_CHARS, UNLIMITED_BUDGET, WEEKDAY_NAMES, _CAPTION_BLIND_MARKERS, _CONSTRAINT_BUCKETS, _PARAM_KEY_WORDS, _REASONING_LABELS, _REASONING_ORDER, _SENTENCE_TAILS, _TOOL_CATEGORY_ORDER, _TOOL_CATEGORY_WORDS, _addressing_hint, _addressing_labels, _affect_hint, _constraint_bucket, _duration_text, _dwell_text, _echo_key, _field, _fingerprint, _is_image_echo_row, _mentions_me, _one_line, _router_hint, _row_has_pictures, _short, _tool_category, _valence_hint, approx_tokens, clip_line, clock_line, clock_text, collapse_echo_chains, image_captions_of, lean_prompt, merge_repeated_constraints, period_of, prompt_section_index, readable_caption, render_capability_index, render_grouped_capability_index
 
 
 class IdentitySceneLayer(PromptLayerComponent):
@@ -338,9 +344,31 @@ class IdentitySceneLayer(PromptLayerComponent):
         # **不**表示"老调用方按老口径补行"，而是"一个字都不出现"——执行器只有
         # 引擎开着才有，提示词层不该自己发明一个能写的 type。
         allowed_agent = {str(item) for item in agent_actions or ()}
-        if AGENT_TASK_ACTION_ID in allowed_agent and AGENT_TASK_ACTION_ID not in hidden:
-            extra_lines.append(self._agent_task_line())
-            added_ids.append(AGENT_TASK_ACTION_ID)
+        if allowed_agent:
+            if AGENT_TASK_ACTION_ID in allowed_agent and AGENT_TASK_ACTION_ID not in hidden:
+                extra_lines.append(self._agent_task_line())
+                added_ids.append(AGENT_TASK_ACTION_ID)
+            if REFLECT_SKILLS_ACTION_ID not in hidden and (
+                AGENT_TASK_ACTION_ID in allowed_agent or REFLECT_SKILLS_ACTION_ID in allowed_agent
+            ):
+                extra_lines.append(self._reflect_skills_line())
+                added_ids.append(REFLECT_SKILLS_ACTION_ID)
+            if SAVE_NOTE_ACTION_ID not in hidden and (
+                AGENT_TASK_ACTION_ID in allowed_agent or SAVE_NOTE_ACTION_ID in allowed_agent
+            ):
+                extra_lines.append(self._save_note_line())
+                added_ids.append(SAVE_NOTE_ACTION_ID)
+            if SAVE_SKILL_ACTION_ID not in hidden and (
+                AGENT_TASK_ACTION_ID in allowed_agent or SAVE_SKILL_ACTION_ID in allowed_agent
+            ):
+                extra_lines.append(self._save_skill_line())
+                added_ids.append(SAVE_SKILL_ACTION_ID)
+            file_send_on = bool(getattr(getattr(self.world, "agent", None), "file_send_enabled", False))
+            if file_send_on and SEND_ARTIFACT_ACTION_ID not in hidden and (
+                AGENT_TASK_ACTION_ID in allowed_agent or SEND_ARTIFACT_ACTION_ID in allowed_agent
+            ):
+                extra_lines.append(self._send_artifact_line())
+                added_ids.append(SEND_ARTIFACT_ACTION_ID)
         # A6 的 ``inspect_capability``（按需只读详情）：开关由引擎回答，**默认关**，
         # 关着时这里拿到空集 → 提示词里一个字都不出现，与"没有这个能力"逐字节一致。
         inspect_ids = self._inspect_action_ids()
@@ -636,20 +664,60 @@ class IdentitySceneLayer(PromptLayerComponent):
         ``engine._agent_action_ids`` / ``_run_agent_task``）。
         """
 
+        caps = ""
+        cap_fn = getattr(self, "_agent_capabilities_text", None)
+        if callable(cap_fn):
+            caps = str(cap_fn() or "").strip()
+        cap_note = f"【当前实际可用能力：{caps}】" if caps else ""
         return (
             f"- {AGENT_TASK_ACTION_ID}：这件事**你自己动手做**（查资料、跑一小段代码、"
             "写出一份文件、把它发出来都行），不是只写一句话就算完。"
             "params.goal 用一句第一人称写清你想做成什么（要查什么、要写成什么、"
             "发给谁都要写进去）；系统会拿允许你用的工具一步步替你跑，"
-            "再把每一步的结果带回来给你说。一次只开一件，做完再开下一件。"
+            "再把每一步的结果带回来给你审阅。一次只开一件，做完再开下一件。"
+            f"{cap_note}"
             # 2026-10-29 实机：用户让她"私聊 Yuki 说一声"，她开了 agent_task，
             # 跑了 40 秒才发现 Agent 只能把文件/答案发回当前会话。能力边界写在
             # 能力行里，不留在事后回执里。
             "**给人带话不算这一项**：要跟谁说、在哪儿说，用 say 的 send_to"
-            "（它认得通讯录和共同群）；做不到就直说做不到，别拿 Agent 当信使。"
+            "（它认得通讯录、共同群与「主人」）；做不到就直说做不到，别拿 Agent 当信使。"
+            "**人设与能力解耦**：人设决定你怎么说话、怎么反应，但不限制你调用 agent_task。"
+            "就算你的人设不懂电脑、不会写代码或属于古风/奇幻背景，只要对方要办的事在"
+            "【当前实际可用能力】内，也不要以「我不会/不懂技术」为由直接推掉——"
+            "在 actions 里正常派发 agent_task 交给后台去办，嘴上用完全符合你人设的自然说法承接即可"
+            "（不要提「后台 Agent」「工具接口」等出戏词）。"
             f"{self._plugin_forge_hint()}"
             '（{"type":"agent_task","params":{"goal":"把上周群里聊到的那家店查清楚，'
             '写成一份短笔记"}}）'
+        )
+
+    def _reflect_skills_line(self) -> str:
+        return (
+            f"- {REFLECT_SKILLS_ACTION_ID}：盘点你目前真实开启的工具能力、已掌握的 Skills 与近期经验。"
+            "觉得自己还缺某种新功能或小插件时，**先用 say 配 send_to=\"主人\" 私聊商量**"
+            "（「我想给自己加个 XX 功能，行不行？」），别擅自乱做。"
+            f'（{{"type":"{REFLECT_SKILLS_ACTION_ID}"}}）'
+        )
+
+    def _save_note_line(self) -> str:
+        return (
+            f"- {SAVE_NOTE_ACTION_ID}：把读到的重点、Agent 调查结论或读书心得存进长期记忆，"
+            "方便以后聊到时用得上。params.content 写要点。"
+            f'（{{"type":"{SAVE_NOTE_ACTION_ID}","params":{{"content":"记下来的关键结论..."}}}}）'
+        )
+
+    def _save_skill_line(self) -> str:
+        return (
+            f"- {SAVE_SKILL_ACTION_ID}：把亲手跑通的一类做法沉淀成「同类通用流程」（Skill），"
+            "以后遇到同类但不同主题的事都能照着做；params 填 title、summary、when_to_use、steps、capabilities。"
+            f'（{{"type":"{SAVE_SKILL_ACTION_ID}","params":{{"title":"同类能力名","summary":"这类事都能做...","when_to_use":["整理","攻略"],"steps":["第一步","第二步"],"capabilities":["web_search"]}}}}）'
+        )
+
+    def _send_artifact_line(self) -> str:
+        return (
+            f"- {SEND_ARTIFACT_ACTION_ID}：把 Agent 刚生成的产物文件直接发给当前会话或私聊主人"
+            "（params.artifact_id 或 params.name 写文件，send_to 可填「主人」或对方 ID）。"
+            f'（{{"type":"{SEND_ARTIFACT_ACTION_ID}","params":{{"artifact_id":"art_xxx","send_to":"主人"}}}}）'
         )
 
     def _plugin_forge_hint(self) -> str:
@@ -692,7 +760,8 @@ class IdentitySceneLayer(PromptLayerComponent):
             return (
                 f"- {AGENT_TASK_ACTION_ID}：这件事**你自己动手做**（查资料、写出一份文件、"
                 "把它发出来都行，也能写个插件给自己加样新本事），params.goal 用一句话写清"
-                "你想做成什么；系统会拿允许你用的工具一步步替你跑，再把每一步的结果带回来给你说。"
+                "你想做成什么；系统会拿允许你用的工具一步步替你跑，再把每一步的结果带回来给你说"
+                "（人设不懂技术也不影响派发，嘴上照旧按人设自然承接）。"
             )
         return self._agent_task_line()
 
@@ -711,82 +780,6 @@ class IdentitySceneLayer(PromptLayerComponent):
             "那件事，也不会改任何状态。params.action 写动作 id（不是名字）。"
             '（{"type":"inspect_capability","params":{"action":"search_web"}}）'
         )
-
-    def agent_plan_system(self, extra: str = "") -> str:
-        """规划那几次请求的系统提示（短、固定，便于前缀缓存）。
-
-        ``extra`` 是"这次任务要用到的额外规矩"（用户 m31581：她要写插件时才追加
-        插件写法规矩）。**默认空串 = 与加这个参数之前逐字节相同**，所以老任务
-        的前缀缓存不受影响。
-        """
-
-        text = str(extra or "").strip()
-        if not text:
-            return AGENT_PLAN_SYSTEM_PROMPT
-        return f"{AGENT_PLAN_SYSTEM_PROMPT}\n\n{text}"
-
-    def agent_plan_prompt(
-        self,
-        *,
-        goal: str,
-        tools: list[tuple[str, str]],
-        history: list[str],
-        steps_left: int,
-        brief_text: str = "",
-    ) -> str:
-        """"下一步做什么"的用户提示。
-
-        交给她三样东西，缺一样她就会开始编：**目标**、**允许的工具**（带工具自己的
-        参数说明）、**已经做过的每一步的结果**。最后一项是方案 §2 那句"把结果一句话
-        带回下一步"——没有它，她会把同一步做第二遍。
-        """
-
-        # P1-1：有任务包就用它（目标 / 交付形态 / 硬约束 / 允许的工具 / 可借鉴的经验），
-        # 没有就退回"一句话目标"——老的调用方与老用例照旧能跑。
-        if str(brief_text or "").strip():
-            lines = [brief_text.strip(), ""]
-        else:
-            lines = ["# 你要做的事" + NEWLINE + (_one_line(goal, 400) or "（没写清楚）"), ""]
-        lines.append("# 你手上能用的工具（**只能用这些名字**，别的名字一律不认）")
-        if tools:
-            # 用户 m11096 第 13 条：按类分组、每条压到一句话。
-            # 她一次要看十来个工具，长描述挤在一起只会挑错工具。
-            grouped: dict[str, list[tuple[str, str]]] = {}
-            for name, description in tools:
-                grouped.setdefault(_tool_category(str(name or "")), []).append(
-                    (str(name or ""), str(description or ""))
-                )
-            for category in _TOOL_CATEGORY_ORDER:
-                items = grouped.get(category) or []
-                if not items:
-                    continue
-                if category != _TOOL_CATEGORY_ORDER[0] or len(grouped) > 1:
-                    lines.append(f"## {category}")
-                for name, description in items:
-                    text = _one_line(description, 90)
-                    lines.append(f"- {name}：{text}" if text else f"- {name}")
-        else:
-            lines.append("（一个都没有：那就只能如实说做不了）")
-        lines.append("")
-        lines.append("# 已经做过的（每条一句话，最后一条是刚做完的）")
-        if history:
-            lines.extend(f"{index}. {item}" for index, item in enumerate(history, 1))
-        else:
-            lines.append("（还没开始）")
-        lines.append("")
-        lines.append(
-            "# 怎么回话\n"
-            "只写一个 JSON 对象，前后不要有别的话：\n"
-            '{"plan":"你打算怎么做（一句话）",'
-            '"steps":[{"tool":"工具名","params":{…},"why":"为什么做这一步"}]}\n'
-            "- 还想接着做：写上 1~3 步，每一步都要有工具名；params 按上面那个工具"
-            "自己的参数说明填（不确定的参数宁愿不填）。\n"
-            '- 已经做完了：写 {"done":true,"note":"一句话说清做成了什么"}。\n'
-            '- 做不下去了：写 {"done":true,"note":"做不下去，因为…"}——'
-            "做不成要如实说，把没做成说成做成了是最糟的一种回话。\n"
-            f"这次最多还能走 {max(0, int(steps_left))} 步。"
-        )
-        return "\n".join(lines)
 
     def meme_candidates_block(
         self,

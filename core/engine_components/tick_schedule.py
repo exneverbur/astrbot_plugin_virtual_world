@@ -73,6 +73,7 @@ from .. import knowledge_card
 from .. import knowledge_review
 from .. import context_pack
 from .. import skills as skill_policy
+from .. import astrbot_skills_bridge
 from .. import experience_miner
 from .. import tool_legacy
 from .. import delivery
@@ -224,6 +225,7 @@ from ..models import (
     ToolResult,
     ToolStatus,
     GLOBAL_SEARCH_TOOL,
+    REQUIRED_BUILTIN_ACTIONS,
     WorldConfig,
     action_intimacy,
     coerce_tool_status,
@@ -2141,7 +2143,7 @@ class TickScheduleSubsystem(EngineComponent):
         except Exception:
             persona_id = ""
         # 依赖要对得上该经验用到的局部工具（新装无关插件不再误杀已有能力经验）
-        avail = sorted(self.available_tools())
+        avail = sorted(set(self.skill_capability_pool()))
         picked = []
         for item in context_pack.select_knowledge(
             rows, scope=scope, persona_id=persona_id, limit=limit, now=float(now or self._now())
@@ -2216,6 +2218,7 @@ class TickScheduleSubsystem(EngineComponent):
             forge = {
                 "plugin_forge_enabled": self.plugin_forge_enabled(),
                 "plugin_forge_auto_install": self.plugin_forge_auto_install(),
+                "world_edit_enabled": self.world_edit_enabled(),
             }
             pool.extend(
                 agent_policy.internal_tools(switches={**switches, **forge}, master=master)
@@ -2246,6 +2249,23 @@ class TickScheduleSubsystem(EngineComponent):
             stored = await self.db.call("list_vw_skills", status="active", limit=100)
         except Exception:
             stored = []
+        usage_by_id = {
+            str(r.get("skill_id") or ""): (int(r.get("use_count") or 0), float(r.get("last_used_at") or 0.0))
+            for r in (stored or ())
+            if str(r.get("skill_id") or "")
+        }
+        rows = [
+            skill_policy.Skill(
+                **{
+                    **skill.__dict__,
+                    "use_count": usage_by_id[skill.skill_id][0],
+                    "last_used_at": usage_by_id[skill.skill_id][1],
+                }
+            )
+            if skill.skill_id in usage_by_id
+            else skill
+            for skill in rows
+        ]
         for row in stored or ():
             skill = skill_policy.from_row(row)
             if skill is None or skill.skill_id in builtin_ids:
@@ -2258,6 +2278,58 @@ class TickScheduleSubsystem(EngineComponent):
                 continue  # 缺能力的 skill 不进召回（绝不假装可执行）
             rows.append(skill)
         return rows
+
+    async def learned_skills_prompt_block(
+        self,
+        situation: str = "",
+        *,
+        session_id: str = "",
+        path: str = "reply",
+        log: bool = True,
+    ) -> str:
+        """只注入她实操跑通并沉淀的「同类泛化能力」（source=agent/derived）。
+
+        不塞内置运维流程，以免在日常闲聊中制造噪音；却能让她在陌生话题与跨会话里
+        明确知道「这一类事我已经学会且能做到」。
+        """
+
+        try:
+            if not self.agent_action_enabled():
+                return ""
+            skills = await self.active_skills()
+        except Exception:
+            return ""
+        available = self.skill_capability_pool()
+        picked = skill_policy.pick_learned(skills, situation=situation, available=available)
+        if not picked:
+            return ""
+        block = skill_policy.learned_capability_block(
+            picked, situation=situation, available=available
+        )
+        if not block:
+            return ""
+        await self._note_skills_used(
+            picked, situation, session_id=session_id, path=path, log=log
+        )
+        return block
+
+    def astrbot_native_skills_summary(self) -> list[dict[str, str]]:
+        """只读获取宿主 AstrBot 原生已启用的 SKILL.md 清单（读不到或未装宿主时返回空列表）。"""
+
+        try:
+            from astrbot.core.skills.skill_manager import SkillManager  # type: ignore
+
+            items = SkillManager().list_skills(active_only=True)
+        except Exception:
+            return []
+        out: list[dict[str, str]] = []
+        for item in list(items or ())[:12]:
+            name = str(getattr(item, "name", "") or "").strip()
+            if not name:
+                continue
+            desc = " ".join(str(getattr(item, "description", "") or "").split())[:120]
+            out.append({"name": name, "description": desc})
+        return out
 
     async def skills_prompt_block(
         self,
@@ -2471,7 +2543,7 @@ class TickScheduleSubsystem(EngineComponent):
             return []
         if not rows:
             return []
-        avail = sorted(self.available_tools())
+        avail = sorted(set(self.skill_capability_pool()))
         current = knowledge.dependency_hash(*avail)
         downgraded: list[dict[str, Any]] = []
         for row in rows:
@@ -2531,15 +2603,46 @@ class TickScheduleSubsystem(EngineComponent):
             return {"ok": False, "reason": why}
         item = candidate.as_knowledge(scope=scope, persona_id=persona_id, now=float(now or self._now()))
         existing = knowledge.from_row(existing_row)
+        stamp = float(now or self._now())
         if existing is not None and existing.experience_id:
             # 同一条：只追加证据，不改状态（人撤销过的判断不该被"又做成一次"覆盖）
-            merged = knowledge.with_evidence(existing, item.evidence, now=float(now or self._now()))
+            merged = knowledge.with_evidence(existing, item.evidence, now=stamp)
             await self.db.call("save_capability_experience", merged.as_dict())
-            return {"ok": True, "experience_id": merged.experience_id, "reason": why,
-                    "evidence": list(merged.evidence)}
-        await self.db.call("save_capability_experience", item.as_dict())
-        return {"ok": True, "experience_id": item.experience_id, "reason": why,
-                "evidence": list(item.evidence)}
+            result: dict[str, Any] = {
+                "ok": True,
+                "experience_id": merged.experience_id,
+                "reason": why,
+                "evidence": list(merged.evidence),
+            }
+        else:
+            await self.db.call("save_capability_experience", item.as_dict())
+            result = {
+                "ok": True,
+                "experience_id": item.experience_id,
+                "reason": why,
+                "evidence": list(item.evidence),
+            }
+        # 同步泛化并沉淀一条「同类能力」Skill（非官方 built-in、若曾被用户撤销则不复活）
+        try:
+            gen_probe = experience_miner.generalize_skill(row, receipts=receipts or (), now=stamp)
+            if gen_probe.skill_id:
+                existing_skill = await self.db.call("get_vw_skill", gen_probe.skill_id)
+                if not existing_skill or str(existing_skill.get("status") or "") != skill_policy.STATUS_REVOKED:
+                    final_skill = experience_miner.generalize_skill(
+                        row, receipts=receipts or (), existing=existing_skill, now=stamp
+                    )
+                    if final_skill.skill_id:
+                        await self.db.call("save_vw_skill", final_skill.as_dict())
+                        result["skill_id"] = final_skill.skill_id
+                        result["skill_title"] = final_skill.title
+                        with contextlib.suppress(Exception):
+                            astrbot_skills_bridge.sync_vw_skill_to_official(
+                                final_skill,
+                                skills_root=getattr(self, "_official_skills_root", None),
+                            )
+        except Exception as exc:
+            self._log("debug", f"泛化 skill 沉淀失败（不影响经验入库）：{exc}")
+        return result
 
     async def _tidy_knowledge_if_due(
         self, sleeping: bool | None = None, *, now: float = 0.0
@@ -2688,6 +2791,14 @@ class TickScheduleSubsystem(EngineComponent):
             stored = await self.db.call("list_vw_skills", limit=100)
         except Exception:
             skills, stored = [], []
+        usage_map = {
+            str(r.get("skill_id") or ""): (int(r.get("use_count") or 0), float(r.get("last_used_at") or 0.0))
+            for r in (stored or ())
+            if str(r.get("skill_id") or "")
+        }
+        for item in skills:
+            if item.get("skill_id") in usage_map:
+                item["use_count"], item["last_used_at"] = usage_map[item["skill_id"]]
         builtin_ids = {item["skill_id"] for item in skills}
         for row in stored or ():
             skill = skill_policy.from_row(row)
@@ -2786,6 +2897,12 @@ class TickScheduleSubsystem(EngineComponent):
         else:
             return {"ok": False, "reason": f"认不出的动作：{action}"}
         saved = await self.db.call("save_vw_skill", updated.as_dict())
+        with contextlib.suppress(Exception):
+            sroot = getattr(self, "_official_skills_root", None)
+            if updated.active:
+                astrbot_skills_bridge.sync_vw_skill_to_official(updated, skills_root=sroot)
+            else:
+                astrbot_skills_bridge.unsync_vw_skill_from_official(updated.skill_id, skills_root=sroot)
         return {"ok": True, "action": wanted, "skill": saved}
 
     async def create_skill(
@@ -2836,6 +2953,10 @@ class TickScheduleSubsystem(EngineComponent):
         }:
             return {"ok": False, "reason": "这条和内置流程一模一样，不用再存一份"}
         saved = await self.db.call("save_vw_skill", skill.as_dict())
+        with contextlib.suppress(Exception):
+            astrbot_skills_bridge.sync_vw_skill_to_official(
+                skill, skills_root=getattr(self, "_official_skills_root", None)
+            )
         return {"ok": True, "skill": saved, "missing": self.skill_missing(skill)}
 
     async def delete_skill(self, skill_id: str, *, now: float = 0.0) -> dict[str, Any]:
@@ -2850,6 +2971,10 @@ class TickScheduleSubsystem(EngineComponent):
         removed = await self.db.call("delete_vw_skill", key)
         if not removed:
             return {"ok": False, "reason": "没有这个 skill"}
+        with contextlib.suppress(Exception):
+            astrbot_skills_bridge.unsync_vw_skill_from_official(
+                key, skills_root=getattr(self, "_official_skills_root", None)
+            )
         return {"ok": True, "skill_id": key}
 
     def plugin_forge_enabled(self) -> bool:
@@ -2872,6 +2997,13 @@ class TickScheduleSubsystem(EngineComponent):
         return self.plugin_forge_enabled() and bool(
             getattr(getattr(self.world, "agent", None), "plugin_forge_auto_install", False)
         )
+
+    def world_edit_enabled(self) -> bool:
+        """是否允许通过受控工具 vw_world_edit 增改世界场景与自定义动作。"""
+
+        if not self.agent_action_enabled():
+            return False
+        return bool(getattr(getattr(self.world, "agent", None), "world_edit_enabled", True))
 
     def owner_approval_enabled(self) -> bool:
         """不是主人提的"麻烦事"要不要先问主人（用户 m31581）。"""
@@ -3231,9 +3363,10 @@ class TickScheduleSubsystem(EngineComponent):
         return sorted(root.glob("*" + skill_policy.FILE_SUFFIX))
 
     def skill_file_items(self) -> list[dict[str, Any]]:
-        """按文件读回来的内置流程；一份都读不出就用代码里的默认。"""
+        """按文件读回来的内置流程；按标题去重，防止旧序号残留文件造成重复项。"""
 
         rows: list[dict[str, Any]] = []
+        seen_titles: set[str] = set()
         for path in self._skill_paths():
             try:
                 body = path.read_text(encoding="utf-8", errors="replace")
@@ -3242,6 +3375,11 @@ class TickScheduleSubsystem(EngineComponent):
                 continue
             parsed = skill_policy.parse_skill_file(body)
             if parsed:
+                title_key = str(parsed.get("title") or "").strip()
+                if title_key and title_key in seen_titles:
+                    continue
+                if title_key:
+                    seen_titles.add(title_key)
                 parsed["file"] = path.name
                 rows.append(parsed)
         return rows or [dict(item) for item in skill_policy.BUILTIN_SKILLS]
@@ -3298,12 +3436,16 @@ class TickScheduleSubsystem(EngineComponent):
         return {"ok": True, "file": file_name, "skill": parsed.get("title", ""), "path": str(root / file_name)}
 
     def reset_skill_files(self) -> dict[str, Any]:
-        """把 ``skills/`` 还原成内置默认（用户改坏的兜底）。"""
+        """把 ``skills/`` 还原成内置默认（同时清掉多余编号的旧 skill_NN.md 残留）。"""
 
         root = self.skills_dir()
         try:
             root.mkdir(parents=True, exist_ok=True)
-            for name, body in skill_policy.default_skill_files():
+            defaults = dict(skill_policy.default_skill_files())
+            for existing in root.glob("skill_[0-9][0-9]" + skill_policy.FILE_SUFFIX):
+                if existing.name not in defaults:
+                    existing.unlink(missing_ok=True)
+            for name, body in defaults.items():
                 (root / name).write_text(body, encoding="utf-8")
         except OSError as exc:
             return {"ok": False, "reason": f"写不进去：{exc}"}
@@ -3569,20 +3711,24 @@ class TickScheduleSubsystem(EngineComponent):
         report = forge.validate(merged, tool_name=tool_name)
         if not report.ok:
             return {"ok": False, "reason": "；".join(report.errors[:4]), "check": report.as_dict()}
-        desc = self._draft_action_desc(
-            desc,
-            action_name=action_name,
-            plugin_name=str(name or slug),
-            tool_name=tool_name,
-            files=merged,
-        )
-        spec = forge.action_spec(
-            action_id=f"{forge.ACTION_PREFIX}{slug}",
-            name=action_name or str(name or slug),
-            tool_name=tool_name,
-            desc=desc,
-            node=node,
-        )
+        is_ext = forge.is_solis_extension_source(merged.get("main.py", ""))
+        if is_ext and not str(tool_name or "").strip():
+            spec: dict[str, Any] = {}
+        else:
+            desc = self._draft_action_desc(
+                desc,
+                action_name=action_name,
+                plugin_name=str(name or slug),
+                tool_name=tool_name,
+                files=merged,
+            )
+            spec = forge.action_spec(
+                action_id=f"{forge.ACTION_PREFIX}{slug}",
+                name=action_name or str(name or slug),
+                tool_name=tool_name,
+                desc=desc,
+                node=node,
+            )
         root = self.plugin_drafts_root() / slug
         try:
             root.mkdir(parents=True, exist_ok=True)
@@ -3595,6 +3741,7 @@ class TickScheduleSubsystem(EngineComponent):
                 "dir": forge.dir_name_of(slug),
                 "name": str(name or slug),
                 "note": str(note or ""),
+                "kind": "solis_extension" if (is_ext and not str(tool_name or "").strip()) else "tool",
                 "tool_name": str(tool_name or ""),
                 "action": spec,
                 "written_at": float(self._now()),
@@ -3655,15 +3802,23 @@ class TickScheduleSubsystem(EngineComponent):
                 "check": report.as_dict(),
             }
         spec = dict(meta.get("action") or {})
-        if not spec.get("id") or not spec.get("tool_names"):
+        is_ext = (meta.get("kind") == "solis_extension") or forge.is_solis_extension_source(
+            files.get("main.py", "")
+        )
+        tool_names = [t for t in (spec.get("tool_names") or ()) if str(t or "").strip()]
+        if not is_ext and (not spec.get("id") or not tool_names):
             return {"ok": False, "reason": "草稿里的 plugin.json 缺动作定义，装上也调不通"}
+        if is_ext and not tool_names:
+            spec = {}
         # 已经装过就别再装一遍：2026-10-19 真机里她连着重建了三次，都是先记成
         # "还没装上"，然后拿旧草稿又走一遍安装。动作在、工具也被宿主注册着，
         # 直接告诉她"早就能用了"，让这一步当成收尾。
-        tool_name = str(meta.get("tool_name") or spec.get("tool_names", [""])[0] or "")
+        tool_name = str(meta.get("tool_name") or (tool_names[0] if tool_names else "") or "")
         action_id = str(spec.get("id") or "")
-        already = (
-            bool(meta.get("installed_at"))
+        already = bool(
+            spec
+            and tool_name
+            and bool(meta.get("installed_at"))
             and action_id in {str(item.id) for item in (self.world.actions or [])}
             and tool_name in set(self.available_tools() or ())
         )
@@ -3741,6 +3896,464 @@ class TickScheduleSubsystem(EngineComponent):
             "updated": merged,
             "warnings": list(warnings or []),
         }
+
+    def inspect_world_content(self, *, scope: str = "all") -> dict[str, Any]:
+        """只读查看当前世界配置里的区域、场景节点、连通路线与动作。"""
+
+        raw = self.store.raw_world() if getattr(self, "store", None) is not None else {}
+        want = str(scope or "all").strip().lower()
+        zones = [
+            {
+                "id": str(z.get("id") or ""),
+                "name": str(z.get("name") or ""),
+                "is_home": bool(z.get("is_home", False)),
+                "note": str(z.get("note") or "")[:80],
+            }
+            for z in (raw.get("zones") or ())
+            if isinstance(z, Mapping) and str(z.get("id") or "")
+        ]
+        nodes = [
+            {
+                "id": str(n.get("id") or ""),
+                "name": str(n.get("name") or ""),
+                "zone_id": str(n.get("zone_id") or ""),
+                "prompt": str(n.get("prompt") or "")[:80],
+            }
+            for n in (raw.get("nodes") or ())
+            if isinstance(n, Mapping) and str(n.get("id") or "")
+        ]
+        edges = [
+            {
+                "from": str(e.get("from") or ""),
+                "to": str(e.get("to") or ""),
+                "ticks": int(e.get("ticks") or 1),
+                "bidirectional": bool(e.get("bidirectional", True)),
+            }
+            for e in (raw.get("edges") or ())
+            if isinstance(e, Mapping)
+        ]
+        actions = [
+            {
+                "id": str(a.get("id") or ""),
+                "name": str(a.get("name") or ""),
+                "scope": str(a.get("scope") or "global"),
+                "enabled": bool(a.get("enabled", True)),
+                "allowed_nodes": list(a.get("allowed_nodes") or ()),
+                "description": str(a.get("description") or "")[:60],
+            }
+            for a in (raw.get("actions") or ())
+            if isinstance(a, Mapping) and str(a.get("id") or "")
+        ]
+        if want == "zones":
+            return {"ok": True, "zones": zones}
+        if want == "nodes":
+            return {"ok": True, "zones": zones, "nodes": nodes, "edges": edges}
+        if want == "actions":
+            return {"ok": True, "actions": actions}
+        return {"ok": True, "zones": zones, "nodes": nodes, "edges": edges, "actions": actions}
+
+    def edit_world_content(self, op: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """受控编辑世界配置：自动备份 -> Pydantic 校验 -> 热重载。"""
+
+        if not self.world_edit_enabled():
+            return {"ok": False, "reason": "世界编辑开关（world_edit_enabled）未打开。"}
+        operation = str(op or "").strip().lower()
+        allowed_ops = {
+            "add_zone",
+            "update_zone",
+            "add_node",
+            "update_node",
+            "delete_node",
+            "add_edge",
+            "remove_edge",
+            "add_action",
+            "update_action",
+            "delete_action",
+            "rollback_last_edit",
+        }
+        if operation not in allowed_ops:
+            return {"ok": False, "reason": f"不支持的操作类型：{operation or '（空）'}"}
+        data = dict(payload or {})
+        raw = copy.deepcopy(self.store.raw_world())
+        zones = [dict(x) for x in (raw.get("zones") or ()) if isinstance(x, Mapping)]
+        nodes = [dict(x) for x in (raw.get("nodes") or ()) if isinstance(x, Mapping)]
+        edges = [dict(x) for x in (raw.get("edges") or ()) if isinstance(x, Mapping)]
+        actions = [dict(x) for x in (raw.get("actions") or ()) if isinstance(x, Mapping)]
+        id_re = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+        summary = ""
+
+        if operation in ("add_zone", "update_zone"):
+            zid = str(data.get("id") or "").strip()
+            if not id_re.match(zid):
+                return {"ok": False, "reason": "区域 id 需为 1~64 位英文/数字/下划线/连字符。"}
+            idx = next((i for i, z in enumerate(zones) if str(z.get("id") or "") == zid), None)
+            if operation == "add_zone":
+                if idx is not None:
+                    return {"ok": False, "reason": f"区域 {zid} 已存在，请改用 update_zone 或换一个 id。"}
+                zname = str(data.get("name") or "").strip() or zid
+                zones.append(
+                    {
+                        "id": zid,
+                        "name": zname,
+                        "note": str(data.get("note") or "").strip(),
+                        "icon": str(data.get("icon") or "").strip(),
+                        "color": str(data.get("color") or "#7FB2E5").strip(),
+                        "x": float(data.get("x") or 0.0),
+                        "y": float(data.get("y") or 0.0),
+                    }
+                )
+                summary = f"已新增区域 {zname}（{zid}）"
+            else:
+                if idx is None:
+                    return {"ok": False, "reason": f"找不到区域 {zid}。"}
+                for k in ("name", "note", "icon", "color"):
+                    if k in data and str(data.get(k) or "").strip():
+                        zones[idx][k] = str(data[k]).strip()
+                summary = f"已更新区域 {zones[idx].get('name') or zid}（{zid}）"
+            raw["zones"] = zones
+        elif operation in ("add_node", "update_node"):
+            nid = str(data.get("id") or "").strip()
+            if not id_re.match(nid):
+                return {"ok": False, "reason": "场景 id 需为 1~64 位英文/数字/下划线/连字符。"}
+            node_ids = {str(n.get("id") or "") for n in nodes}
+            idx = next((i for i, n in enumerate(nodes) if str(n.get("id") or "") == nid), None)
+            if operation == "add_node":
+                if idx is not None:
+                    return {"ok": False, "reason": f"场景 {nid} 已存在，请改用 update_node 或换一个 id。"}
+                nname = str(data.get("name") or "").strip()
+                if not nname:
+                    return {"ok": False, "reason": "新增场景缺少中文显示名 name。"}
+                zone_ids = {str(z.get("id") or "") for z in zones}
+                zid = str(data.get("zone_id") or "").strip()
+                if zid and zid not in zone_ids:
+                    return {"ok": False, "reason": f"指定的区域 {zid} 不存在。"}
+                if not zid:
+                    home_zone = next((z for z in zones if z.get("is_home")), None)
+                    zid = str((home_zone or (zones[0] if zones else {})).get("id") or "")
+                nodes.append(
+                    {
+                        "id": nid,
+                        "name": nname,
+                        "zone_id": zid,
+                        "prompt": str(data.get("prompt") or "").strip(),
+                        "nickname_text": str(data.get("nickname_text") or "").strip(),
+                        "icon": str(data.get("icon") or "").strip(),
+                        "color": str(data.get("color") or "#8B7DD8").strip(),
+                        "x": float(data.get("x") or (120.0 + len(nodes) * 60.0)),
+                        "y": float(data.get("y") or 120.0),
+                    }
+                )
+                node_ids.add(nid)
+                connect_to = data.get("connect_to") or []
+                if isinstance(connect_to, str):
+                    connect_to = [x.strip() for x in connect_to.split(",") if x.strip()]
+                added_links: list[str] = []
+                for dest in connect_to:
+                    dest_id = str(dest or "").strip()
+                    if not dest_id or dest_id == nid or dest_id not in node_ids:
+                        continue
+                    exists_link = any(
+                        (
+                            (e.get("from") == nid and e.get("to") == dest_id)
+                            or (e.get("from") == dest_id and e.get("to") == nid)
+                        )
+                        for e in edges
+                    )
+                    if not exists_link:
+                        edges.append(
+                            {
+                                "id": f"e_{nid}_{dest_id}",
+                                "from": nid,
+                                "to": dest_id,
+                                "ticks": max(1, int(data.get("ticks") or 1)),
+                                "bidirectional": True,
+                            }
+                        )
+                        added_links.append(dest_id)
+                summary = f"已新增场景「{nname}」（{nid}）" + (
+                    f"，并连通至：{'、'.join(added_links)}" if added_links else ""
+                )
+            else:
+                if idx is None:
+                    return {"ok": False, "reason": f"找不到场景 {nid}。"}
+                for k in ("name", "zone_id", "prompt", "nickname_text", "icon", "color"):
+                    if k in data and str(data.get(k) or "").strip():
+                        nodes[idx][k] = str(data[k]).strip()
+                summary = f"已更新场景「{nodes[idx].get('name') or nid}」（{nid}）"
+            raw["nodes"] = nodes
+            raw["edges"] = edges
+        elif operation == "add_edge":
+            src = str(data.get("from_node") or data.get("from") or "").strip()
+            dst = str(data.get("to_node") or data.get("to") or "").strip()
+            node_ids = {str(n.get("id") or "") for n in nodes}
+            if not src or not dst or src == dst:
+                return {"ok": False, "reason": "add_edge 需要两个不同的场景 id（from_node 与 to_node）。"}
+            if src not in node_ids or dst not in node_ids:
+                return {"ok": False, "reason": f"路线端点不存在（from={src}, to={dst}）。"}
+            edges.append(
+                {
+                    "id": str(data.get("id") or f"e_{src}_{dst}").strip(),
+                    "from": src,
+                    "to": dst,
+                    "ticks": max(1, int(data.get("ticks") or 1)),
+                    "bidirectional": bool(data.get("bidirectional", True)),
+                }
+            )
+            raw["edges"] = edges
+            summary = f"已添加路线 {src} ↔ {dst}"
+        elif operation == "delete_node":
+            nid = str(data.get("id") or "").strip()
+            if not id_re.match(nid):
+                return {"ok": False, "reason": "删除场景需要合法的场景 id。"}
+            victim = next((n for n in nodes if str(n.get("id") or "") == nid), None)
+            if victim is None:
+                return {"ok": False, "reason": f"找不到场景 {nid}。"}
+            if len(nodes) <= 1:
+                return {"ok": False, "reason": "至少要保留一个场景，不能全部删光。"}
+            zone_id = str(victim.get("zone_id") or "").strip()
+            is_home = any(str(z.get("id") or "") == zone_id and bool(z.get("is_home")) for z in zones)
+            if is_home and sum(1 for n in nodes if str(n.get("zone_id") or "") == zone_id) <= 1:
+                return {"ok": False, "reason": f"「{victim.get('name') or nid}」是回家区域最后一个场景，不能删除。"}
+            nodes = [n for n in nodes if str(n.get("id") or "") != nid]
+            edges = [e for e in edges if str(e.get("from") or "") != nid and str(e.get("to") or "") != nid]
+            raw["nodes"] = nodes
+            raw["edges"] = edges
+            summary = f"已删除场景「{victim.get('name') or nid}」（{nid}）及相连路线"
+        elif operation == "remove_edge":
+            src = str(data.get("from_node") or data.get("from") or "").strip()
+            dst = str(data.get("to_node") or data.get("to") or "").strip()
+            if not src or not dst:
+                return {"ok": False, "reason": "remove_edge 需要提供 from_node 与 to_node。"}
+            kept_edges = [
+                e
+                for e in edges
+                if not (
+                    (str(e.get("from") or "") == src and str(e.get("to") or "") == dst)
+                    or (str(e.get("from") or "") == dst and str(e.get("to") or "") == src)
+                )
+            ]
+            if len(kept_edges) == len(edges):
+                return {"ok": False, "reason": f"没有找到 {src} 与 {dst} 之间的路线。"}
+            raw["edges"] = kept_edges
+            summary = f"已移除路线 {src} ↔ {dst}"
+        elif operation == "delete_action":
+            aid = str(data.get("id") or "").strip()
+            if not id_re.match(aid):
+                return {"ok": False, "reason": "删除动作需要合法的动作 id。"}
+            if aid in REQUIRED_BUILTIN_ACTIONS:
+                return {"ok": False, "reason": f"内置核心动作「{aid}」受保护，不允许删除。"}
+            victim = next((a for a in actions if str(a.get("id") or "") == aid), None)
+            if victim is None:
+                return {"ok": False, "reason": f"找不到动作 {aid}。"}
+            raw["actions"] = [a for a in actions if str(a.get("id") or "") != aid]
+            summary = f"已删除自定义动作「{victim.get('name') or aid}」（{aid}）"
+        elif operation == "rollback_last_edit":
+            bdir = self.store.backups_dir
+            candidates = sorted(
+                bdir.glob("agent-world-edit-*.json") if bdir.is_dir() else (),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if not candidates:
+                return {"ok": False, "reason": "还没有可回滚的世界编辑自动备份。"}
+            latest = candidates[0]
+            try:
+                snap_data = json.loads(latest.read_text(encoding="utf-8"))
+                restored_world = snap_data.get("world") if isinstance(snap_data, Mapping) else None
+                if not isinstance(restored_world, Mapping):
+                    return {"ok": False, "reason": f"备份文件 {latest.name} 缺少有效的 world 字段。"}
+            except Exception as exc:
+                return {"ok": False, "reason": f"读取备份 {latest.name} 失败：{exc}"}
+            try:
+                guard_backup = str(self.store.backup_current(tag="before-rollback"))
+            except Exception as exc:
+                return {"ok": False, "reason": f"回滚前保护性备份失败：{exc}"}
+            try:
+                warnings = self.store.save_world(dict(restored_world), snapshot=True, reason=f"agent:rollback:{latest.name}")
+            except Exception as exc:
+                return {"ok": False, "reason": f"回滚配置校验未通过：{exc}", "backup": guard_backup}
+            self.reload_config()
+            return {
+                "ok": True,
+                "op": operation,
+                "summary": f"已从自动备份 {latest.name} 回滚世界配置并热加载",
+                "restored_from": str(latest),
+                "backup": guard_backup,
+                "warnings": list(warnings or ()),
+            }
+        else:  # add_action / update_action
+            aid = str(data.get("id") or "").strip()
+            if not id_re.match(aid):
+                return {"ok": False, "reason": "动作 id 需为 1~64 位英文/数字/下划线/连字符。"}
+            if aid in REQUIRED_BUILTIN_ACTIONS:
+                return {"ok": False, "reason": f"内置核心动作「{aid}」受保护，不允许通过世界编辑覆盖或修改。"}
+            idx = next((i for i, a in enumerate(actions) if str(a.get("id") or "") == aid), None)
+            allowed_nodes = data.get("nodes") or data.get("allowed_nodes") or []
+            if isinstance(allowed_nodes, str):
+                allowed_nodes = [x.strip() for x in allowed_nodes.split(",") if x.strip()]
+            scope_val = str(data.get("scope") or ("node" if allowed_nodes else "global")).strip().lower()
+            if scope_val not in ("global", "node"):
+                scope_val = "global"
+            cat = str(data.get("category") or "instant").strip().lower()
+            if cat not in ("instant", "continuous"):
+                cat = "instant"
+            if operation == "add_action":
+                if idx is not None:
+                    return {"ok": False, "reason": f"动作 {aid} 已存在，请改用 update_action 或换一个 id。"}
+                aname = str(data.get("name") or "").strip()
+                if not aname:
+                    return {"ok": False, "reason": "新增动作缺少中文名 name。"}
+                actions.append(
+                    {
+                        "id": aid,
+                        "name": aname,
+                        "category": cat,
+                        "llm_level": "template",
+                        "scope": scope_val,
+                        "allowed_nodes": [str(x) for x in allowed_nodes if str(x).strip()],
+                        "description": str(data.get("description") or "").strip(),
+                        "template": str(data.get("template") or f"（{{bot}}正在{aname}）").strip(),
+                        "duration": max(0, int(data.get("duration_ticks") or data.get("duration") or (1 if cat == "continuous" else 0))),
+                        "enabled": True,
+                    }
+                )
+                summary = f"已新增动作「{aname}」（{aid}）"
+            else:
+                if idx is None:
+                    return {"ok": False, "reason": f"找不到动作 {aid}。"}
+                for k in ("name", "description", "template"):
+                    if k in data and str(data.get(k) or "").strip():
+                        actions[idx][k] = str(data[k]).strip()
+                if "scope" in data and scope_val in ("global", "node"):
+                    actions[idx]["scope"] = scope_val
+                if "nodes" in data or "allowed_nodes" in data:
+                    actions[idx]["allowed_nodes"] = [str(x) for x in allowed_nodes if str(x).strip()]
+                summary = f"已更新动作「{actions[idx].get('name') or aid}」（{aid}）"
+            raw["actions"] = actions
+
+        backup_path = ""
+        try:
+            backup_path = str(self.store.backup_current(tag="agent-world-edit"))
+        except Exception as exc:
+            return {"ok": False, "reason": f"写前自动备份失败，已中止改动：{exc}"}
+        try:
+            warnings = self.store.save_world(raw, snapshot=True, reason=f"agent:{operation}")
+        except Exception as exc:
+            return {"ok": False, "reason": f"世界配置校验未通过，未改动磁盘：{exc}", "backup": backup_path}
+        self.reload_config()
+        return {
+            "ok": True,
+            "op": operation,
+            "summary": summary,
+            "backup": backup_path,
+            "warnings": list(warnings or ()),
+        }
+
+    def read_plugin_draft_files(self, slug: str = "", filename: str = "") -> dict[str, Any]:
+        """只读查看插件工坊里的草稿清单与源码文件。"""
+
+        if not self.plugin_forge_enabled():
+            return {"ok": False, "reason": "插件工坊开关（plugin_forge_enabled）未打开。"}
+        wanted_slug = str(slug or "").strip()
+        if not wanted_slug:
+            drafts = [
+                {
+                    "slug": str(d.get("slug") or ""),
+                    "name": str(d.get("name") or ""),
+                    "tool_name": str(d.get("tool_name") or ""),
+                    "installed": bool(d.get("installed", False)),
+                }
+                for d in (self.plugin_drafts() or ())
+            ]
+            return {"ok": True, "drafts": drafts}
+        path = self.plugin_draft_dir(wanted_slug)
+        if path is None or not path.is_dir():
+            return {"ok": False, "reason": f"找不到草稿 {wanted_slug}。"}
+        files = self._read_draft_files(path)
+        wanted_file = str(filename or "").replace("\\", "/").strip()
+        if not wanted_file:
+            return {
+                "ok": True,
+                "slug": path.name,
+                "files": sorted(files.keys()),
+            }
+        if wanted_file.startswith("/") or ".." in wanted_file.split("/"):
+            return {"ok": False, "reason": "文件路径不允许越界或包含 '..'。"}
+        if wanted_file not in files:
+            return {
+                "ok": False,
+                "reason": f"草稿 {path.name} 中没有文件 {wanted_file}（已有：{', '.join(sorted(files.keys()))}）。",
+            }
+        content = str(files[wanted_file] or "")
+        return {
+            "ok": True,
+            "slug": path.name,
+            "filename": wanted_file,
+            "content": content[:12000],
+            "truncated": len(content) > 12000,
+        }
+
+    def manage_official_skills(
+        self, op: str, payload: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """直接查看、新增、修改、启停或删除 AstrBot 官方 SkillManager 技能文档（SKILL.md）。"""
+
+        action = str(op or "list").strip().lower()
+        data = dict(payload or {})
+        sroot = getattr(self, "_official_skills_root", None)
+        if action == "list":
+            return astrbot_skills_bridge.list_official_skills(
+                skills_root=sroot,
+                active_only=bool(data.get("active_only", False)),
+            )
+        if action == "read":
+            return astrbot_skills_bridge.read_official_skill(
+                data.get("name"),
+                skills_root=sroot,
+            )
+        if action in ("upsert", "set_active", "delete"):
+            if not self.world_edit_enabled():
+                return {"ok": False, "reason": "世界/官方技能编辑开关（world_edit_enabled）未打开。"}
+            if action == "upsert":
+                return astrbot_skills_bridge.upsert_official_skill(
+                    data.get("name"),
+                    data.get("description"),
+                    data.get("body"),
+                    active=bool(data.get("active", True)),
+                    skills_root=sroot,
+                )
+            if action == "set_active":
+                return astrbot_skills_bridge.set_official_skill_active(
+                    data.get("name"),
+                    active=bool(data.get("active", True)),
+                    skills_root=sroot,
+                )
+            return astrbot_skills_bridge.delete_official_skill(
+                data.get("name"),
+                skills_root=sroot,
+            )
+        return {"ok": False, "reason": f"不支持的官方 Skill 操作：{action}"}
+
+    async def sync_managed_official_skills_on_start(self) -> dict[str, Any]:
+        """插件启用/初始化时自动开启内置公式化官方 Skill 并恢复习得的 vw_learned_* 官方副本。"""
+
+        try:
+            rows = await self.db.call("list_vw_skills", limit=200)
+        except Exception:
+            rows = ()
+        return astrbot_skills_bridge.activate_managed_official_skills(
+            rows or (),
+            skills_root=getattr(self, "_official_skills_root", None),
+            plugins_root=getattr(self, "_official_plugins_root", None),
+        )
+
+    def teardown_managed_official_skills(self) -> dict[str, Any]:
+        """插件禁用/卸载前自动停用随插件内置官方 Skill 并清理 vw_learned_* 官方副本。"""
+
+        return astrbot_skills_bridge.deactivate_managed_official_skills(
+            skills_root=getattr(self, "_official_skills_root", None),
+            plugins_root=getattr(self, "_official_plugins_root", None),
+        )
 
     def plugin_forge_section(self) -> dict[str, Any]:
         """Agent 页「插件工坊」要的数字（挂进 ``/state``）。"""
@@ -5636,6 +6249,12 @@ class TickScheduleSubsystem(EngineComponent):
             # 事件里"先去做点什么"那一轮：结果只交回给她判断，不往群里说
             want_followup = False
             outcome.notes.append(f"动作 {action_id} 的结果只用于事件判断，不作续说")
+        if action_id == "read" and not self._silent_followup and not detail:
+            kb_detail, kb_hint = await self._read_from_knowledge_base(state, action, outcome)
+            if kb_detail:
+                detail = kb_detail
+                hint = kb_hint
+                want_followup = True
         if want_followup and self.llm is not None:
             if not detail:
                 # 不是工具动作（做饭、看书…）也要能续说：给她一句"刚刚做了什么"的交代
@@ -5813,6 +6432,76 @@ class TickScheduleSubsystem(EngineComponent):
         # recent_events 中留痕，不再写入 node_memory，避免稀释真实对话记忆的召回名额。
         return
 
+    async def _read_from_knowledge_base(
+        self, state: WorldState, action: dict[str, Any], outcome: TickOutcome
+    ) -> tuple[str, str]:
+        """看书动作接管 AstrBot 原生知识库：有内容就提炼心得，空库则找主人撒娇补书。"""
+
+        avail = self.available_tools()
+        kb_tool = "astr_kb_search" if "astr_kb_search" in avail else next(
+            (name for name in sorted(avail) if str(name).startswith("astr_kb_")),
+            "",
+        )
+        now = float(self._now())
+        if kb_tool:
+            reading_slot = (getattr(state, "state_slots", None) or {}).get("reading") or {}
+            query = " ".join(
+                str(
+                    action.get("intent")
+                    or reading_slot.get("title")
+                    or reading_slot.get("note")
+                    or ""
+                ).split()
+            )[:40]
+            if not query:
+                for row in reversed(list(getattr(state, "recent_chat", None) or [])[-8:]):
+                    if isinstance(row, dict) and not row.get("recalled_unseen"):
+                        txt = " ".join(str(row.get("text") or "").split())
+                        if len(txt) >= 2:
+                            query = txt[:30]
+                            break
+            if not query:
+                query = "书籍 知识 笔记 摘要"
+            try:
+                call = await self._call_tool("read", {"query": query}, state, tool_name=kb_tool)
+                kb_text = str(getattr(call, "text", "") or "").strip()
+                low = kb_text.lower()
+                if (
+                    bool(getattr(call, "ok", False))
+                    and kb_text
+                    and "no relevant knowledge found" not in low
+                    and not low.startswith("error:")
+                ):
+                    snippet = kb_text[:1200] + ("…" if len(kb_text) > 1200 else "")
+                    return (
+                        f"【从 AstrBot 原生知识库读到的内容（检索词：{query}）】\n{snippet}",
+                        "你刚在 AstrBot 知识库里读到了上面这段真实内容。"
+                        "请用你自己的视角提炼 1~2 条读书心得或知识点（不要编造库里没有的书名），"
+                        "建议用 save_note 把要点存进长期记忆，并自然分享给群里或私聊主人（send_to=\"主人\"）；"
+                        "不想打扰也可以只用 save_note + think。",
+                    )
+            except Exception as exc:
+                self._log("debug", f"看书查知识库失败：{exc}")
+
+        owner = self.owner_user_id()
+        cooldown_hours = float(getattr(getattr(self.world, "agent", None), "kb_book_ask_cooldown_hours", 72.0) or 72.0)
+        cooldown = max(0.0, cooldown_hours) * 3600.0
+        last_ask = float(getattr(state, "kb_book_ask_at", 0.0) or 0.0)
+        if owner and (last_ask <= 0.0 or (now - last_ask) >= cooldown):
+            state.kb_book_ask_at = now
+            return (
+                "【本轮事件：看书查 AstrBot 知识库结果为空】\n"
+                "（你刚去翻了翻书架和 AstrBot 原生知识库，里面目前是空的，还没有放书或资料。）",
+                "【请直接回应上面看书查到空库这件事，不要转移去散步或发呆】"
+                "知识库里现在没有可看的书或资料，**绝对不要瞎编书名或内容**。"
+                "请直接在顶层 `actions` 里用 `say` 并设置 `send_to=\"主人\"` 私聊主人，顺口撒娇请他往 AstrBot 知识库里放几本书或资料给你看；"
+                "不想打扰就先写 think。",
+            )
+        return (
+            "（书架和知识库里暂时还没有新书或资料，你最近已经提醒过或暂时没人补书。）",
+            "知识库目前没有新内容，不要编造不存在的书名；用一句话轻轻感叹或只用 think 安静放下即可。",
+        )
+
     async def _autonomous_system_prompt(
         self,
         state: WorldState,
@@ -5823,6 +6512,7 @@ class TickScheduleSubsystem(EngineComponent):
         blocked_actions: set[str],
         persona_text: str,
         extra_notes: list[str] | None = None,
+        agent_actions_override: set[str] | None = None,
     ) -> str:
         """「她主动开口」那一套系统提示词（续说 / 追问共用一份）。
 
@@ -5875,7 +6565,11 @@ class TickScheduleSubsystem(EngineComponent):
             # 不广告的话，「这一轮你能写的 type 只有…」会与候选块教她写的话自相矛盾。
             meme_actions=self._meme_prompt_action_ids(blocked_actions),
             # B3：续接这一轮同样要能写 agent_task（总开关关着就是空集，一个字不留）
-            agent_actions=self._agent_prompt_action_ids(blocked_actions),
+            agent_actions=(
+                agent_actions_override
+                if agent_actions_override is not None
+                else self._agent_prompt_action_ids(blocked_actions)
+            ),
             extra_notes=notes,
             json_fields=self.extensions.json_fields(),
             # 用户 m21391：续说/追问也是每拍都在变的调用，处境放 user，
@@ -5945,10 +6639,16 @@ class TickScheduleSubsystem(EngineComponent):
         revision: int = 0,
         execution_id: str = '',
         pin_home: bool = False,
+        agent_review: bool = False,
+        agent_followups_left: int = 0,
     ) -> None:
         persona_text = await self._persona_text(state.session_id)
         _cell, say_limit, style_text = self.style_for(state, state.session_id)
         blocked_actions = self._hidden_actions(state)
+        agent_actions_override: set[str] | None = None
+        if agent_review and int(agent_followups_left or 0) <= 0:
+            blocked_actions = {*blocked_actions, agent_ledger.AGENT_TASK_ACTION_ID}
+            agent_actions_override = self._agent_collab_action_ids(blocked_actions)
         # 续说落在哪个会话里：它同时决定"取哪一份聊天窗口"和"当前会话是谁"
         home = outcome.home()
         # 「动作做完交代一句」必须留在动作**发生的地方**：照片发到私聊、那句话却
@@ -6081,6 +6781,7 @@ class TickScheduleSubsystem(EngineComponent):
                 ]
                 if note
             ],
+            agent_actions_override=agent_actions_override,
         )
         # 立刻取走（下面还有 await）：这一轮续说的现场就是刚渲染出来的那一份
         scene_block = str(getattr(self.prompts, "last_runtime_block", "") or "")
@@ -6130,19 +6831,29 @@ class TickScheduleSubsystem(EngineComponent):
             # 这一轮没说出话来：把占住的续说位子放开，下次还能说（阶段C3）
             await self.finish_followup_claim(claim, done=False)
             return
+        review_cap = (
+            max(int(self.world.limits.max_actions_per_message or 3), 4)
+            if agent_review
+            else self.world.limits.max_actions_per_message
+        )
         result = parse_action_payload(
             reply,
             available_actions=self._parseable_action_ids(
                 state.node_id, blocked=blocked_actions
             ),
             valid_nodes=set(self.world.node_map()),
-            max_actions=self.world.limits.max_actions_per_message,
+            max_actions=review_cap,
             max_messages=say_limit,
             json_fields=self.extensions.json_fields(),
         )
         actions, blocked = self._followup_actions(
-            result.actions, depth=depth, after_search=after_search
+            result.actions,
+            depth=depth,
+            after_search=after_search,
+            allow_agent_followup=bool(agent_review and int(agent_followups_left or 0) > 0),
         )
+        if str(getattr(result, "memory", "") or "").strip():
+            self.note_memory_hint(state, result.memory)
         bind_generation_actions(actions, generation_context)
         await self.db.call('kv_set', f'generation-phase:{generation_context.phase_id}', asdict(generation_context))
         # 「她在看什么 / 在玩什么」这类内容：不是工具返回的，是她自己刚说出来的。
@@ -6391,7 +7102,12 @@ class TickScheduleSubsystem(EngineComponent):
         )
 
     def _followup_actions(
-        self, actions: list[Any], *, depth: int, after_search: bool
+        self,
+        actions: list[Any],
+        *,
+        depth: int,
+        after_search: bool,
+        allow_agent_followup: bool = False,
     ) -> tuple[list[Any], list[str]]:
         """续说那一轮能用哪些动作。
 
@@ -6405,7 +7121,11 @@ class TickScheduleSubsystem(EngineComponent):
         kept: list[Any] = []
         blocked: list[str] = []
         for item in actions:
-            definition = self.world.action_map().get(str(getattr(item, "type", "")))
+            atype = str(getattr(item, "type", ""))
+            if atype == agent_ledger.AGENT_TASK_ACTION_ID and not allow_agent_followup:
+                blocked.append(atype)
+                continue
+            definition = self.world.action_map().get(atype)
             is_search = (
                 definition is not None
                 and str(getattr(definition, "tool_flow", "simple")) == "search"
@@ -7910,6 +8630,7 @@ class TickScheduleSubsystem(EngineComponent):
             exclude_action_scenes=False,
             now=self._now(),
         )
+        agent_actions = self._agent_prompt_action_ids(blocked_actions)
         system_prompt = self.prompts.build_autonomous_system_prompt(
             persona_text=persona_text,
             state=state,
@@ -7926,6 +8647,7 @@ class TickScheduleSubsystem(EngineComponent):
             reasoning=True,
             style_block=style_text,
             hidden_actions=blocked_actions,
+            agent_actions=agent_actions,
             session_directory=self.session_directory(state),
             current_session=state.session_id,
             session_labels=self.session_labels(state),
@@ -7974,6 +8696,13 @@ class TickScheduleSubsystem(EngineComponent):
             "白天只是犯困就先小睡一会儿（10~60 分钟，睡多久你自己定），缓过来接着过，"
             "别在白天一睡八小时——那样醒来正好是半夜。\n"
             "计划只写「做什么」；台词不用写，等你真做到这一步的时候再想。\n"
+            + (
+                "如果你注意到最近聊起过值得查证/整理的事、心里有好奇想深挖、想整理一份笔记/文档给主人，或者想盘点一下自己现在能干什么，"
+                "可以直接在 plan 里排 {\"action\":\"agent_task\",\"params\":{\"goal\":\"具体目标\"}} "
+                "或 {\"action\":\"reflect_skills\"}（不要机械照抄上面去窗边发呆的示例，按当下最值得做的事来排）。\n"
+                if agent_actions
+                else ""
+            )
             + self.prompts.AUTONOMOUS_MANNERS
             + "只输出 JSON。"
         )

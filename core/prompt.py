@@ -61,7 +61,6 @@ from .prompt_layers import (
     TaskPromptsLayer,
 )
 from .prompt_layers._base import (
-    AGENT_PLAN_SYSTEM_PROMPT,
     ANSWERED_CHAT_MAX,
     CAPABILITY_INDEX_AGENT_HEADING,
     CAPABILITY_INDEX_HEADING,
@@ -159,14 +158,16 @@ class PromptBuilder:
         #   独立开关回答"这一轮她能不能写 inspect_capability"。
         self.capability_renderer: Callable[..., Any] | None = None
         self.inspect_actions_provider: Callable[[], Any] | None = None
+        self.agent_capabilities_provider: Callable[[], Any] | None = None
 
     def set_capability_providers(
         self,
         *,
         renderer: Callable[..., Any] | None = None,
         inspect_actions: Callable[[], Any] | None = None,
+        agent_capabilities: Callable[[], Any] | None = None,
     ) -> None:
-        """装（或卸掉）A6 的两个注入点；坏值当"没装"，绝不抛。
+        """装（或卸掉）A6 的注入点；坏值当"没装"，绝不抛。
 
         为什么不把索引直接塞进提示词字符串：索引要读宿主工具清单、地点、状态与
         人工锁，这些只有引擎手里有；提示词层只该负责"怎么排版、超预算砍谁"。
@@ -174,6 +175,18 @@ class PromptBuilder:
 
         self.capability_renderer = renderer if callable(renderer) else None
         self.inspect_actions_provider = inspect_actions if callable(inspect_actions) else None
+        self.agent_capabilities_provider = agent_capabilities if callable(agent_capabilities) else None
+
+    def _agent_capabilities_text(self) -> str:
+        """当前实际开启的 Agent 能力摘要（按开关与宿主工具决定，静态缓存友好）。"""
+
+        provider = getattr(self, "agent_capabilities_provider", None)
+        if not callable(provider):
+            return ""
+        try:
+            return str(provider() or "").strip()
+        except Exception:
+            return ""
 
     def _capability_index_text(
         self, state: Any, node: Any, hidden: set[str] | None = None
@@ -533,12 +546,6 @@ class PromptBuilder:
 
     def _inspect_capability_line(self) -> str:
         return layers_for(self).identity_scene._inspect_capability_line()
-
-    def agent_plan_system(self, extra: str='') -> str:
-        return layers_for(self).identity_scene.agent_plan_system(extra)
-
-    def agent_plan_prompt(self, *, goal: str, tools: list[tuple[str, str]], history: list[str], steps_left: int, brief_text: str='') -> str:
-        return layers_for(self).identity_scene.agent_plan_prompt(goal=goal, tools=tools, history=history, steps_left=steps_left, brief_text=brief_text)
 
     def meme_candidates_block(self, candidates: list[dict[str, Any]] | None, *, coverage: Any=None, preview_note: str='') -> str:
         return layers_for(self).identity_scene.meme_candidates_block(candidates, coverage=coverage, preview_note=preview_note)

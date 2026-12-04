@@ -132,6 +132,15 @@ def coerce_files(value: Any) -> dict[str, str] | None:
     return None
 
 
+def is_solis_extension_source(main_text: Any) -> bool:
+    """判断草稿 main.py 是否为 SOLIS v2 WorldExtension 扩展插件（经 solis_ext 总线注册）。"""
+
+    text = str(main_text or "")
+    return ("WorldExtension" in text) and (
+        "solis_ext" in text or "get_solis_ext_bus" in text
+    )
+
+
 def validate(files: Mapping[str, Any], *, tool_name: str = "") -> Report:
     """校验一份草稿：文件清单、必带文件、语法、大小、以及与工具名的对应关系。
 
@@ -196,6 +205,10 @@ def validate(files: Mapping[str, Any], *, tool_name: str = "") -> Report:
         if "@register(" in main_text:
             report.warnings.append(
                 "4.28 会自动发现插件，新插件不用写 @register（写了也能跑，但没必要）"
+            )
+        if is_solis_extension_source(main_text) and "unregister(" not in main_text:
+            report.warnings.append(
+                "检测到 WorldExtension 扩展，建议在 terminate() 里调用 bus.unregister(ext_id)"
             )
 
     schema_text = cleaned.get("_conf_schema.json", "")
@@ -338,6 +351,8 @@ PLUGIN_GUIDE = """\
   里起任务。
 - `metadata.yaml` 里 `version` 是字符串（如 `v1.0.0`），`astrbot_version` 里不要带 `v`
   前缀（写 `>=4.0.0`）。
+- **如果要开发 SOLIS 虚拟世界 v2 扩展插件**（继承 `WorldExtension` 并接入 `solis_ext` 总线、`@action`/`on_tick`/`prompt_block`/`output_fields`）：
+  先用 `vw_official_skill_manage(op="read", name="solis-extension-dev")` 完整阅读开发规范与锁安全红线再动笔；这类扩展由 `solis_ext` 自动挂载，`vw_plugin_draft` 的 `tool_name` 可留空。
 """
 
 

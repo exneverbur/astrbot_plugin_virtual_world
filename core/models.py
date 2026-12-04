@@ -3458,6 +3458,18 @@ class AgentConfig(Permissive):
     tasks_per_hour: int = 3
     """同一个会话每小时最多开几个任务（0 = 不许开）；默认保守。"""
 
+    max_followup_rounds: int = 2
+    """同一条任务链做完审阅后最多连续追派几轮（2 次追派 = 共 3 轮协作；0 = 不追派）。"""
+
+    world_edit_enabled: bool = True
+    """是否允许 Agent 通过受控工具 vw_world_edit 增改删/回滚世界场景与自定义动作，以及操作官方 SKILL.md（每次写前自动备份）。"""
+
+    proactive_tasks_per_day: int = 3
+    """她自己主动过日子时每天最多自主发起几次 agent_task（0 = 不主动开；被动回复与追派不占此额）。"""
+
+    kb_book_ask_cooldown_hours: float = 72.0
+    """读书发现知识库为空时，距离上次提醒主人补书至少间隔多少小时。"""
+
     code_runs_per_task: int = 0
     """一次任务里最多执行几次代码（0 = 不许执行）；风险最高的一档，默认 1。"""
 

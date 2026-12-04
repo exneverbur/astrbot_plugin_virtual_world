@@ -293,6 +293,9 @@ from .ports import (
     SEND_DELIVERED,
     SEND_UNKNOWN,
     SEND_FAILED,
+    AgentRunnerPort,
+    AgentRunResult,
+    AgentStepRecord,
     CardResult,
     SendReceipt,
     ToolCallResult,
@@ -676,6 +679,7 @@ class VirtualWorldEngine:
         logger=None,
         extensions=None,
         agent_status=None,
+        agent_runner: AgentRunnerPort | None = None,
         embedding_runtime=None,
         topic_index_queue=None,
         config_index_queue=None,
@@ -769,6 +773,7 @@ class VirtualWorldEngine:
         # agent 能力开关在插件实例上（main.py），引擎不反向依赖它：
         # 插件侧传一个无参回调进来，返回值原样并入 :meth:`agent_section` 的默认段。
         self.agent_status = agent_status
+        self.agent_runner = agent_runner
         # 阶段B1（WP3）：语义候选召回的注入点。两个都是 None = 关闭，此时
         # :meth:`query_topic_candidates` 的覆盖键、取值与排序与 A 阶段**逐字节相同**
         # （不查向量表、不问宿主、不改一句话）。
@@ -1303,6 +1308,7 @@ class VirtualWorldEngine:
         self.prompts.set_capability_providers(
             renderer=self.capability_index_render,
             inspect_actions=self._inspect_prompt_action_ids,
+            agent_capabilities=self.agent_capability_summary,
         )
         if getattr(self, "consolidator", None) is not None:
             self.consolidator.prompts = self.prompts
@@ -2063,13 +2069,21 @@ class VirtualWorldEngine:
         researched = False
         """这次任务是否已经"查过一次资料"（用户 m30450：失败后只查一次，不无限重试）。"""
         history: list[str] = []
+        cp_init = agent_ledger.checkpoint_of(task)
+        for item in cp_init.get("history") or ():
+            line = str(item or "").strip()
+            if line and line not in history:
+                history.append(line)
+        vw_answer = str(cp_init.get("vw_answer") or "").strip()
+        if vw_answer:
+            history.append(f"刚才问了主世界，回答是：{vw_answer}")
+        brief_init = agent_ledger.brief_from_row(task)
+        prev_sum = str(getattr(brief_init, "previous_summary", "") or cp_init.get("previous_summary") or "").strip()
+        if prev_sum:
+            history.append(f"上一轮成果与进展：{prev_sum[:700]}")
         # 步数预算只算"做成的步"（用户 2026-10-22）：失败 / 被拒 / 超时的步不占额度。
         # 代价是模型可以一直撞同一个失败——所以另有一道与预算无关的尝试次数硬闸，
         # 试满 attempt_limit 次就收尾（文案与"预算用尽"分开，见 agent_ledger.exhaust_task）。
-        attempt_limit = agent_ledger.attempt_limit_for(max_steps)
-        # 计划里排着的后续步：一问一答里写 1~3 步，以前只做 steps[0]、其余静默丢弃；
-        # 现在按顺序做完，做完再重新问（结果都进了 history）。
-        pending: list[dict[str, Any]] = []
         task_id = str(task.get("task_id") or "")
         if max_steps <= 0:
             # 上限是 0 = 一个任务也不许开：明确失败，别"先跑一步再说"
@@ -2082,329 +2096,201 @@ class VirtualWorldEngine:
                     now=self._now(),
                 )
             )
-
-        while True:
-            now = float(self._now())
-            control = self._agent_task_control.get(task_id) or {}
-            if control.get("cancel"):
-                # 用户叫停（用户 m10183）：停在"下一步开始前"，把已经做过的留在账里。
-                self._agent_task_control.pop(task_id, None)
-                return await self._agent_save_task(
-                    agent_ledger.finish_task(
-                        task,
-                        status=agent_ledger.TASK_CANCELLED,
-                        note="你说先别弄了，我停在这儿了（前面做过的都还在）。",
-                        error=agent_ledger.REASON_USER_CANCELLED,
-                        now=now,
-                    )
-                )
-            amend = " ".join(str(control.get("amend") or "").split())
-            if amend:
-                # 改口（用户 m10183）：并进目标，下一步按新要求想，不推翻已经做过的。
-                self._agent_task_control.pop(task_id, None)
-                goal = f"{goal}；另外：{amend}"[:400]
-                history.append(f"（用户改了口：{amend[:120]}——之后按这个来）")
-                outcome.notes.append(f"她改了要求：{amend[:40]}")
-                # 要求变了，按旧要求排好的后续步不再算数。
-                pending.clear()
-            if self._take_cancel(state) or getattr(outcome, "cancelled", False):
-                return await self._agent_save_task(
-                    agent_ledger.cancel_task(
-                        task, reason=agent_ledger.REASON_CANCELLED, now=now
-                    )
-                )
-            if total_seconds and (now - started) >= total_seconds:
-                return await self._agent_save_task(
-                    agent_ledger.finish_task(
-                        task,
-                        status=agent_ledger.TASK_FAILED,
-                        note=f"这件事花的时间超过上限了（{total_seconds:.0f} 秒），先收手。",
-                        error="time_budget",
-                        now=now,
-                    )
-                )
-            done_steps = len(agent_ledger.ok_steps(task))
-            attempts = len(agent_ledger.steps_of(task))
-            if done_steps >= max_steps or (attempt_limit and attempts >= attempt_limit):
-                # 两种"到头了"，交给账本分别收尾：做成 max_steps 步 = 预算用尽
-                # （``budget_exhausted``，不是失败也不是成功）；试满 attempt_limit 次
-                # = 尝试超限（``failed``，防死循环那道闸）。
-                return await self._agent_save_task(
-                    agent_ledger.exhaust_task(
-                        task,
-                        now=now,
-                        max_steps=max_steps,
-                        attempt_limit=attempt_limit,
-                        pending=pending,
-                    )
-                )
-
-            # 计划里排着的后续步：按顺序接着做，不重新问模型（省一次调用，也保住
-            # "先查再写"这种顺序）。只有这一轮真问了模型时才往下排新的。
-            queued_step = bool(pending)
-            asked = True
-            plan: dict[str, Any] = {"steps": []}
-            if queued_step:
-                plan["steps"] = [pending.pop(0)]
-            else:
-                asked, plan = await self._agent_ask_plan(
-                    state,
-                    goal=goal,
-                    allowed=allowed,
-                    history=history,
-                    steps_left=max_steps - done_steps,
-                    timeout=call_timeout,
-                )
-            if not asked:
-                return await self._agent_save_task(
-                    agent_ledger.finish_task(
-                        task,
-                        status=agent_ledger.TASK_FAILED,
-                        note="想下一步的时候超时或被取消了，这件事先停下。",
-                        error="timeout",
-                        now=self._now(),
-                    )
-                )
-            # P1-2：认不出的步骤类型 → **整份停下**，原因写清楚（不许当成功、不许跳过）
-            if plan.get("stop") and plan.get("stop_reason") == agent_ledger.REASON_UNKNOWN_STEP:
-                unknown = str(plan.get("unknown_type") or "")
-                return await self._agent_save_task(
-                    agent_ledger.finish_task(
-                        task,
-                        status=agent_ledger.TASK_FAILED,
-                        note=(
-                            f"她写了一种没人认识的下一步（{unknown or '没写类型'}），"
-                            "这件事先停下，免得把意思猜错。"
-                        ),
-                        error=agent_ledger.REASON_UNKNOWN_STEP,
-                        now=self._now(),
-                    )
-                )
-            # P1-2：她要先问 VW 一句 → 记账并停下（P1-3 接成真正的等待与恢复）
-            ask = dict(plan.get("ask") or {})
-            if ask.get("question"):
-                # P1-3：缺信息 → **等待**，不是失败。检查点记下"已做到哪一步"，
-                # 恢复时不重放已完成的步骤；等待时长不计入 active_elapsed。
-                question = str(ask.get("question"))
-                task = agent_ledger.wait_vw(
+        if self.agent_runner is None:
+            return await self._agent_save_task(
+                agent_ledger.finish_task(
                     task,
-                    question=question,
+                    status=agent_ledger.TASK_FAILED,
+                    note="未装配官方 Agent 执行器（agent_runner），无法执行后台任务。",
+                    error="no_agent_runner",
                     now=self._now(),
-                    ttl_seconds=self._agent_wait_ttl(),
-                    checkpoint={
-                        "done_steps": int(len(task.get("steps") or [])),
-                        "history": list(history)[-6:],
-                        "goal": goal,
-                    },
-                    kind=str(ask.get("kind") or "info"),
-                    needed_for=str(ask.get("needed_for") or ""),
                 )
-                await self._agent_save_task(task)
-                outcome.notes.append(f"她想先问一句：{question}")
-                return task
-            if plan.get("done"):
-                note = str(plan.get("note") or "").strip() or "她自己说做完了。"
-                # P3-2：做成了就顺手提炼一条候选经验（纯代码、不调模型、失败只记日志）
-                _finished = agent_ledger.finish_task(task, note=note, now=self._now())
-                _saved = await self._agent_save_task(_finished)
-                try:
-                    await self.mine_task_experience(_saved)
-                except Exception as exc:
-                    self._log("debug", f"经验提炼失败（不影响任务）：{exc}")
-                return _saved
-
-                return await self._agent_save_task(
-                    agent_ledger.finish_task(task, note=note, now=self._now())
-                )
-            steps = list(plan.get("steps") or [])
-            if not steps:
-                return await self._agent_save_task(
-                    agent_ledger.finish_task(
-                        task,
-                        status=agent_ledger.TASK_FAILED,
-                        note="她没给出能做的下一步（模型没写出工具名），这件事先停下。",
-                        error="no_step",
-                        now=self._now(),
-                    )
-                )
-            step = steps[0]
-            # 计划里剩下的步排进队列，这一轮做完接着做（以前只取 steps[0]，其余
-            # 静默丢弃）。排进来的步不再重新问模型，所以它们的参数是按"做完上一步
-            # 之前"的认知填的：万一没做成，只清队列、让下一轮重新想（见下面的失败
-            # 分支），不把整件事判死。
-            pending.extend(steps[1:])
-            if len(steps) > 1:
-                history.append(
-                    f"（这一轮的打算还有 {len(steps) - 1} 步："
-                    f"{'、'.join(str(item.get('tool') or '') for item in steps[1:])}；按顺序接着做）"
-                )
-            tool = str(step.get("tool") or "")
-            # 档位先按名字猜；猜不出来的看策略表里给它定的那一档——插件自带的
-            # `vw_plugin_draft` 这类名字宿主里没有、前缀也认不出，但它们确实被
-            # `internal_tools()` 放行了。2026-10-19 真机 S9a：只按名字猜，她第一次
-            # 真调工坊工具就被判成"不在允许清单里"，任务当场失败。
-            tier = agent_policy.tool_tier(tool) or str(allowed.get(tool) or "")
-            now = float(self._now())
-            task = agent_ledger.start_step(
-                task, tool=tool, action=str(step.get("why") or ""), now=now
             )
-            await self._agent_save_task(task)
-            if not tier or tool not in allowed:
-                # 工具不在允许清单里：**记一步失败**再收尾，别静默跳过（静默跳过等于
-                # 让她以为那一步做了）。这一条也是"认不出来的一律不许"的落点。
-                envelope = self._agent_synthetic_envelope(
-                    task_id=task_id,
-                    action=agent_ledger.AGENT_TASK_ACTION_ID,
-                    status=ToolStatus.FAILED,
-                    summary=f"这个工具现在不能用：{tool}（不在允许清单里）。",
-                    target=str(state.session_id or ""),
-                )
-                task = agent_ledger.finish_step(task, envelope, now=now)
-                await self._agent_save_task(task)
-                await self._record_tool_result(
-                    state, envelope, tool=tool, params=dict(step.get("params") or {})
-                )
-                history.append(f"{tool or '（没写工具名）'}：被拒（不在允许清单里）")
-                return await self._agent_save_task(
-                    agent_ledger.finish_task(
-                        task,
-                        status=agent_ledger.TASK_FAILED,
-                        note=f"她写了一个现在不能用的工具（{tool}），这件事先停下。",
-                        error="tool_not_allowed",
-                        now=self._now(),
-                    )
-                )
-            if tier == agent_policy.TIER_CODE:
-                if code_limit and code_runs >= code_limit:
-                    # 只拒这一步（用户 m08448：上限把整件事砍掉太狠了）
-                    envelope = self._agent_synthetic_envelope(
-                        task_id=task_id,
-                        action=agent_ledger.AGENT_TASK_ACTION_ID,
-                        status=ToolStatus.FAILED,
-                        summary=(
-                            f"这一步没跑：这次任务的代码执行次数用完了（上限 {code_limit} 次）。"
-                            "换别的办法，或者问主人要不要放宽。"
-                        ),
-                        target=str(state.session_id or ""),
-                    )
-                    task = agent_ledger.finish_step(task, envelope, now=now)
-                    await self._agent_save_task(task)
-                    await self._record_tool_result(
-                        state, envelope, tool=tool, params=dict(step.get("params") or {})
-                    )
-                    if outcome is not None:
-                        outcome.notes.append(
-                            f"代码执行次数用完了（上限 {code_limit} 次），这一步没做。"
-                        )
-                    # 计划里后面排着的步是按"上一步做成了"填的参数，这一步没跑成，
-                    # 队列作废，让下一轮重新想。
-                    pending.clear()
-                    continue
-                code_runs += 1
 
-            envelope, call = await self._agent_run_step(
-                state,
-                outcome,
+        briefs = getattr(self, "_active_briefs", None) or {}
+        brief = briefs.get(task_id) if task_id else None
+        if brief is None:
+            brief = getattr(self, "_active_brief", None)
+        goal_text = str(getattr(brief, "goal", "") or goal or "").strip()
+
+        sys_parts: list[str] = [
+            "你是正在替虚拟世界角色「Solis」干实事的后台执行 Agent。",
+            "务必先用工具查实或执行，再按真实工具回执作答；绝不编造文件、数字、书名、网址或工具结果。",
+            "如果需要给用户写入并交付任务产物文件，优先使用 vw_write_artifact 与 vw_send_artifact；若宿主电脑沙盒工具（如 astrbot_file_write_tool / astrbot_upload_file）也已开放，可按需操作宿主工作区文件。",
+            "如果需要新增、修改、删除或回滚世界场景/路径/动作，先用 vw_world_inspect 看清现有 id，再用 vw_world_edit 写入或回滚（写前会自动备份并热加载）。",
+            "如果需要查看、创建、修改、启用/停用或删除 AstrBot 官方技能（SKILL.md），使用 vw_official_skill_manage；如需增改插件草稿，可先用 vw_plugin_read 查看已有源码，再用 vw_plugin_draft 写/改并校验。",
+        ]
+        forge_guide = ""
+        try:
+            forge_guide = str(self.plugin_forge_guide(goal=goal_text) or "").strip()
+        except Exception:
+            forge_guide = ""
+        if forge_guide:
+            sys_parts.append(forge_guide)
+        try:
+            sk = await self.skills_prompt_block(goal_text, session_id=state.session_id, path="task")
+            if sk:
+                sys_parts.append(sk.strip())
+        except Exception:
+            pass
+        try:
+            exp = await self.knowledge_prompt_block(state.session_id, limit=3)
+            if exp:
+                sys_parts.append(exp.strip())
+        except Exception:
+            pass
+        system_prompt = "\n\n".join(part for part in sys_parts if part)
+
+        prompt_lines: list[str] = []
+        if brief is not None and hasattr(brief, "render"):
+            prompt_lines.append(str(brief.render() or "").strip())
+        else:
+            prompt_lines.append(f"【任务目标】\n{goal_text}")
+        if history:
+            prompt_lines.append("【已知前提与上一轮进度】\n" + "\n".join(f"- {h}" for h in history[-8:]))
+        prompt_lines.append("请使用允许的工具完成上述任务，完成后用简洁清晰的中文汇报结果（列出生成的产物名或改动摘要）。")
+        runner_prompt = "\n\n".join(p for p in prompt_lines if p)
+
+        def _wrap_envelope(fn: Any):
+            async def _handler(params: Mapping[str, Any] | None = None) -> tuple[bool, str]:
+                envelope = await fn(state, task_id=task_id, params=dict(params or {}))
+                ok_flag = bool(getattr(envelope, "ok", False))
+                body = str(
+                    (getattr(envelope, "content", "") or getattr(envelope, "summary", "") or "")
+                    if ok_flag
+                    else (getattr(envelope, "summary", "") or "执行未成功")
+                )
+                return ok_flag, body
+
+            return _handler
+
+        async def _wrap_artifact_write(tool_name: str, params: Mapping[str, Any] | None = None) -> tuple[bool, str]:
+            envelope = await self._agent_write_artifact(
+                state, task_id=task_id, tool=tool_name, params=dict(params or {})
+            )
+            ok_flag = bool(getattr(envelope, "ok", False))
+            body = str(getattr(envelope, "content", "") or getattr(envelope, "summary", "") or "")
+            return ok_flag, body
+
+        async def _wrap_artifact_send(tool_name: str, params: Mapping[str, Any] | None = None) -> tuple[bool, str]:
+            envelope = await self._agent_send_artifact(
+                state, task_id=task_id, tool=tool_name, params=dict(params or {})
+            )
+            ok_flag = bool(getattr(envelope, "ok", False))
+            body = str(getattr(envelope, "content", "") or getattr(envelope, "summary", "") or "")
+            return ok_flag, body
+
+        internal_handlers: dict[str, Any] = {}
+        env_map = {
+            agent_policy.HISTORY_LOOKUP_TOOL: self._agent_history_lookup,
+            agent_policy.EXPERIENCE_LOOKUP_TOOL: self._agent_experience_lookup,
+            agent_policy.WORLD_INSPECT_TOOL: self._agent_world_inspect,
+            agent_policy.WORLD_EDIT_TOOL: self._agent_world_edit,
+            agent_policy.PLUGIN_READ_TOOL: self._agent_plugin_read,
+            agent_policy.PLUGIN_DRAFT_TOOL: self._agent_plugin_draft,
+            agent_policy.PLUGIN_INSTALL_TOOL: self._agent_plugin_install,
+            agent_policy.OFFICIAL_SKILL_MANAGE_TOOL: self._agent_official_skill_manage,
+        }
+        for tname, fn in env_map.items():
+            if tname in allowed:
+                internal_handlers[tname] = _wrap_envelope(fn)
+        if any(tier == agent_policy.TIER_ARTIFACT for tier in allowed.values()):
+            for wtool in (
+                agent_policy.ARTIFACT_WRITE_TOOL,
+                "astrbot_file_write_tool",
+                "astrbot_file_edit_tool",
+            ):
+                if wtool in allowed:
+                    async def _art_w(params: Mapping[str, Any] | None = None, _w: str = wtool) -> tuple[bool, str]:
+                        return await _wrap_artifact_write(_w, params)
+
+                    internal_handlers[wtool] = _art_w
+        if any(tier == agent_policy.TIER_SEND for tier in allowed.values()):
+            for stool in (agent_policy.ARTIFACT_SEND_TOOL, "astrbot_upload_file"):
+                if stool in allowed:
+                    async def _art_s(params: Mapping[str, Any] | None = None, _s: str = stool) -> tuple[bool, str]:
+                        return await _wrap_artifact_send(_s, params)
+
+                    internal_handlers[stool] = _art_s
+
+        run_res: AgentRunResult = await self.agent_runner.run_task(
+            session_id=str(state.session_id or ""),
+            task_id=task_id,
+            goal=goal_text,
+            prompt=runner_prompt,
+            system_prompt=system_prompt,
+            allowed_tools=dict(allowed or {}),
+            internal_handlers=internal_handlers,
+            max_steps=max_steps,
+            call_timeout=call_timeout,
+            total_seconds=total_seconds,
+        )
+
+        for rec in list(getattr(run_res, "steps", None) or ()):
+            tname = str(getattr(rec, "tool", "") or "").strip()
+            if not tname:
+                continue
+            s_at = float(getattr(rec, "started_at", 0.0) or self._now())
+            f_at = float(getattr(rec, "finished_at", 0.0) or self._now())
+            ok_step = bool(getattr(rec, "ok", False))
+            summary_step = str(getattr(rec, "summary", "") or ("已执行" if ok_step else "执行失败"))
+            task = agent_ledger.start_step(task, tool=tname, action="官方执行器工具调用", now=s_at)
+            envelope = self._agent_synthetic_envelope(
                 task_id=task_id,
-                tool=tool,
-                tier=tier,
-                params=dict(step.get("params") or {}),
-                timeout=call_timeout,
+                action=agent_ledger.AGENT_TASK_ACTION_ID,
+                status=ToolStatus.OK if ok_step else ToolStatus.FAILED,
+                summary=summary_step[:200],
+                target=str(state.session_id or ""),
             )
-            finished_at = float(self._now())
-            if envelope is None:
-                # 等不动了（超时 / 被打断）：这一步记成失败，整件事按取消/超时收尾
-                cancelled = bool(self._take_cancel(state) or getattr(outcome, "cancelled", False))
-                envelope = self._agent_synthetic_envelope(
-                    task_id=task_id,
-                    action=agent_ledger.AGENT_TASK_ACTION_ID,
-                    status=ToolStatus.FAILED,
-                    summary="这一步没等完就停下了（超时或被打断）。",
-                    target=str(state.session_id or ""),
+            task = agent_ledger.finish_step(task, envelope, now=f_at)
+            await self._record_tool_result(
+                state, envelope, tool=tname, params=dict(getattr(rec, "params", None) or {})
+            )
+        await self._agent_save_task(task)
+
+        stamp = float(self._now())
+        if getattr(run_res, "cancelled", False) or self._take_cancel(state) or getattr(outcome, "cancelled", False):
+            self._agent_task_control.pop(task_id, None)
+            return await self._agent_save_task(
+                agent_ledger.finish_task(
+                    task,
+                    status=agent_ledger.TASK_CANCELLED,
+                    note="你说先别弄了，我停在这儿了（前面做过的都还在）。",
+                    error=agent_ledger.REASON_USER_CANCELLED,
+                    now=stamp,
                 )
-                task = agent_ledger.finish_step(task, envelope, now=finished_at)
-                await self._agent_save_task(task)
-                await self._record_tool_result(
-                    state, envelope, tool=tool, params=dict(step.get("params") or {})
+            )
+        if not getattr(run_res, "used_official_runner", True):
+            err = str(getattr(run_res, "error", "") or "runner_unavailable")
+            return await self._agent_save_task(
+                agent_ledger.finish_task(
+                    task,
+                    status=agent_ledger.TASK_FAILED,
+                    note=f"官方 Agent 执行器不可用（{err}），这件事先停下。",
+                    error=err,
+                    now=stamp,
                 )
-                if cancelled:
-                    return await self._agent_save_task(
-                        agent_ledger.cancel_task(
-                            task, reason=agent_ledger.REASON_CANCELLED, now=finished_at
-                        )
-                    )
-                return await self._agent_save_task(
-                    agent_ledger.finish_task(
-                        task,
-                        status=agent_ledger.TASK_FAILED,
-                        note=f"「{tool}」等太久了（超过 {call_timeout:.0f} 秒），这件事先停下。",
-                        error="timeout",
-                        now=finished_at,
-                    )
-                )
-            if call is None:
-                # 生成文件 / 发送文件这两档是**插件自己做的**（没经过 `_call_tool`），
-                # 回执在这里补：每一步都要有一条 `tool_receipt`，不能因为"没走宿主
-                # 工具"就少一条证据。
-                await self._record_tool_result(
-                    state, envelope, tool=tool, params=dict(step.get("params") or {})
-                )
-            task = agent_ledger.finish_step(task, envelope, now=finished_at)
-            await self._agent_save_task(task)
-            summary = str(getattr(envelope, "summary", "") or "").strip()
-            history.append(f"{tool}：{summary or '没有结果'}")
-            if not bool(getattr(envelope, "ok", False)):
-                if queued_step:
-                    # 这是上一轮计划里排着的步：参数可能已经过期（例如装草稿要的
-                    # slug 得等上一步的收据）。失败只清队列、记一笔，让下一轮按
-                    # 最新结果重新想——不把整件事判死，也不当成成功。
-                    pending.clear()
-                    history.append(
-                        f"（计划里排着的那一步没做成：{summary or '没有结果'}；"
-                        "后面排着的不做了，重新想）"
-                    )
-                    if outcome is not None:
-                        outcome.notes.append(f"「{tool}」没做成，换一步再试。")
-                    continue
-                # 用户 m30450 第 7 条：办不成时先让她自己查一次资料再试。
-                # 只在"手上真有查资料的工具、还没查过、开关开着"时做一次——
-                # 不是无脑重试：重试同一个错参数只会烧掉两倍的调用。
-                research = [
-                    name
-                    for name, tier in (allowed or {}).items()
-                    if tier == agent_policy.TIER_READ and agent_policy.is_research_tool(name)
-                ]
-                if research and not researched and self._agent_research_enabled():
-                    researched = True
-                    # 这一步没做成，计划里后面排着的参数也就过期了：查完资料重新想。
-                    pending.clear()
-                    hint = f"{tool}：{summary or '没做成'}"
-                    history.append(
-                        f"{hint}（先别照原样再来一遍：用 {research[0]} 查一下"
-                        "这件事该怎么做 / 正确的参数是什么，再决定下一步）"
-                    )
-                    outcome.notes.append(
-                        f"「{tool}」没做成，她先去查资料再试：{research[0]}"
-                    )
-                    try:
-                        await self._log_event(
-                            state,
-                            "agent_research",
-                            {"tool": tool, "via": research[0], "why": summary[:120]},
-                            target=state.session_id,
-                        )
-                    except Exception as exc:
-                        self._log("debug", f"这次查资料没记上账：{exc}")
-                    continue
-                return await self._agent_save_task(
-                    agent_ledger.finish_task(
-                        task,
-                        status=agent_ledger.TASK_FAILED,
-                        note=f"「{tool}」没做成：{summary or '没有结果'}，这件事先停下。",
-                        error=agent_ledger.REASON_TOOL_FAILED,
-                        now=self._now(),
-                    )
-                )
+            )
+        if getattr(run_res, "ok", False):
+            note = " ".join(str(getattr(run_res, "final_text", "") or "").split())[:600] or "已通过官方 Agent 完成任务。"
+            _finished = agent_ledger.finish_task(task, note=note, now=stamp)
+            _saved = await self._agent_save_task(_finished)
+            try:
+                await self.mine_task_experience(_saved)
+            except Exception as exc:
+                self._log("debug", f"经验提炼失败（不影响任务）：{exc}")
+            return _saved
+        err = str(getattr(run_res, "error", "") or "runner_failed")
+        fail_note = " ".join(str(getattr(run_res, "final_text", "") or err).split())[:300]
+        return await self._agent_save_task(
+            agent_ledger.finish_task(
+                task,
+                status=agent_ledger.TASK_FAILED,
+                note=f"执行未完成：{fail_note}",
+                error=err,
+                now=stamp,
+            )
+        )
 
     WRITE_NOTICE_THROTTLE_SECONDS = 30.0 * 60.0
 
@@ -4675,6 +4561,12 @@ class VirtualWorldEngine:
     async def skills_prompt_block(self, situation: str='', *, session_id: str='', path: str='reply', log: bool=True, state: Any=None) -> str:
         return await subsystems_for(self).tick_schedule.skills_prompt_block(situation, session_id=session_id, path=path, log=log, state=state)
 
+    async def learned_skills_prompt_block(self, situation: str='', *, session_id: str='', path: str='reply', log: bool=True) -> str:
+        return await subsystems_for(self).tick_schedule.learned_skills_prompt_block(situation, session_id=session_id, path=path, log=log)
+
+    def astrbot_native_skills_summary(self) -> list[dict[str, str]]:
+        return subsystems_for(self).tick_schedule.astrbot_native_skills_summary()
+
     def _skill_situation(self, state: Any, *, limit: int=90) -> str:
         return subsystems_for(self).tick_schedule._skill_situation(state, limit=limit)
 
@@ -4720,6 +4612,9 @@ class VirtualWorldEngine:
 
     def plugin_forge_auto_install(self) -> bool:
         return subsystems_for(self).tick_schedule.plugin_forge_auto_install()
+
+    def world_edit_enabled(self) -> bool:
+        return subsystems_for(self).tick_schedule.world_edit_enabled()
 
     def owner_approval_enabled(self) -> bool:
         return subsystems_for(self).tick_schedule.owner_approval_enabled()
@@ -4833,6 +4728,24 @@ class VirtualWorldEngine:
 
     def add_action_to_world(self, spec: Mapping[str, Any]) -> dict[str, Any]:
         return subsystems_for(self).tick_schedule.add_action_to_world(spec)
+
+    def inspect_world_content(self, *, scope: str = "all") -> dict[str, Any]:
+        return subsystems_for(self).tick_schedule.inspect_world_content(scope=scope)
+
+    def edit_world_content(self, op: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return subsystems_for(self).tick_schedule.edit_world_content(op, payload)
+
+    def manage_official_skills(self, op: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return subsystems_for(self).tick_schedule.manage_official_skills(op, payload)
+
+    async def sync_managed_official_skills_on_start(self) -> dict[str, Any]:
+        return await subsystems_for(self).tick_schedule.sync_managed_official_skills_on_start()
+
+    def teardown_managed_official_skills(self) -> dict[str, Any]:
+        return subsystems_for(self).tick_schedule.teardown_managed_official_skills()
+
+    def read_plugin_draft_files(self, slug: str = "", filename: str = "") -> dict[str, Any]:
+        return subsystems_for(self).tick_schedule.read_plugin_draft_files(slug=slug, filename=filename)
 
     def plugin_forge_section(self) -> dict[str, Any]:
         return subsystems_for(self).tick_schedule.plugin_forge_section()
@@ -4974,8 +4887,8 @@ class VirtualWorldEngine:
     async def _report_trouble(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, *, what: str, detail: str) -> None:
         return await subsystems_for(self).tick_schedule._report_trouble(state, node, outcome, what=what, detail=detail)
 
-    async def _llm_followup(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, hint: str, tool_result: str, image_urls: list[str] | None=None, *, depth: int=1, after_search: bool=False, definition: Any=None, claim: ShareClaim | None=None, source_id: str='', revision: int=0, execution_id: str='', pin_home: bool=False) -> None:
-        return await subsystems_for(self).tick_schedule._llm_followup(state, node, outcome, hint, tool_result, image_urls, depth=depth, after_search=after_search, definition=definition, claim=claim, source_id=source_id, revision=revision, execution_id=execution_id, pin_home=pin_home)
+    async def _llm_followup(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, hint: str, tool_result: str, image_urls: list[str] | None=None, *, depth: int=1, after_search: bool=False, definition: Any=None, claim: ShareClaim | None=None, source_id: str='', revision: int=0, execution_id: str='', pin_home: bool=False, agent_review: bool=False, agent_followups_left: int=0) -> None:
+        return await subsystems_for(self).tick_schedule._llm_followup(state, node, outcome, hint, tool_result, image_urls, depth=depth, after_search=after_search, definition=definition, claim=claim, source_id=source_id, revision=revision, execution_id=execution_id, pin_home=pin_home, agent_review=agent_review, agent_followups_left=agent_followups_left)
 
     def _note_action_state_slot(self, state: WorldState, definition: Any, said: list[str]) -> bool:
         return subsystems_for(self).tick_schedule._note_action_state_slot(state, definition, said)
@@ -5001,8 +4914,8 @@ class VirtualWorldEngine:
     async def _advance_serial_action(self, state: WorldState, definition: Any, action: dict[str, Any], outcome: TickOutcome | None=None) -> None:
         return await subsystems_for(self).tick_schedule._advance_serial_action(state, definition, action, outcome)
 
-    def _followup_actions(self, actions: list[Any], *, depth: int, after_search: bool) -> tuple[list[Any], list[str]]:
-        return subsystems_for(self).tick_schedule._followup_actions(actions, depth=depth, after_search=after_search)
+    def _followup_actions(self, actions: list[Any], *, depth: int, after_search: bool, allow_agent_followup: bool=False) -> tuple[list[Any], list[str]]:
+        return subsystems_for(self).tick_schedule._followup_actions(actions, depth=depth, after_search=after_search, allow_agent_followup=allow_agent_followup)
 
     async def _tick_plan(self, state: WorldState, node: NodeDef | None, outcome: TickOutcome, *, depth: int, allow_drowsy: bool=False) -> None:
         return await subsystems_for(self).tick_schedule._tick_plan(state, node, outcome, depth=depth, allow_drowsy=allow_drowsy)
@@ -5401,6 +5314,12 @@ class VirtualWorldEngine:
 
     def _agent_prompt_action_ids(self, blocked: set[str] | None=None) -> set[str]:
         return subsystems_for(self).action_agent._agent_prompt_action_ids(blocked)
+
+    def _agent_collab_action_ids(self, blocked: set[str] | None=None) -> set[str]:
+        return subsystems_for(self).action_agent._agent_collab_action_ids(blocked)
+
+    def agent_capability_summary(self) -> str:
+        return subsystems_for(self).action_agent.agent_capability_summary()
 
     def _switch_is_on(self, value: Any) -> bool:
         return subsystems_for(self).action_agent._switch_is_on(value)
@@ -6135,9 +6054,6 @@ class VirtualWorldEngine:
     def _agent_tool_lines(self, allowed: Mapping[str, str]) -> list[tuple[str, str]]:
         return subsystems_for(self).action_agent._agent_tool_lines(allowed)
 
-    async def _agent_ask_plan(self, state: WorldState, *, goal: str, allowed: Mapping[str, str], history: list[str], steps_left: int, timeout: float) -> tuple[bool, dict[str, Any]]:
-        return await subsystems_for(self).action_agent._agent_ask_plan(state, goal=goal, allowed=allowed, history=history, steps_left=steps_left, timeout=timeout)
-
     async def _run_inspect_capability(self, state: WorldState, outcome: TickOutcome, action: PlannedAction, *, depth: int=0) -> None:
         return await subsystems_for(self).action_agent._run_inspect_capability(state, outcome, action, depth=depth)
 
@@ -6150,8 +6066,20 @@ class VirtualWorldEngine:
     def _brief_experiences(self, params: Mapping[str, Any]) -> list[str]:
         return subsystems_for(self).action_agent._brief_experiences(params)
 
-    async def _run_agent_task(self, state: WorldState, outcome: TickOutcome, action: PlannedAction) -> None:
-        return await subsystems_for(self).action_agent._run_agent_task(state, outcome, action)
+    async def _run_agent_task(self, state: WorldState, outcome: TickOutcome, action: PlannedAction, *, depth: int | None=None, autonomous: bool | None=None) -> None:
+        return await subsystems_for(self).action_agent._run_agent_task(state, outcome, action, depth=depth, autonomous=autonomous)
+
+    async def _run_send_artifact(self, state: WorldState, outcome: TickOutcome, action: PlannedAction) -> None:
+        return await subsystems_for(self).action_agent._run_send_artifact(state, outcome, action)
+
+    async def _run_save_note(self, state: WorldState, outcome: TickOutcome, action: PlannedAction) -> None:
+        return await subsystems_for(self).action_agent._run_save_note(state, outcome, action)
+
+    async def _run_save_skill(self, state: WorldState, outcome: TickOutcome, action: PlannedAction) -> None:
+        return await subsystems_for(self).action_agent._run_save_skill(state, outcome, action)
+
+    async def _run_reflect_skills(self, state: WorldState, outcome: TickOutcome, action: PlannedAction, *, depth: int=0) -> None:
+        return await subsystems_for(self).action_agent._run_reflect_skills(state, outcome, action, depth=depth)
 
     def _agent_wait_ttl(self) -> float:
         return subsystems_for(self).action_agent._agent_wait_ttl()
@@ -6180,9 +6108,6 @@ class VirtualWorldEngine:
     async def owner_decide(self, task_id: str, *, approve: bool, answer: str='', now: float=0.0) -> dict[str, Any]:
         return await subsystems_for(self).action_agent.owner_decide(task_id, approve=approve, answer=answer, now=now)
 
-    async def _agent_run_step(self, state: WorldState, outcome: TickOutcome, *, task_id: str, tool: str, tier: str, params: dict[str, Any], timeout: float) -> tuple[ToolResult | None, ToolCallResult | None]:
-        return await subsystems_for(self).action_agent._agent_run_step(state, outcome, task_id=task_id, tool=tool, tier=tier, params=params, timeout=timeout)
-
     def _plugin_tool_result(self, state: WorldState, *, task_id: str, tool: str, ok: bool, text: str, started: float, budget_free: bool=False) -> ToolResult:
         return subsystems_for(self).action_agent._plugin_tool_result(state, task_id=task_id, tool=tool, ok=ok, text=text, started=started, budget_free=budget_free)
 
@@ -6200,6 +6125,18 @@ class VirtualWorldEngine:
 
     async def _agent_experience_lookup(self, state: WorldState, *, task_id: str, params: Mapping[str, Any] | None) -> ToolResult:
         return await subsystems_for(self).action_agent._agent_experience_lookup(state, task_id=task_id, params=params)
+
+    async def _agent_world_inspect(self, state: WorldState, *, task_id: str, params: Mapping[str, Any] | None) -> ToolResult:
+        return await subsystems_for(self).action_agent._agent_world_inspect(state, task_id=task_id, params=params)
+
+    async def _agent_world_edit(self, state: WorldState, *, task_id: str, params: Mapping[str, Any] | None) -> ToolResult:
+        return await subsystems_for(self).action_agent._agent_world_edit(state, task_id=task_id, params=params)
+
+    async def _agent_plugin_read(self, state: WorldState, *, task_id: str, params: Mapping[str, Any] | None) -> ToolResult:
+        return await subsystems_for(self).action_agent._agent_plugin_read(state, task_id=task_id, params=params)
+
+    async def _agent_official_skill_manage(self, state: WorldState, *, task_id: str, params: Mapping[str, Any] | None) -> ToolResult:
+        return await subsystems_for(self).action_agent._agent_official_skill_manage(state, task_id=task_id, params=params)
 
     def _moment_text(self, moment: float) -> str:
         return subsystems_for(self).action_agent._moment_text(moment)
@@ -6222,8 +6159,8 @@ class VirtualWorldEngine:
     async def _agent_receipt(self, state: WorldState, outcome: TickOutcome, *, task_id: str, ok: bool, summary: str, params: dict[str, Any], started: float) -> None:
         return await subsystems_for(self).action_agent._agent_receipt(state, outcome, task_id=task_id, ok=ok, summary=summary, params=params, started=started)
 
-    async def _agent_tell_result(self, state: WorldState, outcome: TickOutcome, *, ok: bool, summary: str, started: float=0.0) -> None:
-        return await subsystems_for(self).action_agent._agent_tell_result(state, outcome, ok=ok, summary=summary, started=started)
+    async def _agent_tell_result(self, state: WorldState, outcome: TickOutcome, *, ok: bool, summary: str, started: float=0.0, task: dict[str, Any] | None=None, chain_round: int=1, max_rounds: int=3, depth: int=0) -> None:
+        return await subsystems_for(self).action_agent._agent_tell_result(state, outcome, ok=ok, summary=summary, started=started, task=task, chain_round=chain_round, max_rounds=max_rounds, depth=depth)
 
     def agent_section(self) -> dict[str, Any]:
         return subsystems_for(self).action_agent.agent_section()

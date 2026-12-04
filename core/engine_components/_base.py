@@ -1165,6 +1165,11 @@ class TickOutcome:
     requires_generation_bindings: bool = False
     trusted_delivery: bool = False
     recall_quirks: dict[int, dict[str, Any]] = field(default_factory=dict)
+    agent_chain_root_id: str = ""
+    agent_chain_round: int = 0
+    agent_last_task_id: str = ""
+    agent_review_active: bool = False
+    agent_followups_left: int = 0
 
     image_media: dict[str, str] = field(default_factory=dict)
     """图片地址 → 本机资产库的 media id（阶段 B3）。

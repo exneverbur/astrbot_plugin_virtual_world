@@ -517,6 +517,14 @@ class AgentGrowthController(BaseController):
             stored = await self.db.call("list_vw_skills", limit=100)
         except Exception:
             stored = []
+        usage_map = {
+            str(r.get("skill_id") or ""): (int(r.get("use_count") or 0), float(r.get("last_used_at") or 0.0))
+            for r in (stored or ())
+            if str(r.get("skill_id") or "")
+        }
+        for item in rows:
+            if item.get("skill_id") in usage_map:
+                item["use_count"], item["last_used_at"] = usage_map[item["skill_id"]]
         for row in stored or []:
             skill = skill_policy.from_row(row)
             if skill is None or skill.skill_id in builtin_ids:
@@ -585,6 +593,9 @@ class AgentGrowthController(BaseController):
     async def api_skill_files(self):
         """内置流程的文件列表：``[{file, title, steps, text}]``（用户 m12067）。"""
 
+        guard = self._guard()
+        if guard is not None:
+            return guard
         files = []
         for item in self.engine.skill_file_items():
             name = str(item.get("file") or "")
@@ -596,11 +607,16 @@ class AgentGrowthController(BaseController):
                     )
                 except OSError:
                     body = ""
+            raw_steps = list(item.get("steps") or ())
+            steps_json = [
+                step.as_dict() if hasattr(step, "as_dict") else step
+                for step in raw_steps
+            ]
             files.append(
                 {
                     "file": name,
                     "title": str(item.get("title") or ""),
-                    "steps": list(item.get("steps") or ()),
+                    "steps": steps_json,
                     "text": body,
                 }
             )
@@ -621,12 +637,18 @@ class AgentGrowthController(BaseController):
     async def api_skill_file_reset(self):
         """把内置流程还原成默认（用户改坏了时的兜底）。"""
 
+        guard = self._guard()
+        if guard is not None:
+            return guard
         result = self.engine.reset_skill_files()
         return json_response(result, status_code=200 if result.get("ok") else 400)
 
     async def api_skill_folder(self):
         """在资源管理器里打开内置流程文件夹。"""
 
+        guard = self._guard()
+        if guard is not None:
+            return guard
         result = self.engine.open_skill_folder()
         return json_response(result, status_code=200 if result.get("ok") else 400)
 

@@ -704,3 +704,51 @@ class AstrBotEmbedding:
             return batch
         except Exception as exc:  # 兜底：契约要求「任何异常都转成失败批次」
             return failure(f"向量化失败（{type(exc).__name__}）：{exc}")
+
+
+@dataclass
+class AgentStepRecord:
+    """官方 ToolLoopAgentRunner 执行过程中的单步工具轨迹。"""
+
+    tool: str
+    params: dict[str, Any] = field(default_factory=dict)
+    ok: bool = True
+    summary: str = ""
+    started_at: float = 0.0
+    finished_at: float = 0.0
+
+
+@dataclass
+class AgentRunResult:
+    """官方 AgentRunner 执行一次任务的统一结果。"""
+
+    ok: bool = False
+    final_text: str = ""
+    steps: list[AgentStepRecord] = field(default_factory=list)
+    error: str = ""
+    cancelled: bool = False
+    used_official_runner: bool = True
+
+
+@runtime_checkable
+class AgentRunnerPort(Protocol):
+    """托管 Agent 任务循环的宿主端口（AstrBot ToolLoopAgentRunner）。"""
+
+    async def run_task(
+        self,
+        *,
+        session_id: str,
+        task_id: str,
+        goal: str,
+        prompt: str,
+        system_prompt: str,
+        allowed_tools: Mapping[str, str],
+        internal_handlers: Mapping[str, Any],
+        max_steps: int,
+        call_timeout: float,
+        total_seconds: float,
+    ) -> AgentRunResult: ...
+
+    def request_stop(self, task_id: str) -> bool: ...
+
+    def follow_up(self, task_id: str, message_text: str) -> bool: ...

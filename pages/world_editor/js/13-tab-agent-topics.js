@@ -444,6 +444,13 @@ function agentSkillsPanel(rows) {
   });
   top.appendChild(folder);
   card.appendChild(top);
+  card.appendChild(
+    el(
+      "p",
+      "muted",
+      "这里展示的是 Solis 世界对话与任务流程技能（内置短流程不重复塞进 AstrBot 官方列表）；她实操新学会的技能会自动同步到 AstrBot 官方 Skills（vw_learned_*），而 solis-extension-dev 是随插件自带的官方扩展开发规范。",
+    ),
+  );
   card.appendChild(formHost);
   if (!list.length) {
     card.appendChild(el("p", "muted", "还没有流程：她先把一件事做成，经验攒够之后才会固化。"));
@@ -789,50 +796,121 @@ function agentSwitchesCard() {
   const world = ui.config.world || {};
   const agent = world.agent || (world.agent = {});
   const card = el("div", "card agent-card agent-card-wide");
-  card.appendChild(el("h2", "", "开关"));
-  card.appendChild(
-    el(
-      "p",
-      "muted",
-      "和 全局设置 → Agent（自主能力）是同一批开关（同一份世界配置）；改完点右上角保存。",
-    ),
-  );
-  const body = el("div", "agent-switch-body");
-  const flip = (key) => (value) => {
-    agent[key] = value === true;
-    markDirty();
-  };
-  [
-    ["总开关（允许她做事）", "enabled"],
+  card.appendChild(el("h2", "", "权限与开关"));
+  const host = el("div");
+  card.appendChild(host);
+
+  const COMMON_ITEMS = [
     ["翻聊天记录", "history_lookup_enabled"],
+    ["办不成先查资料", "research_enabled"],
     ["生成文件", "artifact_generation_enabled"],
     ["把文件发出去", "file_send_enabled"],
-    ["跑代码", "code_execution_enabled"],
-    ["办不成先查资料", "research_enabled"],
-    ["确认插件工坊的风险", "plugin_forge_risk_accepted"],
-    ["允许她写插件", "plugin_forge_enabled"],
-    ["允许她自己装", "plugin_forge_auto_install"],
-    // 这两项设置页一直能改、Agent 页却看不到（用户 m00001 第 8 条）：补在这里，
-    // 免得同一件事在两页里对不上。
-    ["查看动作说明", "inspect_capability_enabled"],
+    ["编辑世界与官方技能", "world_edit_enabled"],
     ["缺信息时问一句", "ask_user_enabled"],
-  ].forEach(([label, key]) => {
-    body.appendChild(checkboxField(label, agent[key] === true, flip(key), {}));
-  });
-  body.appendChild(
-    selectField(
-      "动系统的事先问主人",
-      ownerApprovalModeOf(world),
-      OWNER_APPROVAL_MODES,
-      (value) => {
-        agent.owner_approval_mode = value;
-        agent.owner_approval_enabled = value !== "off";
+    ["查看动作说明", "inspect_capability_enabled"],
+  ];
+
+  const renderInner = () => {
+    host.innerHTML = "";
+    const bar = el("div", "agent-cfg-bar");
+    bar.appendChild(
+      checkboxField(
+        "总开关（允许她做事）",
+        agent.enabled === true,
+        (value) => {
+          agent.enabled = value === true;
+          markDirty();
+          groups.classList.toggle("is-disabled", !agent.enabled);
+        },
+        {},
+      ),
+    );
+    const presets = el("div", "agent-preset-bar");
+    presets.appendChild(el("span", "muted", "一键预设："));
+    Object.entries(AGENT_PRESETS).forEach(([key, preset]) => {
+      const btn = el("button", "agent-preset-btn", preset.label);
+      btn.type = "button";
+      btn.title = preset.hint;
+      btn.addEventListener("click", async () => {
+        if (!(await applyAgentPreset(agent, key))) return;
         markDirty();
+        renderInner();
+      });
+      presets.appendChild(btn);
+    });
+    bar.appendChild(presets);
+    host.appendChild(bar);
+
+    const groups = el("div", agent.enabled ? "agent-cfg-groups" : "agent-cfg-groups is-disabled");
+
+    const commonGroup = el("div", "agent-cfg-group");
+    commonGroup.appendChild(el("div", "agent-cfg-group-title", "常用能力"));
+    const commonGrid = el("div", "agent-cfg-grid");
+    COMMON_ITEMS.forEach(([label, key]) => {
+      const checked = key === "world_edit_enabled" ? agent.world_edit_enabled !== false : agent[key] === true;
+      commonGrid.appendChild(
+        checkboxField(
+          label,
+          checked,
+          (value) => {
+            agent[key] = value === true;
+            markDirty();
+          },
+          { confirm: key === "artifact_generation_enabled" ? AGENT_FILE_POWER_WARNING : "" },
+        ),
+      );
+    });
+    commonGroup.appendChild(commonGrid);
+    groups.appendChild(commonGroup);
+
+    const riskGroup = el("div", "agent-cfg-group agent-cfg-group-warn");
+    riskGroup.appendChild(el("div", "agent-cfg-group-title", "⚠️ 高风险与主人审批"));
+    const riskRow = el("div", "agent-cfg-row");
+    let forgeSelectWrap = null;
+    forgeSelectWrap = selectField(
+      "插件工坊模式",
+      pluginForgeModeOf(agent),
+      PLUGIN_FORGE_MODES,
+      async (value) => {
+        await confirmPluginForgeChange(agent, value, forgeSelectWrap);
       },
-      { hint: "只问危险的 / 每件都问 / 不问。主人是谁在全局设置里配。" },
-    ),
-  );
-  card.appendChild(body);
+      {},
+    );
+    riskRow.appendChild(forgeSelectWrap);
+    riskRow.appendChild(
+      selectField(
+        "动系统的事先问主人",
+        ownerApprovalModeOf(world),
+        OWNER_APPROVAL_MODES,
+        (value) => {
+          agent.owner_approval_mode = value;
+          agent.owner_approval_enabled = value !== "off";
+          markDirty();
+        },
+        {},
+      ),
+    );
+    riskRow.appendChild(
+      checkboxField(
+        "允许跑代码",
+        agent.code_execution_enabled === true,
+        (value) => {
+          agent.code_execution_enabled = value === true;
+          markDirty();
+        },
+        { confirm: AGENT_FILE_POWER_WARNING },
+      ),
+    );
+    riskGroup.appendChild(riskRow);
+    groups.appendChild(riskGroup);
+
+    host.appendChild(groups);
+    host.appendChild(
+      el("p", "muted", "主人账号 ID 与频率上限在「全局设置 → Agent」调整；改动后点右上角保存。"),
+    );
+  };
+
+  renderInner();
   return card;
 }
 

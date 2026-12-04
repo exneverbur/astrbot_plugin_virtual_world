@@ -1165,6 +1165,130 @@ function memeSettingsCard(world) {
   return section;
 }
 
+/* --- Agent 预设与插件工坊三档共享辅助（顶层作用域，供设置页与 Agent 页共用） --- */
+const PLUGIN_FORGE_MODES = [
+  ["off", "关闭（不写也不装插件）"],
+  ["draft", "仅生成草稿（人工在 Agent 页审阅后安装）"],
+  ["auto", "允许自动安装（高风险：直接装入 AstrBot 生效）"],
+];
+
+function pluginForgeModeOf(agent) {
+  const a = agent || {};
+  if (a.plugin_forge_risk_accepted && a.plugin_forge_enabled && a.plugin_forge_auto_install) {
+    return "auto";
+  }
+  if (a.plugin_forge_risk_accepted && a.plugin_forge_enabled) {
+    return "draft";
+  }
+  return "off";
+}
+
+function applyPluginForgeMode(agent, mode) {
+  const a = agent || {};
+  if (mode === "auto") {
+    a.plugin_forge_risk_accepted = true;
+    a.plugin_forge_enabled = true;
+    a.plugin_forge_auto_install = true;
+  } else if (mode === "draft") {
+    a.plugin_forge_risk_accepted = true;
+    a.plugin_forge_enabled = true;
+    a.plugin_forge_auto_install = false;
+  } else {
+    a.plugin_forge_risk_accepted = false;
+    a.plugin_forge_enabled = false;
+    a.plugin_forge_auto_install = false;
+  }
+}
+
+const AGENT_PRESETS = {
+  readonly: {
+    label: "保守只读",
+    hint: "仅允许查记录、查资料与提问，不生成/发文件，不改世界，不写代码。",
+    forge: "off",
+    values: {
+      enabled: true,
+      history_lookup_enabled: true,
+      research_enabled: true,
+      ask_user_enabled: true,
+      inspect_capability_enabled: true,
+      artifact_generation_enabled: false,
+      file_send_enabled: false,
+      world_edit_enabled: false,
+      code_execution_enabled: false,
+    },
+  },
+  standard: {
+    label: "日常推荐",
+    hint: "开放查资料、写发产物文件与世界/官方技能编辑，关闭跑代码与自动装插件。",
+    forge: "off",
+    values: {
+      enabled: true,
+      history_lookup_enabled: true,
+      research_enabled: true,
+      ask_user_enabled: true,
+      inspect_capability_enabled: true,
+      artifact_generation_enabled: true,
+      file_send_enabled: true,
+      world_edit_enabled: true,
+      code_execution_enabled: false,
+    },
+  },
+  power: {
+    label: "开发放权",
+    hint: "日常能力全部开启，并允许执行代码与生成插件草稿（需先确认风险）。",
+    forge: "draft",
+    confirm: true,
+    values: {
+      enabled: true,
+      history_lookup_enabled: true,
+      research_enabled: true,
+      ask_user_enabled: true,
+      inspect_capability_enabled: true,
+      artifact_generation_enabled: true,
+      file_send_enabled: true,
+      world_edit_enabled: true,
+      code_execution_enabled: true,
+    },
+  },
+};
+
+async function applyAgentPreset(agent, presetKey) {
+  const preset = AGENT_PRESETS[presetKey];
+  if (!preset || !agent) return false;
+  if (preset.confirm) {
+    const ok = await confirmDialog({
+      title: `确定切换到「${preset.label}」吗？`,
+      message: AGENT_FILE_POWER_WARNING,
+      confirmText: "我明白风险，开启",
+      danger: true,
+    });
+    if (!ok) return false;
+  }
+  Object.assign(agent, preset.values);
+  applyPluginForgeMode(agent, preset.forge || "off");
+  return true;
+}
+
+async function confirmPluginForgeChange(agent, nextMode, selectWrap) {
+  const prevMode = pluginForgeModeOf(agent);
+  if (nextMode !== "off" && prevMode === "off") {
+    const ok = await confirmDialog({
+      title: "确定要开启插件工坊吗？",
+      message: AGENT_FILE_POWER_WARNING,
+      confirmText: "我明白风险，开启",
+      danger: true,
+    });
+    if (!ok) {
+      const sel = selectWrap && selectWrap.querySelector("select");
+      if (sel) sel.value = prevMode;
+      return false;
+    }
+  }
+  applyPluginForgeMode(agent, nextMode);
+  markDirty();
+  return true;
+}
+
 function renderSettings() {
   const world = ui.config.world;
   world.default_state = world.default_state || {};
@@ -2714,153 +2838,140 @@ function renderSettings() {
   form.appendChild(retrieval);
   /* B1-WP4-END */
 
-  /* --- Agent（自主能力）：五个开关，住在世界配置里 --- */
+  /* --- Agent（自主能力）：按常用能力 / 高风险扩展 / 审批与上限分组 --- */
   /* B-AGENT-BEGIN */
   world.agent = world.agent || {};
   const agentCard = settingsSection(
     "Agent（自主能力）",
-    "这些开关决定她能不能自己动手做事：翻历史、做文件、把文件发出来、跑代码。" +
-      "它们与世界的其他配置一起存，在这里改。",
-    "打开总开关之后她才会真的动手：按任务轮流调工具、写文件、把文件发出去。" +
-      "四个子开关各自放权、默认全关，关着的能力她既看不到也用不了；" +
-      "「执行代码」是在跑插件的这台机器上真跑，不是沙箱。改动在点右上角「保存」后生效。",
+    "分三档控制她能不能后台查资料、写发文件、编辑世界与扩展插件。",
+    "「开启 Agent 功能」为总开关；下方按常用能力、高风险系统权限与主人审批分组。改动在点右上角「保存」后生效。",
   );
-  // Agent 用哪个模型属于插件配置，不在这里选：只读地说明一句，不发请求
   agentCard._fields.appendChild(
-    el("p", "hint", "Agent 模型在插件配置里选，这里只管开关。"),
-  );
-  // 声明放在开关上方（用户 2026-10-19）：先说清楚能改什么，再让人自己决定
-  // 要不要给这份权力；真正开启时还会再弹一次确认（见 AGENT_FILE_POWER_WARNING）。
-  agentCard._fields.appendChild(
-    el("p", "hint", `⚠️ ${AGENT_FILE_POWER_WARNING}`),
+    el("p", "hint agent-cfg-intro", "Agent 使用的模型在 AstrBot 插件配置里选；改动后点右上角「保存」生效。"),
   );
 
-  // 开关名去掉 agent_ 前缀以后就是世界配置里的键名：与 core/models.py 的
-  // AgentConfig 一一对应（调试快照那边仍用带前缀的键名，契约不变）
-  const AGENT_SWITCH_FIELDS = [
-    ["enabled", "开启Agent功能", "关闭时她不会自己动手，下面几个开关都不生效。"],
-    ["history_lookup_enabled", "查聊天历史", "允许她查阅群聊留档、自己的经历账与记忆，用于寻找线索。"],
-    ["artifact_generation_enabled", "生成文件", "允许她把结果写成文件（表格、文档、图片等）。"],
-    ["file_send_enabled", "发送文件", "允许她把生成好的文件发送到聊天里。"],
-    ["code_execution_enabled", "执行代码", "允许她在所在机器上执行自己写的代码，有安全风险。"],
-    [
-      "research_enabled",
-      "办不成先查资料",
-      "某一步没做成时，允许她先用搜索/知识库查一次做法再试（只多给一次）。",
-    ],
+  const AGENT_COMMON_FIELDS = [
+    ["history_lookup_enabled", "查聊天历史", "允许查阅群聊留档、每日经历账与记忆找线索。"],
+    ["research_enabled", "办不成先查资料", "某一步没做成时，允许用搜索/知识库查资料再试。"],
+    ["artifact_generation_enabled", "生成文件", "允许把结果写成任务产物文档（表格、报告、笔记等）。"],
+    ["file_send_enabled", "发送文件", "允许把生成的产物文件直接发送到当前会话或私聊主人。"],
+    ["world_edit_enabled", "编辑世界与官方技能", "允许通过 vw_world_edit 增改删回滚世界内容，及读写官方 SKILL.md。"],
+    ["ask_user_enabled", "缺信息时问一句", "拿不准时追问一句；这类追问不占正常说话额度。"],
+    ["inspect_capability_enabled", "允许查看动作说明", "允许只读查看某个动作的完整说明与使用条件。"],
   ];
-  // 会动文件的几个开关（用户 2026-10-19）：开启前弹一次确认，明细见
-  // AGENT_FILE_POWER_WARNING。只拦「从关到开」，关掉不拦。
-  const AGENT_FILE_POWER_KEYS = new Set([
-    "artifact_generation_enabled",
-    "code_execution_enabled",
-  ]);
-  AGENT_SWITCH_FIELDS.forEach(([name, label, hint]) => {
-    agentCard._fields.appendChild(
+
+  const topBar = el("div", "agent-cfg-bar");
+  topBar.appendChild(
+    checkboxField(
+      "开启 Agent 功能",
+      !!world.agent.enabled,
+      (value) => {
+        world.agent.enabled = !!value;
+        markDirty();
+        groupsWrap.classList.toggle("is-disabled", !world.agent.enabled);
+      },
+      { hint: "总开关：关闭时下方所有后台能力均不会启用。" },
+    ),
+  );
+  const presetBar = el("div", "agent-preset-bar");
+  presetBar.appendChild(el("span", "muted", "一键预设："));
+  Object.entries(AGENT_PRESETS).forEach(([key, preset]) => {
+    const btn = el("button", "agent-preset-btn", preset.label);
+    btn.type = "button";
+    btn.title = preset.hint;
+    btn.addEventListener("click", async () => {
+      if (!(await applyAgentPreset(world.agent, key))) return;
+      markDirty();
+      renderSettings();
+    });
+    presetBar.appendChild(btn);
+  });
+  topBar.appendChild(presetBar);
+  agentCard._fields.appendChild(topBar);
+
+  const groupsWrap = el(
+    "div",
+    world.agent.enabled ? "agent-cfg-groups" : "agent-cfg-groups is-disabled",
+  );
+
+  // 分组 1：常用能力与世界编辑
+  const commonGroup = el("div", "agent-cfg-group");
+  commonGroup.appendChild(el("div", "agent-cfg-group-title", "常用能力与世界编辑"));
+  const commonGrid = el("div", "agent-cfg-grid");
+  AGENT_COMMON_FIELDS.forEach(([name, label, hint]) => {
+    const checked =
+      name === "world_edit_enabled"
+        ? world.agent.world_edit_enabled !== false
+        : !!world.agent[name];
+    commonGrid.appendChild(
       checkboxField(
         label,
-        !!world.agent[name],
+        checked,
         (value) => {
           world.agent[name] = !!value;
           markDirty();
         },
         {
           hint,
-          confirm: AGENT_FILE_POWER_KEYS.has(name)
-            ? AGENT_FILE_POWER_WARNING
-            : "",
+          confirm: name === "artifact_generation_enabled" ? AGENT_FILE_POWER_WARNING : "",
         },
       ),
     );
   });
+  commonGroup.appendChild(commonGrid);
+  groupsWrap.appendChild(commonGroup);
 
-  // 只读的动作说明查看：**独立开关**（不是那五个能力子开关之一，所以不并进上面那张
-  // 表——那张表与世界配置里的五个子开关一一对应）。默认关：关掉时她的提示词里
-  // 不会出现这项能力，她写了也会被回一句中文原因。
-  agentCard._fields.appendChild(
-    checkboxField(
-      "允许她查看动作说明",
-      !!world.agent.inspect_capability_enabled,
-      (value) => {
-        world.agent.inspect_capability_enabled = !!value;
-        markDirty();
-      },
-      {
-        hint: "打开后她可以只读地查看某个动作的完整说明；关上与没有这项能力一样。",
-      },
-    ),
+  // 分组 2：高风险系统扩展
+  const riskGroup = el("div", "agent-cfg-group agent-cfg-group-warn");
+  riskGroup.appendChild(el("div", "agent-cfg-group-title", "⚠️ 高风险系统扩展"));
+  riskGroup.appendChild(
+    el("p", "hint", "涉及代码执行或自动安装扩展插件，请仅在隔离环境或确认安全后开启。"),
   );
-
-  // 缺信息时问一句（用户 m00001 第 8 条）：以前这一项只在向导里能改，设置页的
-  // 开关清单里没有它，想再调只能重跑一遍向导。和上面那条一样是平铺 bool、不进
-  // AGENT_SWITCH_FIELDS（那张表与 AgentConfig 的五个子开关一一对应）。
-  agentCard._fields.appendChild(
-    checkboxField(
-      "缺信息时问一句",
-      !!world.agent.ask_user_enabled,
-      (value) => {
-        world.agent.ask_user_enabled = !!value;
-        markDirty();
-      },
-      {
-        hint: "拿不准就问她一句；这类追问不占说话的额度。",
-      },
-    ),
+  const riskRow = el("div", "agent-cfg-row");
+  let forgeSelectWrap = null;
+  forgeSelectWrap = selectField(
+    "插件工坊模式",
+    pluginForgeModeOf(world.agent),
+    PLUGIN_FORGE_MODES,
+    async (value) => {
+      await confirmPluginForgeChange(world.agent, value, forgeSelectWrap);
+    },
+    { hint: "关闭 / 仅生成草稿供人工点装 / 允许直接装入 AstrBot。" },
   );
-
-  // 插件工坊（用户 m31581）：给她造新能力的开关，也是平铺 bool、不进上面那张表
-  // （那张表只装与 AgentConfig 前五个子开关一一对应的键）。自装排在写草稿后面：
-  // 先能写、再决定要不要让她直接装——都默认关，装上的东西会真的跑起来。
-  // 插件市场审核提醒（用户 m23946 第 1 条）：先要一道显式的风险确认，才谈得上
-  // 「允许她写插件」——这两个都关着时，草稿工具连影子都不会出现。
-  agentCard._fields.appendChild(
+  riskRow.appendChild(forgeSelectWrap);
+  riskRow.appendChild(
     checkboxField(
-      "确认插件工坊的风险",
-      !!world.agent.plugin_forge_risk_accepted,
+      "允许执行代码",
+      !!world.agent.code_execution_enabled,
       (value) => {
-        world.agent.plugin_forge_risk_accepted = !!value;
+        world.agent.code_execution_enabled = !!value;
         markDirty();
       },
       {
-        hint:
-          "打开后她才会按你的要求生成插件代码、写进插件目录（未必装上）。这是高敏感的自扩展开关，确认再用。",
+        hint: "允许在宿主机环境直接执行代码或命令行。",
         confirm: AGENT_FILE_POWER_WARNING,
       },
     ),
   );
-  agentCard._fields.appendChild(
-    checkboxField(
-      "允许她写插件",
-      !!world.agent.plugin_forge_enabled,
+  riskGroup.appendChild(riskRow);
+  groupsWrap.appendChild(riskGroup);
+
+  // 分组 3：主人审批与频率控制
+  const govGroup = el("div", "agent-cfg-group");
+  govGroup.appendChild(el("div", "agent-cfg-group-title", "主人审批与频率控制"));
+  const govRow = el("div", "agent-cfg-row");
+  govRow.appendChild(
+    inputField(
+      "主人是谁（账号 id）",
+      String((world.agent && world.agent.owner_user_id) || ""),
       (value) => {
-        world.agent.plugin_forge_enabled = !!value;
+        world.agent.owner_user_id = String(value || "").trim();
         markDirty();
       },
-      {
-        hint:
-          "打开后她可以自己写一份插件草稿（落在插件数据目录里）；Agent 页的「插件草稿」能看到全文再决定装不装。",
-        confirm: AGENT_FILE_POWER_WARNING,
-      },
+      { hint: "留空＝视为没有主人（需要主人权限的功能关闭）。" },
     ),
   );
-  agentCard._fields.appendChild(
-    checkboxField(
-      "允许她自己装",
-      !!world.agent.plugin_forge_auto_install,
-      (value) => {
-        world.agent.plugin_forge_auto_install = !!value;
-        markDirty();
-      },
-      {
-        hint:
-          "要先打开上面那条。打开后她能直接把自己写的插件装进 AstrBot、挂成动作——会真的跑起来，所以默认关。",
-        confirm: AGENT_FILE_POWER_WARNING,
-      },
-    ),
-  );
-  // 主人裁决（用户 m31581 / 三档 m01035 决定 D4）：空值读旧布尔开关，所以这里
-  // 先把它折算成三档再显示，选完只写新字段（老字段跟着同步，免得旧代码读到相反的值）。
-  agentCard._fields.appendChild(
+  govRow.appendChild(
     selectField(
       "动系统的事先问主人",
       ownerApprovalModeOf(world),
@@ -2870,28 +2981,74 @@ function renderSettings() {
         world.agent.owner_approval_enabled = value !== "off";
         markDirty();
       },
-      {
-        hint:
-          "不是主人提的麻烦事先私聊主人问一句；回「做」才动手，回「别做」就用她自己的口气跟发起人说清楚。主人自己提的不拦。",
-      },
+      { hint: "非主人发起的系统/插件改动先私聊确认后再动手。" },
     ),
   );
+  govGroup.appendChild(govRow);
 
-  // 「看详情」入口：把**已经存下来**的说明铺开看一眼。纯只读——不执行动作、
-  // 不发请求、不改配置（所以这里也不碰 markDirty）。
-  agentCard._fields.appendChild(
+  const moreDetails = document.createElement("details");
+  moreDetails.className = "agent-cfg-more";
+  const moreSummary = document.createElement("summary");
+  moreSummary.textContent = "频率与协作上限（高级参数）";
+  moreDetails.appendChild(moreSummary);
+  const moreRow = el("div", "agent-cfg-row");
+  moreRow.appendChild(
     inputField(
-      "主人是谁（账号 id）",
-      String((world.agent && world.agent.owner_user_id) || ""),
+      "对话内跟进轮数上限",
+      String(world.agent.max_followup_rounds ?? 2),
       (value) => {
-        world.agent.owner_user_id = String(value || "").trim();
+        world.agent.max_followup_rounds = Math.max(0, Math.min(10, parseInt(value, 10) || 0));
         markDirty();
       },
-      { hint: "要问谁、谁说了算。留空＝视为没有主人（所有需要主人权限的功能关闭）。" },
+      {
+        type: "number",
+        min: 0,
+        max: 10,
+        hint: "收到后台任务回执后，主对话内自动追问/续接的最大轮数。",
+      },
     ),
   );
+  moreRow.appendChild(
+    inputField(
+      "每日主动任务上限",
+      String(world.agent.proactive_tasks_per_day ?? 3),
+      (value) => {
+        world.agent.proactive_tasks_per_day = Math.max(0, Math.min(20, parseInt(value, 10) || 0));
+        markDirty();
+      },
+      {
+        type: "number",
+        min: 0,
+        max: 20,
+        hint: "Solis 每天自己主动开启后台 Agent 任务的次数上限（0 = 关闭）。",
+      },
+    ),
+  );
+  moreRow.appendChild(
+    inputField(
+      "借阅查书冷却时间（小时）",
+      String(world.agent.kb_book_ask_cooldown_hours ?? 72),
+      (value) => {
+        world.agent.kb_book_ask_cooldown_hours = Math.max(0, Math.min(720, parseFloat(value) || 0));
+        markDirty();
+      },
+      {
+        type: "number",
+        min: 0,
+        max: 720,
+        step: 1,
+        hint: "同一知识库书目在多少小时内不再重复向主人发借阅/提问请求。",
+      },
+    ),
+  );
+  moreDetails.appendChild(moreRow);
+  govGroup.appendChild(moreDetails);
+  groupsWrap.appendChild(govGroup);
 
-  agentCard._fields.appendChild(agentCapabilityLookup());
+  agentCard._fields.appendChild(groupsWrap);
+  const lookupWrap = el("div", "agent-cfg-lookup");
+  lookupWrap.appendChild(agentCapabilityLookup());
+  agentCard._fields.appendChild(lookupWrap);
   form.appendChild(agentCard);
   /* B-AGENT-END */
 

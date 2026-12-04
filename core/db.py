@@ -1156,6 +1156,9 @@ class Database:
     def delete_vw_skill(self, skill_id: str) -> bool:
         return self.repos.agent_knowledge.delete_vw_skill(skill_id)
 
+    def bump_vw_skills_usage(self, skill_ids: Any, *, now: float = 0.0) -> int:
+        return self.repos.agent_knowledge.bump_vw_skills_usage(skill_ids, now=now)
+
     def save_capability_experience(self, row: Mapping[str, Any]) -> dict[str, Any] | None:
         return self.repos.agent_knowledge.save_capability_experience(row)
 
