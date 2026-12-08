@@ -481,6 +481,15 @@ class ConfigStore:
             if not isinstance(data, dict):
                 continue
             world = data.get("world") if isinstance(data.get("world"), dict) else {}
+            sessions_cfg = (
+                data.get("sessions") if isinstance(data.get("sessions"), dict) else {}
+            )
+            schedules_cfg = (
+                data.get("schedules") if isinstance(data.get("schedules"), dict) else {}
+            )
+            persona_cfg = (
+                world.get("persona") if isinstance(world.get("persona"), dict) else {}
+            )
             items.append(
                 {
                     "id": path.stem,
@@ -489,12 +498,14 @@ class ConfigStore:
                     "updated_at": str(data.get("updated_at") or ""),
                     "actions": len(world.get("actions") or []),
                     "nodes": len(world.get("nodes") or []),
-                    "schedules": len(
-                        (data.get("schedules") or {}).get("schedules") or []
-                    ),
-                    "sessions": len(
-                        (data.get("sessions") or {}).get("sessions") or []
-                    ),
+                    "zones": len(world.get("zones") or []),
+                    "schedules": len(schedules_cfg.get("schedules") or []),
+                    "sessions": len(sessions_cfg.get("sessions") or []),
+                    "groups": len(sessions_cfg.get("groups") or []),
+                    "world_name": str(world.get("name") or ""),
+                    "bot_name": str(world.get("bot_name") or ""),
+                    "persona_mode": str(persona_cfg.get("mode") or "astrbot"),
+                    "file_size": path.stat().st_size,
                 }
             )
         items.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
@@ -1032,20 +1043,50 @@ class ConfigStore:
                 "temp_source": temp_source if temporary else "",
             }
         )
-        # 首次添加正式会话且尚未建过任何会话组时，同步建一个默认会话组（1 人组无跨群隐私风险，
-        # 后续在编辑器里勾选第 2 个及以上成员时再弹隐私须知确认）
+        # 每个新增正式会话自动拥有一个专属会话组（会话组=角色本体，会话=发言落点）；
+        # 若该会话尚未归属于任何已有会话组，则自动创建 1 人组。
         groups = raw.setdefault("groups", [])
-        if not temporary and not groups:
-            groups.append(
-                {
-                    "id": "default",
-                    "name": "默认会话组",
-                    "main_session": session_id,
-                    "sessions": [session_id],
-                }
-            )
+        if not temporary and not any(
+            isinstance(g, dict) and session_id in (g.get("sessions") or [])
+            for g in groups
+        ):
+            groups.append(self._allocate_group_for_session(groups, session_id, note))
         self.save_sessions(raw, snapshot=snapshot)
         return True
+
+    @staticmethod
+    def _allocate_group_for_session(
+        groups: list[Any], session_id: str, note: str = ""
+    ) -> dict[str, Any]:
+        used_ids = {
+            str(item.get("id") or "")
+            for item in groups
+            if isinstance(item, dict)
+        }
+        clean_note = str(note or "").strip()
+        if not groups and "default" not in used_ids:
+            return {
+                "id": "default",
+                "name": clean_note or "默认会话组",
+                "main_session": session_id,
+                "sessions": [session_id],
+            }
+        raw_tail = str(session_id or "").rsplit(":", 1)[-1]
+        tail = "".join(ch for ch in raw_tail if ch.isalnum() or ch in "_-")
+        if not tail:
+            tail = str(len(groups) + 1)
+        base_id = f"group_{tail}"
+        candidate = base_id
+        suffix = 2
+        while candidate in used_ids:
+            candidate = f"{base_id}_{suffix}"
+            suffix += 1
+        return {
+            "id": candidate,
+            "name": clean_note or f"会话组 · {tail}",
+            "main_session": session_id,
+            "sessions": [session_id],
+        }
 
     def remove_session(self, session_id: str) -> bool:
         raw = self.raw_sessions()
@@ -1054,8 +1095,7 @@ class ConfigStore:
         if len(kept) == len(sessions):
             return False
         raw["sessions"] = kept
-        # 会话从白名单里删掉时，别再让它留在会话组里：组里留着"已经不存在的会话"
-        # 会成为半坏状态（读盘时成员被跳过，组里没人就看着像整个组没了）
+        # 会话从白名单里移除时，清理其在组内的成员引用；但即使成员清空，也保留会话组本体
         groups: list[dict[str, Any]] = []
         for group in raw.get("groups") or []:
             if not isinstance(group, dict):
@@ -1065,14 +1105,12 @@ class ConfigStore:
                 for item in (group.get("sessions") or [])
                 if str(item) and str(item) != session_id
             ]
-            if not members:
-                continue
             main = str(group.get("main_session") or "")
             groups.append(
                 {
                     **group,
                     "sessions": members,
-                    "main_session": main if main in members else members[0],
+                    "main_session": main if main in members else (members[0] if members else ""),
                 }
             )
         raw["groups"] = groups

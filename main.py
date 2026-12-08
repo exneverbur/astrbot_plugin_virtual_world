@@ -4072,6 +4072,9 @@ class VirtualWorldPlugin(Star):
     async def api_meme_export(self):
         return await web_for(self).meme.api_meme_export()
 
+    async def api_meme_export_download(self):
+        return await web_for(self).meme.api_meme_export_download()
+
     def _meme_exports_dir(self) -> "Path":
         return web_for(self).meme._meme_exports_dir()
 
@@ -4080,6 +4083,9 @@ class VirtualWorldPlugin(Star):
 
     async def api_meme_import_pack_file(self):
         return await web_for(self).meme.api_meme_import_pack_file()
+
+    async def api_meme_import_pack_upload(self):
+        return await web_for(self).meme.api_meme_import_pack_upload()
 
     async def _meme_import_blob(self, blob: bytes, on_conflict: str):
         return await web_for(self).meme._meme_import_blob(blob, on_conflict)
@@ -4440,6 +4446,18 @@ class VirtualWorldPlugin(Star):
 
     async def api_put_world(self):
         return await web_for(self).world.api_put_world()
+
+    async def api_ui_backgrounds(self):
+        return await web_for(self).world.api_ui_backgrounds()
+
+    async def api_ui_background_file(self):
+        return await web_for(self).world.api_ui_background_file()
+
+    async def api_ui_background_upload(self):
+        return await web_for(self).world.api_ui_background_upload()
+
+    async def api_ui_background_delete(self):
+        return await web_for(self).world.api_ui_background_delete()
 
     def _without_extension_actions(self, world: dict[str, Any]) -> dict[str, Any]:
         return web_for(self).world._without_extension_actions(world)

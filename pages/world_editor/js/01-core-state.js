@@ -20,6 +20,14 @@ const ui = {
   selectedAction: "",
   selectedZone: "",
   mapLevel: "world",
+  mapZoom: 1,
+  mapSnapGrid: false,
+  mapAmbient: true,
+  mapSearch: "",
+  mapInspectorTab: "basic",
+  mapHoverId: "",
+  mapTransition: "",
+  mapLastExitedZone: "",
   // 全局设置：当前选中的分类标签，以及哪些标签里有未保存的改动
   settingsTab: "profile",
   // 设置首页默认只显示 5 张常用卡；切到 advanced 才铺开全部分类
@@ -39,9 +47,17 @@ const ui = {
   valuesEdit: false,
   valueDraft: {},
   selectedSchedule: "",
+  scheduleStatusFilter: "all",
+  scheduleEditorTab: "basic",
   selectedGroup: "",
+  sessionSearch: "",
+  sessionGroupFilter: "all",
   // 动作库左侧菜单选中的那一组（""=全部；"group:名字" / "ext:扩展名"）
   actionGroup: "",
+  actionStatusFilter: "all",
+  actionKindFilter: "all",
+  actionDrawerTab: "basic",
+  actionDraftIsNew: false,
   presets: [],
   activePreset: "",
   token: "",
@@ -53,10 +69,40 @@ const ui = {
   // （保存会改 world_rev，但同一批迁移不该再问一遍，所以按条目 id 去重）
   migrations: { items: [], skipped: [], world_rev: "" },
   migrationPromptShown: "",
-  // 通讯录：认识的人 + 当前选中的人
+  // 通讯录：子页签、列表筛选/排序、详情内页签、事实分类筛选
   contacts: [],
   contactUser: "",
   contactDetail: null,
+  contactsPane: "people", // "people" | "rules"
+  contactsSchemaTab: "bonds", // "bonds" | "levels"
+  contactsSort: "recent", // "recent" | "affinity" | "messages"
+  contactsFilter: "all", // "all" | "bonded" | "claimed"
+  contactDetailTab: "facts", // "facts" | "fields" | "grudge"
+  contactFactFilter: "all", // "all" | 具体 kind
+  // 记忆库：子页签、缓存列表、筛选与分页状态
+  memoryPane: "list", // "list" | "summaries" | "knowledge" | "rules"
+  memoryItems: [],
+  memoryStats: null,
+  memoryTierFilter: "all", // "all" | "gist" | "raw"
+  memorySort: "recent", // "recent" | "weight" | "recall"
+  memoryShown: 30,
+  memoryServerQuery: "",
+  memoryLastConsolidate: "",
+  // 日志页：子页签、已加载列表、分类过滤、游标分页与当前选中条目
+  logPane: "timeline", // "timeline" | "stream"
+  logItems: [],
+  logHasMore: false,
+  logCategory: "all", // "all" | "chat" | "action" | "event" | "memory" | "warn"
+  logSelectedId: 0,
+  logSelectedRaw: "",
+  logServerQuery: "",
+  // 调试页：子页签、当前预览模式与已注册工具筛选状态
+  debugPane: "prompt", // "prompt" | "tools"
+  debugMode: "takeover", // "takeover" | "autonomous"
+  debugPrompt: "",
+  debugTools: [],
+  debugToolsGlobalAllowed: [],
+  debugToolsSource: "all", // "all" | "builtin" | "plugin" | "mcp"
   // 谈资：列表、翻页游标、功能开关，以及当前选中的那一条（详情 + 曝光记录）
   topics: {
     session: "",
@@ -67,6 +113,7 @@ const ui = {
     nextCursor: "",
     enabled: null,
     selected: "",
+    keyword: "",
     detail: null,
     shares: [],
     loading: false,
@@ -95,6 +142,7 @@ const ui = {
     // 「从文件夹导入」的后台任务（用户 m18755：要进度条）
     importJob: null,
     importTimer: 0,
+    importPolling: false,
     // 列表现在铺了多少张（用户 m18846：先 30 张，点「加载更多」再往上加）
     shown: 30,
     // 排序（用户 m21273）：collected=收藏时间 / used=使用次数；desc=true 为倒序
@@ -115,9 +163,13 @@ const ui = {
     // 分页（用户 m45903）：cursors[i] 是第 i+1 页的 before 游标，第 1 页是 0
     page: 1,
     cursors: [0],
-    // 当前停在哪一页签：work / learning / drafts / runs
-    pane: "work",
+    // 当前停在哪一页签：tools / external / overview / work / learning / drafts / runs
+    pane: "tools",
   },
+  // 事件页分栏与档案筛选状态
+  eventPane: "live",
+  eventArchiveFilter: { query: "", filter: "all" },
+  eventArchiveOpenRows: new Set(),
 };
 
 /* ================================================================== */

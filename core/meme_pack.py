@@ -49,6 +49,66 @@ def _safe_label(name: str) -> str:
     return cleaned[:20] or "meme"
 
 
+def _unique_arcname(used: set[str], media_id: str, digest: str, name: str) -> str:
+    """为包内图片生成唯一且安全的文件名。"""
+
+    suffix = _safe_suffix(media_id)
+    filename = f"images/{digest[:16]}_{_safe_label(name)}{suffix}"
+    if filename in used:
+        stem, tail = os.path.splitext(filename)
+        index = 2
+        while filename in used:
+            filename = f"{stem}_{index}{tail}"
+            index += 1
+    used.add(filename)
+    return filename
+
+
+def _manifest_entry(row: Mapping[str, Any], filename: str, sha256_hex: str, size: int) -> dict[str, Any]:
+    return {
+        "name": str(row.get("name") or ""),
+        "meaning": str(row.get("meaning") or ""),
+        "use_when": str(row.get("use_when") or ""),
+        "avoid_when": str(row.get("avoid_when") or ""),
+        "note": str(row.get("personal_note") or ""),
+        "file": filename,
+        "sha256": sha256_hex,
+        "bytes": int(size),
+    }
+
+
+def _sha256_file(path: Path) -> tuple[str, int]:
+    """按 64KB 分块计算文件 SHA-256 与字节数，不整文件读入内存。"""
+
+    hasher = hashlib.sha256()
+    total = 0
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            total += len(chunk)
+    return hasher.hexdigest(), total
+
+
+def _unique_pack_path(directory: str | os.PathLike, filename: str) -> tuple[Path, Path]:
+    """在导出目录里分配不覆盖旧包的最终路径与临时路径。"""
+
+    target_dir = Path(directory)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    name = Path(str(filename or "")).name or "vw-memes.zip"
+    if not name.lower().endswith(".zip"):
+        name = f"{name}.zip"
+    path = target_dir / name
+    index = 2
+    while path.exists():
+        path = target_dir / f"{name[:-4]}-{index}.zip"
+        index += 1
+    tmp = target_dir / f".{name}.{os.getpid()}.tmp"
+    return tmp, path
+
+
 def pack(rows: Iterable[Mapping[str, Any]]) -> tuple[str, bytes, int]:
     """把 ``{view..., data: bytes}`` 一行行打进 zip，返回 (文件名, 字节, 条数)。"""
 
@@ -60,29 +120,12 @@ def pack(rows: Iterable[Mapping[str, Any]]) -> tuple[str, bytes, int]:
             data = bytes(row.get("data") or b"")
             if not data:
                 continue
-            suffix = _safe_suffix(str(row.get("media_id") or ""))
-            digest = hashlib.sha256(data).hexdigest()[:16]
-            filename = f"images/{digest}_{_safe_label(str(row.get('name') or ''))}{suffix}"
-            if filename in used:
-                stem, tail = os.path.splitext(filename)
-                index = 2
-                while filename in used:
-                    filename = f"{stem}_{index}{tail}"
-                    index += 1
-            used.add(filename)
-            archive.writestr(filename, data)
-            entries.append(
-                {
-                    "name": str(row.get("name") or ""),
-                    "meaning": str(row.get("meaning") or ""),
-                    "use_when": str(row.get("use_when") or ""),
-                    "avoid_when": str(row.get("avoid_when") or ""),
-                    "note": str(row.get("personal_note") or ""),
-                    "file": filename,
-                    "sha256": hashlib.sha256(data).hexdigest(),
-                    "bytes": len(data),
-                }
+            digest = hashlib.sha256(data).hexdigest()
+            filename = _unique_arcname(
+                used, str(row.get("media_id") or ""), digest, str(row.get("name") or "")
             )
+            archive.writestr(filename, data)
+            entries.append(_manifest_entry(row, filename, digest, len(data)))
         manifest = {
             "format": FORMAT,
             "version": 1,
@@ -93,6 +136,56 @@ def pack(rows: Iterable[Mapping[str, Any]]) -> tuple[str, bytes, int]:
         archive.writestr(MANIFEST, json.dumps(manifest, ensure_ascii=False, indent=2))
     stamp = time.strftime("%Y%m%d-%H%M%S")
     return f"vw-memes-{stamp}.zip", buffer.getvalue(), len(entries)
+
+
+def pack_files_to_disk(
+    rows: Iterable[Mapping[str, Any]],
+    directory: str | os.PathLike,
+    filename: str = "",
+) -> tuple[Path, int, int]:
+    """流式把磁盘图片打包写入目录：图片本身已压缩，采用 ZIP_STORED 直写，内存 O(1)。"""
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    tmp, path = _unique_pack_path(directory, filename or f"vw-memes-{stamp}.zip")
+    entries: list[dict[str, Any]] = []
+    used: set[str] = set()
+    try:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED) as archive:
+            for row in rows:
+                src_raw = str(row.get("source_path") or "").strip()
+                if not src_raw:
+                    continue
+                src = Path(src_raw)
+                if not src.is_file():
+                    continue
+                digest, size = _sha256_file(src)
+                if size <= 0:
+                    continue
+                arcname = _unique_arcname(
+                    used, str(row.get("media_id") or src.name), digest, str(row.get("name") or "")
+                )
+                archive.write(src, arcname)
+                entries.append(_manifest_entry(row, arcname, digest, size))
+            manifest = {
+                "format": FORMAT,
+                "version": 1,
+                "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "count": len(entries),
+                "entries": entries,
+            }
+            archive.writestr(
+                MANIFEST,
+                json.dumps(manifest, ensure_ascii=False, indent=2),
+                compress_type=zipfile.ZIP_DEFLATED,
+            )
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return path, len(entries), int(path.stat().st_size)
 
 
 #: 导出目录（相对插件数据目录）：用户自己去宿主的这里拿压缩包。
@@ -106,17 +199,7 @@ def write_pack(directory: str | os.PathLike, blob: bytes, filename: str) -> Path
     ``<data>/exports/`` 下让人自己去取。同秒重名时加序号，不覆盖上一次的导出。
     """
 
-    target_dir = Path(directory)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    name = Path(str(filename or "")).name or "vw-memes.zip"
-    if not name.lower().endswith(".zip"):
-        name = f"{name}.zip"
-    path = target_dir / name
-    index = 2
-    while path.exists():
-        path = target_dir / f"{name[:-4]}-{index}.zip"
-        index += 1
-    tmp = target_dir / f".{name}.tmp"
+    tmp, path = _unique_pack_path(directory, filename)
     tmp.write_bytes(bytes(blob))
     os.replace(tmp, path)
     return path
@@ -166,6 +249,22 @@ def resolve_pack(directory: str | os.PathLike, name: str) -> Path:
     if not path.is_file():
         raise ValueError("找不到这个压缩包")
     return path
+
+
+def read_pack_manifest(path: str | os.PathLike) -> dict[str, Any]:
+    """仅读取压缩包里的 manifest.json 与格式校验，不把图片一次性读进内存。"""
+
+    with zipfile.ZipFile(path, "r") as archive:
+        names = archive.namelist()
+        if MANIFEST not in names:
+            raise ValueError("缺少 manifest.json（这不是 VW 导出的表情包）")
+        try:
+            manifest = json.loads(archive.read(MANIFEST).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"manifest.json 读不出来：{exc}") from exc
+        if not isinstance(manifest, dict) or str(manifest.get("format") or "") != FORMAT:
+            raise ValueError("manifest.json 的格式不对")
+        return manifest
 
 
 def unpack(blob: bytes) -> tuple[dict[str, Any], dict[str, bytes]]:

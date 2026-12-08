@@ -3,6 +3,13 @@
 from __future__ import annotations
 
 from typing import Any
+from pathlib import Path
+import base64
+import io
+import os
+import re
+import time
+import uuid
 from ...core import action_discovery as action_discovery_policy
 from ...core import migrations as migration_policy
 from ...core import world_change
@@ -931,3 +938,287 @@ class WorldConfigController(BaseController):
         if guard is not None:
             return guard
         return json_response({"ok": True, "removed": self.store.clear_history()})
+
+    # ---------------- 全局设置看板自定义背景图库 ----------------
+
+    _UI_BG_NAME_RE = re.compile(
+        r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\.(png|jpg|jpeg|webp|gif)$",
+        re.IGNORECASE,
+    )
+    _UI_BG_MAX_BYTES = 12 * 1024 * 1024
+
+    def _ui_bg_dir(self) -> Path:
+        root = Path(self.store.data_dir) / "ui_backgrounds"
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def _safe_ui_bg_name(self, name: Any) -> str:
+        raw = str(name or "").strip()
+        if raw.startswith("custom:"):
+            raw = raw[7:].strip()
+        if not raw or ".." in raw or "/" in raw or "\\" in raw:
+            return ""
+        if not self._UI_BG_NAME_RE.match(raw):
+            return ""
+        return raw
+
+    @staticmethod
+    def _ui_bg_mime(ext: str) -> str:
+        return {
+            "png": "image/png",
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "webp": "image/webp",
+            "gif": "image/gif",
+        }.get(ext.lower().lstrip("."), "image/png")
+
+    def _ui_bg_index_path(self) -> Path:
+        return self._ui_bg_dir() / "index.json"
+
+    def _read_ui_bg_index(self) -> dict[str, str]:
+        path = self._ui_bg_index_path()
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text("utf-8"))
+        except Exception:
+            return {}
+        names = data.get("names") if isinstance(data, dict) else {}
+        if not isinstance(names, dict):
+            return {}
+        return {str(k): str(v) for k, v in names.items() if k and v}
+
+    def _write_ui_bg_index(self, names: dict[str, str]) -> None:
+        path = self._ui_bg_index_path()
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"names": names}, ensure_ascii=False, indent=2), "utf-8")
+        os.replace(tmp, path)
+
+    def _make_ui_bg_thumb(self, raw: bytes, ext: str) -> str:
+        mime = self._ui_bg_mime(ext)
+        if ext.lower() == "gif":
+            return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+        try:
+            from PIL import Image, ImageOps  # type: ignore
+
+            with Image.open(io.BytesIO(raw)) as img:
+                img = ImageOps.exif_transpose(img)
+                if img.width > 420:
+                    ratio = 420.0 / float(img.width)
+                    new_h = max(1, int(img.height * ratio))
+                    img = img.resize((420, new_h), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                if img.mode in ("RGBA", "LA", "P") and ext.lower() in ("png", "webp"):
+                    fmt = "WEBP" if ext.lower() == "webp" else "PNG"
+                    out_mime = self._ui_bg_mime(fmt)
+                    img.save(buf, format=fmt)
+                else:
+                    if img.mode != "RGB":
+                        img = img.convert("RGB")
+                    out_mime = "image/jpeg"
+                    img.save(buf, format="JPEG", quality=84, optimize=True)
+                return f"data:{out_mime};base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+        except Exception:
+            return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+    def _decode_ui_bg_upload(self, data_str: str) -> tuple[bytes, str]:
+        text = str(data_str or "").strip()
+        if not text:
+            raise ValueError("请选择需要上传的图片文件")
+        declared_ext = ""
+        if text.startswith("data:"):
+            header, sep, body = text.partition(",")
+            if not sep or ";base64" not in header.lower():
+                raise ValueError("仅支持 Base64 编码的图片数据")
+            mime_part = header[5:].split(";", 1)[0].strip().lower()
+            declared_ext = {
+                "image/png": "png",
+                "image/jpeg": "jpg",
+                "image/jpg": "jpg",
+                "image/webp": "webp",
+                "image/gif": "gif",
+            }.get(mime_part, "")
+            if not declared_ext:
+                raise ValueError("仅支持 PNG / JPG / WebP / GIF 格式图片")
+            text = body
+        try:
+            raw = base64.b64decode(text, validate=True)
+        except Exception as exc:
+            raise ValueError("图片数据解码失败") from exc
+        if not raw:
+            raise ValueError("图片内容为空")
+        if len(raw) > self._UI_BG_MAX_BYTES:
+            raise ValueError("单张背景图片不能超过 12 MB")
+
+        # 优先借助 Pillow 校验图文件头并做大图缩放与 EXIF 正向化
+        try:
+            from PIL import Image, ImageOps  # type: ignore
+
+            with Image.open(io.BytesIO(raw)) as probe:
+                fmt = str(probe.format or "").upper()
+                probe.verify()
+            ext = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp", "GIF": "gif"}.get(fmt, "")
+            if not ext:
+                raise ValueError("仅支持 PNG / JPG / WebP / GIF 格式图片")
+            if ext == "gif":
+                return raw, "gif"
+            with Image.open(io.BytesIO(raw)) as img:
+                transposed = ImageOps.exif_transpose(img)
+                resized = transposed.width > 1920
+                if resized:
+                    ratio = 1920.0 / float(transposed.width)
+                    new_h = max(1, int(transposed.height * ratio))
+                    transposed = transposed.resize((1920, new_h), Image.Resampling.LANCZOS)
+                if resized or len(raw) > 2 * 1024 * 1024:
+                    buf = io.BytesIO()
+                    if ext == "png":
+                        transposed.save(buf, format="PNG", optimize=True)
+                    elif ext == "webp":
+                        transposed.save(buf, format="WEBP", quality=88)
+                    else:
+                        if transposed.mode != "RGB":
+                            transposed = transposed.convert("RGB")
+                        transposed.save(buf, format="JPEG", quality=88, optimize=True)
+                    return buf.getvalue(), ext
+            return raw, ext
+        except ImportError:
+            if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                return raw, "png"
+            if raw.startswith(b"\xff\xd8\xff"):
+                return raw, "jpg"
+            if raw.startswith((b"GIF87a", b"GIF89a")):
+                return raw, "gif"
+            if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+                return raw, "webp"
+            if declared_ext:
+                raise ValueError("无法识别该图片文件格式")
+            raise ValueError("仅支持 PNG / JPG / WebP / GIF 格式图片")
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError("图片文件解析失败，请更换有效图片") from exc
+
+    async def api_ui_backgrounds(self):
+        guard = self._guard()
+        if guard is not None:
+            return guard
+        bg_dir = self._ui_bg_dir()
+        names_map = self._read_ui_bg_index()
+        rows: list[tuple[float, dict[str, Any]]] = []
+        for entry in bg_dir.iterdir():
+            if not entry.is_file():
+                continue
+            fname = self._safe_ui_bg_name(entry.name)
+            if not fname:
+                continue
+            try:
+                stat = entry.stat()
+                raw = entry.read_bytes()
+            except Exception:
+                continue
+            ext = fname.rsplit(".", 1)[-1].lower()
+            rows.append(
+                (
+                    stat.st_mtime,
+                    {
+                        "id": f"custom:{fname}",
+                        "filename": fname,
+                        "name": names_map.get(fname) or fname.rsplit(".", 1)[0],
+                        "size_bytes": len(raw),
+                        "mtime": int(stat.st_mtime),
+                        "thumb_url": self._make_ui_bg_thumb(raw, ext),
+                    },
+                )
+            )
+        rows.sort(key=lambda pair: pair[0], reverse=True)
+        return json_response({"ok": True, "items": [item for _, item in rows]})
+
+    async def api_ui_background_file(self):
+        guard = self._guard()
+        if guard is not None:
+            return guard
+        fname = self._safe_ui_bg_name(request.query.get("name", ""))
+        if not fname:
+            return error_response("背景图片文件名不合法", status_code=400)
+        bg_dir = self._ui_bg_dir().resolve()
+        target = (bg_dir / fname).resolve()
+        if target.parent != bg_dir or not target.is_file():
+            return json_response({"ok": False, "reason": "背景图片不存在"}, status=404)
+        ext = fname.rsplit(".", 1)[-1].lower()
+        mime = self._ui_bg_mime(ext)
+        raw = target.read_bytes()
+        return json_response(
+            {
+                "ok": True,
+                "id": f"custom:{fname}",
+                "filename": fname,
+                "mime": mime,
+                "size_bytes": len(raw),
+                "data_url": f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}",
+            }
+        )
+
+    async def api_ui_background_upload(self):
+        payload = await request.json(default={}) or {}
+        guard = self._guard(payload)
+        if guard is not None:
+            return guard
+        if not isinstance(payload, dict):
+            return error_response("请求体格式不正确", status_code=400)
+        try:
+            raw, ext = self._decode_ui_bg_upload(str(payload.get("data") or ""))
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+
+        bg_dir = self._ui_bg_dir().resolve()
+        fname = f"bg_{int(time.time())}_{uuid.uuid4().hex[:8]}.{ext}"
+        target = (bg_dir / fname).resolve()
+        tmp = (bg_dir / f"{fname}.tmp").resolve()
+        tmp.write_bytes(raw)
+        os.replace(tmp, target)
+
+        raw_name = " ".join(str(payload.get("name") or "").split())
+        display = (raw_name.rsplit(".", 1)[0] if "." in raw_name else raw_name)[:40] or "自定义背景"
+        names_map = self._read_ui_bg_index()
+        names_map[fname] = display
+        self._write_ui_bg_index(names_map)
+
+        mime = self._ui_bg_mime(ext)
+        data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+        return json_response(
+            {
+                "ok": True,
+                "item": {
+                    "id": f"custom:{fname}",
+                    "filename": fname,
+                    "name": display,
+                    "size_bytes": len(raw),
+                    "mtime": int(time.time()),
+                    "thumb_url": self._make_ui_bg_thumb(raw, ext),
+                    "data_url": data_url,
+                },
+            }
+        )
+
+    async def api_ui_background_delete(self):
+        payload = await request.json(default={}) or {}
+        guard = self._guard(payload)
+        if guard is not None:
+            return guard
+        if not isinstance(payload, dict):
+            return error_response("请求体格式不正确", status_code=400)
+        fname = self._safe_ui_bg_name(payload.get("name") or "")
+        if not fname:
+            return error_response("背景图片文件名不合法", status_code=400)
+        bg_dir = self._ui_bg_dir().resolve()
+        target = (bg_dir / fname).resolve()
+        if target.parent != bg_dir:
+            return error_response("背景图片路径不合法", status_code=400)
+        existed = target.is_file()
+        if existed:
+            target.unlink()
+        names_map = self._read_ui_bg_index()
+        if fname in names_map:
+            names_map.pop(fname, None)
+            self._write_ui_bg_index(names_map)
+        return json_response({"ok": True, "removed": existed})

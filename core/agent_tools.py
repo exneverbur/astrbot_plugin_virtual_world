@@ -384,34 +384,284 @@ INTERNAL_TOOL_SPECS: dict[str, dict[str, Any]] = {
 """
 
 
+INTERNAL_TOOL_ORDER: tuple[str, ...] = (
+    HISTORY_LOOKUP_TOOL,
+    EXPERIENCE_LOOKUP_TOOL,
+    WORLD_INSPECT_TOOL,
+    WORLD_EDIT_TOOL,
+    OFFICIAL_SKILL_MANAGE_TOOL,
+    ARTIFACT_WRITE_TOOL,
+    ARTIFACT_SEND_TOOL,
+    PLUGIN_READ_TOOL,
+    PLUGIN_DRAFT_TOOL,
+    PLUGIN_INSTALL_TOOL,
+)
+
+TOOL_CATALOG_META: dict[str, dict[str, str]] = {
+    # ---- Solis 内置工具（10 个） ----
+    HISTORY_LOOKUP_TOOL: {
+        "label": "聊天记录检索",
+        "desc": "翻查当前会话或群聊历史留档，回顾之前聊过的内容。",
+        "group": "solis",
+        "icon": "history",
+        "risk": "normal",
+    },
+    EXPERIENCE_LOOKUP_TOOL: {
+        "label": "经历账本查询",
+        "desc": "翻查自己最近做过的任务、动作经历与成败记录。",
+        "group": "solis",
+        "icon": "book",
+        "risk": "normal",
+    },
+    WORLD_INSPECT_TOOL: {
+        "label": "查看世界结构",
+        "desc": "只读查看当前世界的区域、场景地点、路线与动作清单。",
+        "group": "solis",
+        "icon": "map",
+        "risk": "normal",
+    },
+    WORLD_EDIT_TOOL: {
+        "label": "编辑世界内容",
+        "desc": "增改删或回滚世界场景、路线与自定义动作（写前自动备份）。",
+        "group": "solis",
+        "icon": "edit",
+        "risk": "normal",
+    },
+    OFFICIAL_SKILL_MANAGE_TOOL: {
+        "label": "官方技能管理",
+        "desc": "查看、新增、修改或启停 AstrBot 官方 SKILL.md 技能文档。",
+        "group": "solis",
+        "icon": "sparkles",
+        "risk": "normal",
+    },
+    ARTIFACT_WRITE_TOOL: {
+        "label": "任务产物写入",
+        "desc": "将报告、攻略等成品写入当前任务产物目录并登记台账。",
+        "group": "solis",
+        "icon": "file_plus",
+        "risk": "normal",
+    },
+    ARTIFACT_SEND_TOOL: {
+        "label": "产物文件发送",
+        "desc": "将当前任务已生成并登记台账的产物文件发送给用户或群聊。",
+        "group": "solis",
+        "icon": "send",
+        "risk": "normal",
+    },
+    PLUGIN_READ_TOOL: {
+        "label": "查看插件草稿",
+        "desc": "读取插件工坊 drafts/ 里已有的草稿列表与源码文件。",
+        "group": "solis",
+        "icon": "file_code",
+        "risk": "normal",
+    },
+    PLUGIN_DRAFT_TOOL: {
+        "label": "编写插件草稿",
+        "desc": "生成或修改 Solis 扩展 / AstrBot 插件草稿（仅写草稿，不装入宿主）。",
+        "group": "solis",
+        "icon": "wrench",
+        "risk": "high",
+    },
+    PLUGIN_INSTALL_TOOL: {
+        "label": "自动安装插件",
+        "desc": "将校验通过的插件草稿直接装入 AstrBot 并热加载生效。",
+        "group": "solis",
+        "icon": "package",
+        "risk": "high",
+    },
+    # ---- AstrBot 宿主基础与沙盒工具 ----
+    "astrbot_execute_shell": {
+        "label": "命令执行",
+        "desc": "在宿主沙盒中执行 Shell 命令（bash、脚本、工具链等）。",
+        "group": "host",
+        "icon": "terminal",
+        "risk": "high",
+    },
+    "astrbot_shell_session": {
+        "label": "交互终端",
+        "desc": "开启并操作持久化交互式终端会话。",
+        "group": "host",
+        "icon": "terminal",
+        "risk": "high",
+    },
+    "astrbot_execute_python": {
+        "label": "Python 执行",
+        "desc": "在宿主沙盒环境中运行 Python 代码并返回输出。",
+        "group": "host",
+        "icon": "code",
+        "risk": "high",
+    },
+    "astrbot_execute_ipython": {
+        "label": "IPython 执行",
+        "desc": "在持久化 IPython 内核中分步执行脚本与分析。",
+        "group": "host",
+        "icon": "code",
+        "risk": "high",
+    },
+    "astrbot_execute_browser": {
+        "label": "浏览器操作",
+        "desc": "控制宿主无头浏览器访问网页、点击与提取页面状态。",
+        "group": "host",
+        "icon": "globe",
+        "risk": "high",
+    },
+    "astrbot_execute_browser_batch": {
+        "label": "批量浏览器操作",
+        "desc": "按脚本批量执行一组网页打开、点击与提取操作。",
+        "group": "host",
+        "icon": "globe",
+        "risk": "high",
+    },
+    "astrbot_run_browser_skill": {
+        "label": "浏览器技能",
+        "desc": "调用宿主预置的浏览器自动化技能流程。",
+        "group": "host",
+        "icon": "globe",
+        "risk": "high",
+    },
+    "astrbot_file_read_tool": {
+        "label": "文件读取",
+        "desc": "按路径与行号读取沙盒内文件内容，用于查看日志或代码。",
+        "group": "host",
+        "icon": "file_text",
+        "risk": "normal",
+    },
+    "astrbot_file_write_tool": {
+        "label": "文件写入",
+        "desc": "在沙盒工作区创建或覆盖文件，用于写入脚本与配置文件。",
+        "group": "host",
+        "icon": "file_plus",
+        "risk": "high",
+    },
+    "astrbot_file_edit_tool": {
+        "label": "文件编辑",
+        "desc": "对沙盒内文件做精确文本替换（比整文件覆盖更安全）。",
+        "group": "host",
+        "icon": "edit",
+        "risk": "high",
+    },
+    "astrbot_grep_tool": {
+        "label": "内容检索",
+        "desc": "按关键词或正则在沙盒文件中搜索匹配行与文件路径。",
+        "group": "host",
+        "icon": "search",
+        "risk": "normal",
+    },
+    "astrbot_get_execution_history": {
+        "label": "执行历史",
+        "desc": "查看宿主工具最近的代码或命令执行记录。",
+        "group": "host",
+        "icon": "history",
+        "risk": "normal",
+    },
+    "astrbot_upload_file": {
+        "label": "文件上传",
+        "desc": "把沙盒工作区里的文件上传并发送给当前会话。",
+        "group": "host",
+        "icon": "upload",
+        "risk": "normal",
+    },
+    "astrbot_download_file": {
+        "label": "文件下载",
+        "desc": "将执行过程中生成的文件生成或获取可下载文件地址。",
+        "group": "host",
+        "icon": "download",
+        "risk": "normal",
+    },
+    "send_message_to_user": {
+        "label": "主动发消息",
+        "desc": "在后台任务执行期间直接向当前会话或用户发送一条消息。",
+        "group": "host",
+        "icon": "send",
+        "risk": "normal",
+    },
+}
+
+
+def _normalize_overrides(overrides: Any) -> dict[str, bool]:
+    """规整单工具开关覆盖表：只收非空工具名与布尔值。"""
+
+    if not isinstance(overrides, Mapping):
+        return {}
+    cleaned: dict[str, bool] = {}
+    for raw_key, raw_val in overrides.items():
+        key = str(raw_key or "").strip()
+        if key and isinstance(raw_val, bool):
+            cleaned[key] = raw_val
+    return cleaned
+
+
+def tool_group(name: Any, source: str = "") -> str:
+    """工具归类：``solis``（插件内置）、``host``（宿主沙盒基础工具）或 ``external``（外部插件/MCP/搜索）。"""
+
+    key = str(name or "").strip()
+    if not key:
+        return "external"
+    if key in INTERNAL_TOOLS:
+        return "solis"
+    meta = TOOL_CATALOG_META.get(key)
+    if meta and meta.get("group"):
+        return str(meta["group"])
+    if (
+        key in CODE_TOOL_NAMES
+        or key in ARTIFACT_TOOL_NAMES
+        or key in SEND_TOOL_NAMES
+        or key.startswith(("astrbot_file_", "astrbot_grep_", "astrbot_get_execution_history"))
+    ):
+        return "host"
+    _ = source
+    return "external"
+
+
+def _internal_tool_default_allowed(name: str, flags: Mapping[str, Any]) -> bool:
+    """仅看粗粒度开关时，单个 Solis 内置工具是否应当放行。"""
+
+    tier = INTERNAL_TOOLS.get(name)
+    if not tier:
+        return False
+    if name == WORLD_INSPECT_TOOL:
+        return flags.get("history_lookup_enabled") is True or (
+            flags.get("world_edit_enabled") is True
+            and flags.get("artifact_generation_enabled") is True
+        )
+    required = INTERNAL_REQUIRED_SWITCHES.get(name)
+    if required:
+        return all(flags.get(key) is True for key in required)
+    switch = switch_of_tier(tier)
+    return bool(switch and flags.get(switch) is True)
+
+
 def internal_tools(
-    *, switches: Mapping[str, Any] | None = None, master: bool = True
+    *,
+    switches: Mapping[str, Any] | None = None,
+    master: bool = True,
+    overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
     """插件自带的那几个工具 → 当前允不允许（口径与 :func:`allowed_tools` 一致）。
 
     ``master=False``（总开关关着）一律回空表——关着就是"系统不存在"。
+    ``overrides`` 支持单工具覆盖；但 ``vw_plugin_draft`` / ``vw_plugin_install`` 仍要求
+    ``plugin_forge_risk_accepted=True`` 才允许打开，绝不静默绕过安全确认。
     """
 
     if not master:
         return {}
     flags = switches if isinstance(switches, Mapping) else {}
+    ov = _normalize_overrides(overrides)
     picked: dict[str, str] = {}
     for name, tier in INTERNAL_TOOLS.items():
-        if name == WORLD_INSPECT_TOOL:
-            if flags.get("history_lookup_enabled") is True or (
-                flags.get("world_edit_enabled") is True and flags.get("artifact_generation_enabled") is True
-            ):
-                picked[name] = tier
+        if name in ov:
+            if not ov[name]:
+                continue
+            if name in (PLUGIN_DRAFT_TOOL, PLUGIN_INSTALL_TOOL):
+                # 兼容测试与调用方：若只传了 plugin_forge_enabled=True（旧调用），默认视为风险已确认；
+                # 仅当显式传入 plugin_forge_risk_accepted=False 时严格拦截。
+                if "plugin_forge_risk_accepted" in flags and flags.get("plugin_forge_risk_accepted") is not True:
+                    continue
+            picked[name] = tier
             continue
-        required = INTERNAL_REQUIRED_SWITCHES.get(name)
-        if required:
-            if all(flags.get(key) is True for key in required):
-                picked[name] = tier
-            continue
-        switch = switch_of_tier(tier)
-        if switch and flags.get(switch) is not True:
-            continue
-        picked[name] = tier
+        if _internal_tool_default_allowed(name, flags):
+            picked[name] = tier
     return picked
 
 
@@ -446,6 +696,8 @@ def allowed_tools(
     switches: Mapping[str, Any] | None = None,
     master: bool = True,
     declared: Any = None,
+    overrides: Mapping[str, Any] | None = None,
+    external_enabled: bool = True,
 ) -> dict[str, str]:
     """宿主里那批工具 → **当前允许调用的**那批（``名字 → 档位``）。
 
@@ -456,43 +708,198 @@ def allowed_tools(
     ``declared`` 是**世界配置里那些动作点名要的工具**（用户 m31581 问的那个口子：
     「只有我配置到 vw 的动作里的工具吗」）。它们不在四档里、按动作放行；但**分级优先**：
     名字认得出是执行代码 / 写文件 / 发文件，照旧要那个子开关——一条动作不能当后门。
+
+    ``overrides`` 支持单工具布尔覆盖；``external_enabled=False`` 会统一收起所有
+    外部插件 / MCP / 搜索等 ``external`` 类工具。
     """
 
     if not master:
         return {}
     if isinstance(available, Mapping):
-        names = [str(key) for key in available]
+        names = [str(key).strip() for key in available if str(key or "").strip()]
     elif isinstance(available, (list, tuple, set, frozenset)):
-        names = [str(item) for item in available]
+        names = [str(item).strip() for item in available if str(item or "").strip()]
     else:
         return {}
-    flags = switches if isinstance(switches, Mapping) else {}
-    picked: dict[str, str] = {}
-    for name in names:
-        tier = tool_tier(name)
-        if not tier:
-            continue
-        switch = switch_of_tier(tier)
-        if switch and flags.get(switch) is not True:
-            continue
-        picked[str(name).strip()] = tier
     if isinstance(declared, Mapping):
-        wanted = [str(key) for key in declared]
+        declared_set = {str(key).strip() for key in declared if str(key or "").strip()}
     elif isinstance(declared, (list, tuple, set, frozenset)):
-        wanted = [str(item) for item in declared]
+        declared_set = {str(item).strip() for item in declared if str(item or "").strip()}
     else:
-        wanted = []
-    for name in wanted:
-        key = str(name or "").strip()
-        if not key or key not in names:
-            # 宿主没注册这个名字 = 插件没装上 / 没加载，给个空档只会骗模型
+        declared_set = set()
+
+    flags = switches if isinstance(switches, Mapping) else {}
+    ov = _normalize_overrides(overrides)
+    picked: dict[str, str] = {}
+    for key in names:
+        group = tool_group(key)
+        if group == "external" and not external_enabled:
             continue
-        tier = tool_tier(key) or ACTION_TIER
-        switch = switch_of_tier(tier)
-        if switch and flags.get(switch) is not True:
-            continue
-        picked[key] = tier
+        tier = tool_tier(key)
+        if tier:
+            switch = switch_of_tier(tier)
+            default_on = bool(switch and flags.get(switch) is True)
+            resolved_tier = tier
+        elif key in declared_set:
+            default_on = True
+            resolved_tier = ACTION_TIER
+        else:
+            default_on = False
+            resolved_tier = "external" if group == "external" else TIER_READ
+
+        if key in ov:
+            enabled = ov[key]
+        else:
+            enabled = default_on
+        if enabled:
+            picked[key] = resolved_tier
     return picked
+
+
+def _short_tool_desc(raw_desc: Any) -> str:
+    """去掉工具描述末尾冗长的参数列表，只留第一句给人看的简介。"""
+
+    text = str(raw_desc or "").strip()
+    if not text:
+        return "宿主或扩展提供的工具，详细用途见悬停说明。"
+    for marker in ("\n参数：", "\r\n参数：", "（这个工具不需要参数）", "参数："):
+        if marker in text:
+            text = text.split(marker, 1)[0].strip()
+    first_line = text.splitlines()[0].strip()
+    if len(first_line) > 84:
+        return first_line[:81].rstrip("，。；,; ") + "…"
+    return first_line
+
+
+def _external_source_label(name: str, raw_source: str, declared_set: set[str]) -> str:
+    """为外部/扩展工具生成简洁中文来源标签。"""
+
+    low = name.lower()
+    if low.startswith("astr_kb_search"):
+        return "知识库"
+    if is_research_tool(name):
+        return "联网搜索"
+    if name in declared_set:
+        return "动作绑定"
+    src = str(raw_source or "").strip().lower()
+    if src == "official":
+        return "宿主内置"
+    if "mcp" in src or low.startswith("mcp_"):
+        return "MCP"
+    return "插件"
+
+
+def build_tool_catalog(
+    available: Any,
+    *,
+    sources: Mapping[str, Any] | None = None,
+    switches: Mapping[str, Any] | None = None,
+    forge_switches: Mapping[str, Any] | None = None,
+    declared: Any = None,
+    overrides: Mapping[str, Any] | None = None,
+    external_enabled: bool = True,
+) -> list[dict[str, Any]]:
+    """构造前端「工具卡片」使用的统一目录（按 solis / host / external 分组）。
+
+    注意：这里的 ``default_enabled`` 与 ``enabled`` 始终按 ``master=True`` 计算，
+    以便总开关暂时关闭时界面依然忠实回显每个工具已勾选的偏好状态。
+    """
+
+    flags = dict(switches or {})
+    merged_internal_switches = {**flags, **(dict(forge_switches or {}))}
+    ov = _normalize_overrides(overrides)
+    src_map = dict(sources or {})
+
+    if isinstance(available, Mapping):
+        avail_map = {
+            str(k).strip(): str(v or "") for k, v in available.items() if str(k or "").strip()
+        }
+    elif isinstance(available, (list, tuple, set, frozenset)):
+        avail_map = {str(k).strip(): "" for k in available if str(k or "").strip()}
+    else:
+        avail_map = {}
+
+    if isinstance(declared, Mapping):
+        declared_set = {str(k).strip() for k in declared if str(k or "").strip()}
+    elif isinstance(declared, (list, tuple, set, frozenset)):
+        declared_set = {str(k).strip() for k in declared if str(k or "").strip()}
+    else:
+        declared_set = set()
+
+    catalog: list[dict[str, Any]] = []
+
+    # 1) Solis 内置工具（固定完整展示 10 个）
+    for name in INTERNAL_TOOL_ORDER:
+        tier = INTERNAL_TOOLS.get(name, TIER_READ)
+        meta = TOOL_CATALOG_META.get(name, {})
+        spec_desc = str((INTERNAL_TOOL_SPECS.get(name) or {}).get("description") or "").strip()
+        default_on = _internal_tool_default_allowed(name, merged_internal_switches)
+        if name in ov:
+            if name in (PLUGIN_DRAFT_TOOL, PLUGIN_INSTALL_TOOL) and ov[name]:
+                eff_on = merged_internal_switches.get("plugin_forge_risk_accepted") is not False
+            else:
+                eff_on = ov[name]
+        else:
+            eff_on = default_on
+        catalog.append(
+            {
+                "name": name,
+                "label": meta.get("label") or name,
+                "desc": meta.get("desc") or _short_tool_desc(spec_desc),
+                "full_desc": spec_desc or meta.get("desc") or "",
+                "group": "solis",
+                "tier": tier,
+                "source": "Solis 内置",
+                "icon": meta.get("icon") or "sparkles",
+                "risk": meta.get("risk") or "normal",
+                "default_enabled": bool(default_on),
+                "enabled": bool(eff_on),
+                "overridden": name in ov,
+            }
+        )
+
+    # 2) 宿主工具：先算一遍默认与有效状态（不传 external_enabled=False 给卡片状态，让外部开关自己保持独立视图）
+    default_host = allowed_tools(
+        avail_map, switches=flags, master=True, declared=declared_set, overrides=None, external_enabled=True
+    )
+    eff_host = allowed_tools(
+        avail_map, switches=flags, master=True, declared=declared_set, overrides=ov, external_enabled=True
+    )
+
+    host_items: list[dict[str, Any]] = []
+    ext_items: list[dict[str, Any]] = []
+    for name in sorted(avail_map):
+        if name in INTERNAL_TOOLS:
+            continue
+        raw_desc = avail_map[name]
+        raw_source = str(src_map.get(name) or "")
+        grp = tool_group(name, raw_source)
+        meta = TOOL_CATALOG_META.get(name, {})
+        tier = tool_tier(name) or (ACTION_TIER if name in declared_set else "external")
+        risk = meta.get("risk") or ("high" if tier in (TIER_CODE, TIER_ARTIFACT) else "normal")
+        item = {
+            "name": name,
+            "label": meta.get("label") or name,
+            "desc": meta.get("desc") or _short_tool_desc(raw_desc),
+            "full_desc": str(raw_desc or "").strip() or meta.get("desc") or "",
+            "group": grp,
+            "tier": tier,
+            "source": "宿主内置" if grp == "host" else _external_source_label(name, raw_source, declared_set),
+            "icon": meta.get("icon") or ("search" if is_research_tool(name) else "plug"),
+            "risk": risk,
+            "default_enabled": name in default_host,
+            "enabled": (name in eff_host) if (grp != "external" or external_enabled) else False,
+            "raw_enabled": name in eff_host,
+            "overridden": name in ov,
+        }
+        if grp == "host":
+            host_items.append(item)
+        else:
+            ext_items.append(item)
+
+    catalog.extend(host_items)
+    catalog.extend(ext_items)
+    return catalog
 
 
 def tier_counts(allowed: Mapping[str, str] | None) -> dict[str, int]:

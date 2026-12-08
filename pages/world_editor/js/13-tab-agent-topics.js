@@ -153,8 +153,52 @@ function agentToolSourceText(raw) {
   return `开关关着：${off.join("、")}（在「全局设置 → Agent」里开）`;
 }
 
-/** Agent 的只读详情：工具名单 / 任务与产物 / 最近错误都收在卡片里的 details。 */
+/** 工具名 → 中文显示（供调用记录、概览卡片共用）。 */
+function agentToolDisplayName(name) {
+  const key = String(name || "").trim();
+  if (!key) return "（未命名工具）";
+  const catalog = (ui.lastAgentInfo && ui.lastAgentInfo.tools && ui.lastAgentInfo.tools.catalog) || [];
+  const found = catalog.find((item) => item && item.name === key);
+  if (found && found.label && found.label !== key) return `${found.label} (${key})`;
+  const fallback =
+    (typeof FALLBACK_SOLIS_TOOL_CATALOG !== "undefined" &&
+      FALLBACK_SOLIS_TOOL_CATALOG.find((item) => item.name === key)) ||
+    (typeof HOST_TOOL_CLIENT_META !== "undefined" && HOST_TOOL_CLIENT_META[key]);
+  if (fallback && fallback.label && fallback.label !== key) return `${fallback.label} (${key})`;
+  return key;
+}
 
+/** 安全复制纯文本到剪贴板（兼容内网 HTTP 环境）。 */
+async function copyPlainText(text, okMsg = "已复制") {
+  const str = String(text || "");
+  if (!str) return;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(str);
+      toast(okMsg);
+      return;
+    }
+  } catch (error) {
+    /* 降级走临时 textarea */
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = str;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand("copy");
+    document.body.removeChild(area);
+    toast(okMsg);
+  } catch (error) {
+    toast("当前浏览器环境不支持自动复制，请手动选中复制");
+  }
+}
+
+/**
+ * 「运行概览」页签：4 张高价值 KPI 卡 + 简洁就绪检查 + 折叠技术参数。
+ */
 function agentFactCards(agent) {
   const info = agent && typeof agent === "object" ? agent : {};
   const obj = (value) => (value && typeof value === "object" ? value : {});
@@ -162,247 +206,389 @@ function agentFactCards(agent) {
   const tools = obj(info.tools);
   const isolation = obj(info.isolation);
   const index = obj(info.index);
+  const ready = obj(info.ready);
+  const world = ui.config.world || {};
   const cards = [];
 
-  // ⓪ 开工条件：缺哪条前提就写哪条，省得人去猜「是不是要在 AstrBot 里开 Agent」。
-  const ready = obj(info.ready);
-  const readyRows = agentReadyRows(info);
-  const readyNote = String(ready.note || "").trim();
-  if (readyNote) readyRows.push(["AstrBot 那边要开什么", readyNote]);
-  if (readyRows.length) {
-    const card = agentCard(
-      ready.ok === true ? "开工条件（都满足了）" : "开工条件（还差几项）",
-      readyRows,
-      "",
-    );
-    // 这卡是整段话里最该先读的：占满一行，别被挤成两三个字一行
-    card.classList.add("agent-card-wide");
-    cards.push(card);
-  }
+  // 1) 顶部 4 张 KPI 卡片
+  const kpiWrap = el("div", "card agent-card agent-card-wide");
+  const kpiGrid = el("div", "agent-kpi-grid");
 
-  // ① 运行参数
-  cards.push(
-    agentCard("运行参数", [
-      ["整件事最多", `${num(budgets.query_total_seconds, 2)} 秒`],
-      ["一次调用最多", `${num(budgets.request_timeout_seconds, 0.8)} 秒`],
-      ["索引批量上限", `${num(budgets.index_batch_seconds, 30)} 秒`],
-      ["最多几步", String(num(info.max_steps, 32))],
-    ]),
+  // KPI 1：运行状态
+  const kpiStatus = el("div", "agent-kpi-card");
+  const blockers = Array.isArray(ready.blockers) ? ready.blockers : [];
+  const dotCls = !info.enabled ? "" : ready.ok === true ? "ok" : "warn";
+  const statusLabel = el("div", "agent-kpi-label");
+  statusLabel.appendChild(el("span", `agent-dot ${dotCls}`));
+  statusLabel.appendChild(el("span", "", "运行状态"));
+  kpiStatus.appendChild(statusLabel);
+  kpiStatus.appendChild(
+    el(
+      "div",
+      "agent-kpi-value",
+      !info.enabled ? "已关闭" : ready.ok === true ? "就绪可用" : `还差 ${blockers.length} 项条件`,
+    ),
   );
+  kpiStatus.appendChild(
+    el(
+      "div",
+      "agent-kpi-sub",
+      !info.enabled
+        ? "打开总开关后才会触发后台任务"
+        : ready.ok === true
+          ? "模型与能力通道已联通"
+          : "请查看下方就绪检查提示",
+    ),
+  );
+  kpiGrid.appendChild(kpiStatus);
 
-  // ② 工具：卡片只放数量与来源，几十个名字进折叠块（限高滚动）
-  const toolRows = [["已允许", `${num(tools.allowed_count, 0)} 个`]];
-  const allowedText = agentListText(tools.allowed);
-  if (allowedText) toolRows.push(["允许清单", allowedText]);
-  const available = (Array.isArray(tools.available) ? tools.available : [])
-    .map((item) => String(item == null ? "" : item).trim())
-    .filter(Boolean);
-  if (available.length) toolRows.push(["宿主里可用", `${available.length} 个`]);
-  const sourceText = agentToolSourceText(tools.sources);
-  if (sourceText) toolRows.push(["按来源", sourceText]);
-  // P0-6：旧「通用工具名单」的对账——孤儿工具必须点名，否则迁移时会悄悄丢
+  // KPI 2：当前模型
+  const kpiModel = el("div", "agent-kpi-card");
+  const provider = obj(info.provider);
+  const modelName = String(provider.resolved || provider.configured || "").trim() || "未配置";
+  const sourceLabel = AGENT_SOURCE_LABELS[String(provider.source || "none")] || String(provider.source || "");
+  kpiModel.appendChild(el("div", "agent-kpi-label", "当前模型"));
+  const modelVal = el("div", "agent-kpi-value", modelName);
+  modelVal.title = modelName;
+  kpiModel.appendChild(modelVal);
+  kpiModel.appendChild(
+    el(
+      "div",
+      "agent-kpi-sub",
+      provider.fallback_reason ? `${sourceLabel}（${provider.fallback_reason}）` : `来源：${sourceLabel}`,
+    ),
+  );
+  kpiGrid.appendChild(kpiModel);
+
+  // KPI 3：已放行工具（点击跳「基础工具」）
+  const kpiTools = el("div", "agent-kpi-card is-link");
+  const summary = agentEnabledSummary(world, info);
+  kpiTools.appendChild(el("div", "agent-kpi-label", "已启用工具"));
+  kpiTools.appendChild(el("div", "agent-kpi-value", `${summary.enabledCount} / ${summary.totalCount} 个`));
+  kpiTools.appendChild(
+    el(
+      "div",
+      "agent-kpi-sub",
+      `Solis ${summary.solisEnabled} · 宿主 ${summary.hostEnabled} · 外部 ${summary.externalEnabled} →`,
+    ),
+  );
+  kpiTools.addEventListener("click", () => showAgentPane("tools"));
+  kpiGrid.appendChild(kpiTools);
+
+  // KPI 4：最近任务与产物（点击跳「任务与产物」）
+  const kpiWork = el("div", "agent-kpi-card is-link");
+  const taskItems = Array.isArray(obj(info.tasks).items) ? obj(info.tasks).items : [];
+  const artItems = Array.isArray(obj(info.artifacts).items) ? obj(info.artifacts).items : [];
+  kpiWork.appendChild(el("div", "agent-kpi-label", "近期任务与产物"));
+  kpiWork.appendChild(el("div", "agent-kpi-value", `${taskItems.length} 任务 · ${artItems.length} 产物`));
+  kpiWork.appendChild(
+    el(
+      "div",
+      "agent-kpi-sub",
+      info.busy === true ? "当前正在执行任务 →" : "点击查看详细执行记录 →",
+    ),
+  );
+  kpiWork.addEventListener("click", () => showAgentPane("work"));
+  kpiGrid.appendChild(kpiWork);
+
+  kpiWrap.appendChild(kpiGrid);
+  cards.push(kpiWrap);
+
+  // 2) 就绪检查卡（全部就绪收成一行绿条；缺项时逐条列出修法）
+  const checks = Array.isArray(ready.checks) ? ready.checks : [];
+  const readyCard = el("div", "card agent-card agent-card-wide");
+  readyCard.appendChild(el("h2", "", "运行前提检查"));
+  if (ready.ok === true) {
+    const okBox = el("div", "agent-ready-banner is-ok");
+    okBox.appendChild(
+      el(
+        "div",
+        "agent-ready-item",
+        `✅ 所有运行前提均已就绪（共检查 ${checks.length || 1} 项，总开关与模型均可用）`,
+      ),
+    );
+    readyCard.appendChild(okBox);
+  } else {
+    const warnBox = el("div", "agent-ready-banner is-warn");
+    const rows = agentReadyRows(info);
+    if (rows.length) {
+      rows.forEach(([title, text]) => {
+        const row = el("div", "agent-ready-item");
+        row.appendChild(el("strong", "", title));
+        row.appendChild(el("span", "", text));
+        warnBox.appendChild(row);
+      });
+    } else {
+      warnBox.appendChild(el("div", "agent-ready-item", "⚠ 当前尚未满足运行条件或总开关未开启"));
+    }
+    const readyNote = String(ready.note || "").trim();
+    if (readyNote) warnBox.appendChild(el("p", "muted", readyNote));
+    readyCard.appendChild(warnBox);
+  }
+  cards.push(readyCard);
+
+  // 3) 折叠技术细节：超时预算、记忆隔离、语义索引与旧名单对账（平时不干扰视线）
+  const techWrap = el("details", "agent-tech-details agent-card-wide");
+  const techSummary = document.createElement("summary");
+  techSummary.textContent = "底层参数与排错诊断（预算 / 语义索引 / 隔离范围）";
+  techWrap.appendChild(techSummary);
+
+  const techGrid = el("div", "agent-tech-grid");
+  const addTechBlock = (title, kvRows) => {
+    const blk = el("div", "agent-tech-block");
+    blk.appendChild(el("h4", "", title));
+    const kv = el("div", "agent-kv");
+    kvRows.forEach(([k, v]) => {
+      kv.appendChild(el("span", "agent-kv-key", k));
+      kv.appendChild(el("span", "agent-kv-val", String(v)));
+    });
+    blk.appendChild(kv);
+    techGrid.appendChild(blk);
+  };
+
+  addTechBlock("执行预算", [
+    ["单次任务上限", `${num(budgets.query_total_seconds, 600)} 秒`],
+    ["单步调用超时", `${num(budgets.request_timeout_seconds, 60)} 秒`],
+    ["单任务最大步数", `${num(info.max_steps, 32)} 步`],
+    ["索引批量上限", `${num(budgets.index_batch_seconds, 30)} 秒`],
+  ]);
+
+  const idxRows = [
+    ["向量模型", index.embedding_configured === true ? "已配置" : "未配置"],
+    ["已索引 / 待处理", `${num(index.indexed, 0)} / ${num(index.pending, 0)}`],
+  ];
+  const indexDim = Number(index.dim || 0);
+  if (indexDim > 0) idxRows.push(["向量维度", `${indexDim} 维`]);
+  if (String(index.space_fingerprint || "").trim()) {
+    idxRows.push(["向量空间", String(index.space_fingerprint).trim()]);
+  }
+  if (String(index.problem || "").trim()) idxRows.push(["未开启原因", String(index.problem).trim()]);
+  if (String(index.last_error || "").trim()) idxRows.push(["最近错误", String(index.last_error).trim()]);
+  addTechBlock("语义索引", idxRows);
+
+  const isoRows = [
+    ["记忆范围模式", String(isolation.memory_scope_mode || "").trim() || "默认"],
+    ["空人设范围", String(isolation.empty_persona_scope || "").trim() || "group"],
+  ];
   const legacy = obj(tools.legacy);
   if (!legacy.error && num((legacy.counts || {}).total, 0) > 0) {
     const orphans = Array.isArray(legacy.orphans) ? legacy.orphans : [];
     const total = num((legacy.counts || {}).total, 0);
-    toolRows.push([
-      "旧通用名单",
-      orphans.length
-        ? `${total} 个，其中 ${orphans.length} 个没有动作认领：${orphans.join("、")}`
-        : `${total} 个，都已有动作认领`,
+    isoRows.push([
+      "旧通用工具对账",
+      orphans.length ? `${total} 个（${orphans.length} 个未认领：${orphans.join("、")}）` : `${total} 个均已认领`,
     ]);
   }
-  if (!num(tools.allowed_count, 0) && available.length) {
-    toolRows.push(["状态", "一个都没放出来"]);
-  }
-  cards.push(
-    agentCard(
-      "工具",
-      toolRows,
-      "还没有可用工具",
-      available,
-      !num(tools.allowed_count, 0) && available.length
-        ? agentSwitchOffText(info.switches) || "四个子开关都关着。"
-        : "",
-    ),
-  );
+  addTechBlock("隔离与兼容诊断", isoRows);
 
-  // ③ 隔离与记忆范围
-  cards.push(
-    agentCard("隔离与记忆范围", [
-      ["记忆范围", String(isolation.memory_scope_mode || "").trim() || "没设置"],
-      ["空人设时的范围", String(isolation.empty_persona_scope || "").trim() || "group"],
-    ]),
-  );
-
-  // ④ 语义索引：卡片保持 3 行；错误进弹窗，别把卡片撑成三倍高
-  const indexRows = [
-    ["向量模型", index.embedding_configured === true ? "已配置" : "没配"],
-    ["向量空间", String(index.space_fingerprint || "").trim() || "未装配"],
-    ["已索引 / 待处理", `${num(index.indexed, 0)} / ${num(index.pending, 0)}`],
-  ];
-  // 维度：0 表示还没装配好。来路写清楚——是宿主自报的，还是供应商配置里填的
-  // （用户 m26700：宿主供应商不一定实现 get_dim，但配置里填的维度是可信的）
-  const indexDim = Number(index.dim || 0);
-  if (indexDim > 0) {
-    const source = String(index.dim_source || "");
-    const where =
-      source === "provider_config" ? "供应商里填的" : source === "get_dim" ? "供应商自报" : "";
-    indexRows.splice(2, 0, ["维度", where ? `${indexDim} 维（${where}）` : `${indexDim} 维`]);
-  }
-  const indexProblem = String(index.problem || "").trim();
-  const lastError = String(index.last_error || "").trim();
-  if (indexProblem) indexRows.push(["为什么没开", "有，展开看"]);
-  if (lastError) indexRows.push(["最近一次错误", "有，展开看"]);
-  const indexCard = agentCard("语义索引", indexRows);
-  if (indexProblem) {
-    const problemMore = el("details", "agent-card-more");
-    problemMore.appendChild(el("summary", "", "为什么没开"));
-    const problemText = el("div", "agent-card-more-text");
-    problemText.appendChild(el("div", "agent-card-more-line", indexProblem));
-    problemMore.appendChild(problemText);
-    indexCard.appendChild(problemMore);
-  }
-  if (lastError) {
-    const indexMore = el("details", "agent-card-more");
-    indexMore.appendChild(el("summary", "", "查看最近错误"));
-    const indexText = el("div", "agent-card-more-text");
-    indexText.appendChild(el("div", "agent-card-more-line", lastError));
-    indexMore.appendChild(indexText);
-    indexCard.appendChild(indexMore);
-  }
-  cards.push(indexCard);
+  techWrap.appendChild(techGrid);
+  cards.push(techWrap);
 
   return cards;
 }
 
-/** 「任务与产物」这一页：任务一卡、产物一卡，各自把条目逐行列出来（用户 m45903）。 */
+/** 任务状态 → 中文标签与语义色调。 */
+function agentTaskStatusBadge(task) {
+  const raw = String((task && (task.status_label || task.status)) || "未知").trim();
+  const code = String((task && task.status) || "").toLowerCase();
+  if (code === "done" || code === "completed" || code === "succeeded" || raw.includes("完成")) {
+    return [raw || "已完成", "ok"];
+  }
+  if (code === "running" || code === "pending" || raw.includes("执行") || raw.includes("进行")) {
+    return [raw || "执行中", "run"];
+  }
+  if (code === "failed" || code === "error" || raw.includes("失败") || raw.includes("出错")) {
+    return [raw || "失败", "bad"];
+  }
+  if (raw.includes("等") || raw.includes("审批") || code.includes("wait")) {
+    return [raw, "warn"];
+  }
+  return [raw || "未记录", "muted"];
+}
+
+/**
+ * 「任务与产物」页签：结构化任务行 + 文件产物卡 + 顶部轻量刷新。
+ */
 function agentWorkCards(agent) {
   const info = agent && typeof agent === "object" ? agent : {};
   const obj = (value) => (value && typeof value === "object" ? value : {});
   const cards = [];
-  [
-    ["任务", obj(info.tasks), agentTaskLine, "还没有任务", "一次让她动手办的事（写插件、查资料、出文件）。"],
-    ["产物", obj(info.artifacts), agentArtifactLine, "还没有产物", "她办完事留下的文件：发出去的、没发出去的都在这里。"],
-  ].forEach(([title, section, render, emptyText, note]) => {
-    const card = el("div", "card agent-card agent-card-wide");
-    card.appendChild(el("h2", "", title));
-    card.appendChild(el("p", "section-note", note));
-    if (title === "任务" && info.busy === true) {
-      // 用户 m10183：她手上压着一件要动手的事时，页面要说清"正在跑"，以及
-      // "你已经叫停/改口、她还没走到检查点"这两种中间态。
-      const control = obj(info.control);
-      const tail = control.cancel
-        ? "（你已经叫停，它下一步就会停）"
-        : control.amend
-          ? `（你已经改口：${String(control.amend).slice(0, 30)}）`
-          : "（这会儿发「算了」或「改成…」会交到它手上）";
-      card.appendChild(el("p", "hint", `正在跑：她手上还有一件事没做完${tail}`));
-    }
-    const box = el("div", "agent-list");
-    const sectionNote = String((section && section.note) || "").trim();
-    const items = Array.isArray(section.items) ? section.items : [];
-    if (!section || section.supported !== true) {
-      box.appendChild(el("p", "muted", sectionNote || emptyText));
-    } else if (sectionNote) {
-      // 读失败 ≠ 没记录
-      box.appendChild(el("p", "muted", `读不出来：${sectionNote}`));
-    } else if (!items.length) {
-      box.appendChild(el("p", "muted", emptyText));
-    } else {
-      const list = el("div", "agent-list-rows");
-      items.forEach((item) => list.appendChild(el("div", "agent-list-row", render(item))));
-      box.appendChild(list);
-      if (items.length >= 20) {
-        box.appendChild(el("p", "muted", `只列了最近 ${items.length} 条。`));
-      }
-    }
-    card.appendChild(box);
-    cards.push(card);
-  });
+
+  // 卡片 1：后台任务
+  const taskSec = obj(info.tasks);
+  const taskItems = Array.isArray(taskSec.items) ? taskSec.items : [];
+  const taskCard = el("div", "card agent-card agent-card-wide");
+  const taskHead = el("div", "agent-card-head-row");
+  taskHead.appendChild(el("h2", "", `后台任务（${taskItems.length}）`));
+  const taskActions = el("div", "agent-card-actions");
+  const refreshBtn = el("button", "ghost small", "刷新");
+  refreshBtn.type = "button";
+  refreshBtn.addEventListener("click", () => loadAgentPage());
+  taskActions.appendChild(refreshBtn);
+  taskHead.appendChild(taskActions);
+  taskCard.appendChild(taskHead);
+  taskCard.appendChild(el("p", "ui-tool-section-sub", "她在后台自主拆步执行的任务（写扩展、查资料、整理文档等）。"));
+
+  if (info.busy === true) {
+    const control = obj(info.control);
+    const tail = control.cancel
+      ? "（已发出叫停指令，会在下一个检查点停止）"
+      : control.amend
+        ? `（已改口：${String(control.amend).slice(0, 36)}）`
+        : "（发送「算了」可叫停，或发送「改成…」中途插话）";
+    const banner = el("div", "agent-live-banner");
+    banner.appendChild(el("span", "agent-dot run"));
+    banner.appendChild(el("span", "", `正在执行任务${tail}`));
+    taskCard.appendChild(banner);
+  }
+
+  const taskNote = String(taskSec.note || "").trim();
+  if (!taskSec || taskSec.supported !== true) {
+    taskCard.appendChild(el("div", "ui-empty-note", taskNote || "任务账本未开启"));
+  } else if (taskNote) {
+    taskCard.appendChild(el("div", "ui-empty-note", `读取失败：${taskNote}`));
+  } else if (!taskItems.length) {
+    taskCard.appendChild(el("div", "ui-empty-note", "还没有执行过后台任务。"));
+  } else {
+    const list = el("div", "agent-item-list");
+    taskItems.forEach((raw) => {
+      const item = obj(raw);
+      const row = el("div", "agent-item-row");
+      const main = el("div", "agent-item-main");
+      const titleRow = el("div", "agent-item-title-row");
+      const [badgeText, badgeTone] = agentTaskStatusBadge(item);
+      titleRow.appendChild(el("span", `agent-status-pill ${badgeTone}`, badgeText));
+      titleRow.appendChild(
+        el("span", "agent-item-title", String(item.goal || "").trim() || String(item.id || "未命名任务")),
+      );
+      main.appendChild(titleRow);
+      const errText = String(item.error || item.note || "").trim();
+      if (errText) main.appendChild(el("div", "agent-item-sub", errText));
+      row.appendChild(main);
+
+      const meta = el("div", "agent-item-meta");
+      const steps = Number(item.steps || 0);
+      if (steps > 0) meta.appendChild(el("span", "", `${Number(item.ok_steps || 0)}/${steps} 步`));
+      const ms = Number(item.duration_ms || 0);
+      if (ms > 0) meta.appendChild(el("span", "", agentDurationText(ms)));
+      row.appendChild(meta);
+      list.appendChild(row);
+    });
+    taskCard.appendChild(list);
+  }
+  cards.push(taskCard);
+
+  // 卡片 2：产物文件
+  const artSec = obj(info.artifacts);
+  const artItems = Array.isArray(artSec.items) ? artSec.items : [];
+  const artCard = el("div", "card agent-card agent-card-wide");
+  const artHead = el("div", "agent-card-head-row");
+  artHead.appendChild(el("h2", "", `任务产物（${artItems.length}）`));
+  artCard.appendChild(artHead);
+  artCard.appendChild(el("p", "ui-tool-section-sub", "任务完成后写入的报告、文档或文件记录。"));
+
+  const artNote = String(artSec.note || "").trim();
+  if (!artSec || artSec.supported !== true) {
+    artCard.appendChild(el("div", "ui-empty-note", artNote || "产物台账未开启"));
+  } else if (artNote) {
+    artCard.appendChild(el("div", "ui-empty-note", `读取失败：${artNote}`));
+  } else if (!artItems.length) {
+    artCard.appendChild(el("div", "ui-empty-note", "还没有生成过任务产物。"));
+  } else {
+    const list = el("div", "agent-item-list");
+    artItems.forEach((raw) => {
+      const item = obj(raw);
+      const row = el("div", "agent-item-row");
+      const main = el("div", "agent-item-main");
+      const titleRow = el("div", "agent-item-title-row");
+      titleRow.appendChild(uiToolSvgIcon("file_text"));
+      titleRow.appendChild(el("span", "agent-item-title", String(item.name || item.id || "未命名文件")));
+      main.appendChild(titleRow);
+
+      const subParts = [];
+      if (String(item.mime || "").trim()) subParts.push(String(item.mime).trim());
+      if (Number(item.size_bytes || 0) > 0) subParts.push(formatBytes(Number(item.size_bytes)));
+      if (subParts.length) main.appendChild(el("div", "agent-item-sub", subParts.join(" · ")));
+      row.appendChild(main);
+
+      const sent = item.sent === true;
+      row.appendChild(el("span", `agent-status-pill ${sent ? "ok" : "muted"}`, sent ? "已发出" : "未发出"));
+      list.appendChild(row);
+    });
+    artCard.appendChild(list);
+  }
+  cards.push(artCard);
+
   return cards;
 }
 
-/** 一条任务的一行摘要：目标 / 状态 / 步数 / 用时（失败原因跟在后面）。 */
-function agentTaskLine(task) {
-  const item = task && typeof task === "object" ? task : {};
-  const bits = [String(item.goal || "").trim() || String(item.id || "未命名任务")];
-  bits.push(String(item.status_label || item.status || "未记录"));
-  const steps = Number(item.steps || 0);
-  if (steps > 0) bits.push(`${Number(item.ok_steps || 0)}/${steps} 步`);
-  const ms = Number(item.duration_ms || 0);
-  if (ms > 0) bits.push(`${Math.round(ms / 1000)} 秒`);
-  const tail = String(item.error || item.note || "").trim();
-  return bits.join("｜") + (tail ? `｜${tail.slice(0, 40)}` : "");
-}
-
-/** 一条产物的一行摘要：文件名 / 类型 / 大小 / 发没发出去。 */
-function agentArtifactLine(artifact) {
-  const item = artifact && typeof artifact === "object" ? artifact : {};
-  const bits = [String(item.name || item.id || "未命名文件")];
-  const mime = String(item.mime || "").trim();
-  if (mime) bits.push(mime);
-  const size = Number(item.size_bytes || 0);
-  if (size > 0) bits.push(formatBytes(size));
-  bits.push(item.sent === true ? "已发出" : "还没发出");
-  return bits.join("｜");
-}
-
-/** 「学习状态」标签：她现在学到了什么、上次整理干了什么、为什么还是 0。 */
+/**
+ * 「学习」页签上半区：紧凑统计条 + 经验卡片。
+ */
 function agentLearningPanel(learning) {
   const data = learning && typeof learning === "object" ? learning : {};
   const counts = data.counts && typeof data.counts === "object" ? data.counts : {};
   const skills = data.skill_counts && typeof data.skill_counts === "object" ? data.skill_counts : {};
   const tidy = data.last_tidy && typeof data.last_tidy === "object" ? data.last_tidy : {};
-  const card = agentCard(
-    "学习状态",
-    [
-      ["能用的经验", `${counts.active || 0} 条（说话时按情境挑相关的几条）`],
-      ["候选经验", `${counts.candidate || 0} 条（证据够了会自动发布）`],
-      ["过时的", `${counts.deprecated || 0} 条（依赖变了，不再教她）`],
-      ["撤销的", `${counts.revoked || 0} 条（你或她明确否掉）`],
-      ["流程", `${skills.active || 0} 条可用 · ${skills.candidate || 0} 条候选`],
-      ["上次整理", tidy.note ? String(tidy.note) : "还没整理过"],
-    ],
-    "",
-    null,
-    String(data.note || "")
-  );
-  // 光有"几条几条"看不出她到底学到了什么（用户 m45903）：把每条经验摆出来
+
+  const card = el("div", "card agent-card agent-card-wide");
+  const head = el("div", "agent-card-head-row");
+  head.appendChild(el("h2", "", "经验积累"));
+  const tidyBtn = el("button", "ghost small", "立即整理");
+  tidyBtn.type = "button";
+  tidyBtn.addEventListener("click", () => tidyKnowledgeNow(tidyBtn));
+  head.appendChild(tidyBtn);
+  card.appendChild(head);
+
+  const strip = el("div", "agent-stat-strip");
+  [
+    ["可用经验", `${counts.active || 0} 条`],
+    ["候选中", `${counts.candidate || 0} 条`],
+    ["过时 / 撤销", `${num(counts.deprecated, 0) + num(counts.revoked, 0)} 条`],
+    ["可用技能流程", `${skills.active || 0} 条`],
+  ].forEach(([label, val]) => {
+    const cell = el("div", "agent-stat-cell");
+    cell.appendChild(el("span", "", label));
+    cell.appendChild(el("strong", "", val));
+    strip.appendChild(cell);
+  });
+  card.appendChild(strip);
+
+  const metaLine = tidy.note ? `上次整理：${tidy.note}` : "";
+  const extraNote = [metaLine, String(data.note || "").trim()].filter(Boolean).join(" · ");
+  if (extraNote) card.appendChild(el("p", "ui-tool-section-sub", extraNote));
+
   const recent = Array.isArray(data.recent) ? data.recent : [];
-  const box = el("div", "agent-learning-list");
   if (!recent.length) {
-    box.appendChild(
-      el("p", "muted", "还没有记下来的经验。经验只从她真的做成的 Agent 任务里提炼（日常闲聊不进这份账）。")
+    card.appendChild(
+      el("div", "ui-empty-note", "还没有积累经验（只有完整跑通 Agent 任务后的成功复盘才会自动沉淀到这里）。"),
     );
   } else {
+    const list = el("div", "agent-item-list");
     recent.forEach((raw) => {
       const item = raw && typeof raw === "object" ? raw : {};
-      const row = el("div", "agent-learning-item");
-      const head = el("div", "agent-skill-head");
-      head.appendChild(el("strong", "", String(item.situation || "（没记情境）")));
-      head.appendChild(el("span", "tag", String(item.status_label || item.status || "")));
-      const confidence = num(item.confidence, 0);
-      if (confidence > 0) head.appendChild(el("span", "badge", `把握 ${confidence}`));
-      const evidence = num(item.evidence, 0);
-      if (evidence > 0) head.appendChild(el("span", "badge", `证据 ${evidence} 条`));
-      row.appendChild(head);
+      const row = el("div", "agent-item-row");
+      const main = el("div", "agent-item-main");
+      const titleRow = el("div", "agent-item-title-row");
+      titleRow.appendChild(el("span", "agent-item-title", String(item.situation || "（未记录情境）")));
+      const statusTxt = String(item.status_label || item.status || "").trim();
+      if (statusTxt) titleRow.appendChild(el("span", "agent-status-pill", statusTxt));
+      const conf = num(item.confidence, 0);
+      if (conf > 0) titleRow.appendChild(el("span", "ui-tool-badge", `把握 ${conf}`));
+      const ev = num(item.evidence, 0);
+      if (ev > 0) titleRow.appendChild(el("span", "ui-tool-badge", `证据 ${ev}`));
+      main.appendChild(titleRow);
+
       const method = String(item.method || "").trim();
-      if (method) row.appendChild(el("p", "agent-learning-method", method));
+      if (method) main.appendChild(el("div", "agent-item-sub", method));
+      row.appendChild(main);
+
       const stamp = num(item.updated_at, 0);
-      if (stamp > 0) row.appendChild(el("p", "muted", `更新于 ${formatStamp(stamp)}`));
-      box.appendChild(row);
+      if (stamp > 0) row.appendChild(el("div", "agent-item-meta", formatStamp(stamp)));
+      list.appendChild(row);
     });
-    if (num(counts.active, 0) + num(counts.candidate, 0) > recent.length) {
-      box.appendChild(el("p", "muted", `只列了最近 ${recent.length} 条。`));
-    }
+    card.appendChild(list);
   }
-  card.appendChild(box);
-  const foot = el("div", "agent-actions");
-  const button = el("button", "btn small", "现在整理一遍");
-  button.addEventListener("click", () => tidyKnowledgeNow(button));
-  foot.appendChild(button);
-  card.appendChild(foot);
   return card;
 }
 
@@ -421,142 +607,247 @@ async function tidyKnowledgeNow(button) {
   }
 }
 
-/** 「技能」卡片：内置 + 提炼出来的流程；内置也能展开看步骤（用户 m5221）。 */
+/** 弹窗新增一条流程技能（替换原先会撑开页面的 9 个内联输入框）。 */
+function openAddSkillDialog() {
+  openFormDialog({
+    title: "新增技能流程",
+    hint: "填好后即刻保存并在任务/对话中生效；带步骤的任务经验也会自动同步到 AstrBot 官方 Skills。",
+    wide: true,
+    fields: [
+      { key: "title", label: "技能标题", placeholder: "例如：查账单之前先确认时间范围" },
+      { key: "triggers", label: "适用触发词（逗号分隔）", placeholder: "例如：查账单, 对不上" },
+      { key: "summary", label: "一句话简介（可选）", placeholder: "例如：发送结果前先核对时间与金额" },
+      { key: "steps", label: "执行步骤（每行一步）", type: "textarea", rows: 5 },
+      { key: "capabilities", label: "需用到的工具（可选，逗号分隔）", placeholder: "例如：deepseek_web_search" },
+      { key: "when_not", label: "什么时候别用（可选）", placeholder: "例如：纯闲聊不涉及查数时" },
+      { key: "verify", label: "完成验证标准（可选）", placeholder: "例如：确保文件生成并可读" },
+    ],
+    confirmText: "保存技能",
+    onSubmit: async (values) => {
+      if (!String(values.title || "").trim() || !String(values.steps || "").trim()) {
+        throw new Error("请至少填写「技能标题」和一行「执行步骤」");
+      }
+      await apiPost("skills/create", values);
+      toast("已保存：新技能现在可用");
+      await loadAgentLearning();
+      return true;
+    },
+  });
+}
+
+/** 「技能库」卡片：来源筛选胶囊 + 2 列卡片网格 + 弹窗查看/新增。 */
 function agentSkillsPanel(rows) {
   const list = Array.isArray(rows) ? rows : [];
+  const filterKey = ui.agentSkillFilter || "all";
+
   const card = el("div", "card agent-card agent-card-wide");
-  const top = el("div", "agent-skill-top");
-  top.appendChild(el("h2", "", `技能（${list.length} 条）`));
-  const formHost = el("div", "agent-skill-form-host");
-  const add = el("button", "btn small", "新增一条流程");
-  add.addEventListener("click", () => agentSkillForm(formHost));
-  top.appendChild(add);
-  // 用户 m12067：内置流程落成插件数据目录里的 skills/*.md，能直接改
-  const folder = el("button", "btn small ghost", "skill 文件夹");
-  folder.addEventListener("click", async () => {
+  const head = el("div", "agent-card-head-row");
+  head.appendChild(el("h2", "", `技能库（${list.length}）`));
+  const actions = el("div", "agent-card-actions");
+
+  const folderBtn = el("button", "ghost small", "打开文件夹");
+  folderBtn.type = "button";
+  folderBtn.addEventListener("click", async () => {
     try {
       const result = await apiPost("skills/folder", {});
       if (result && result.ok) toast(`打开：${result.path || ""}`);
-      else toast(`打不开：${(result && result.reason) || "不知道原因"}`);
+      else toast(`打不开：${(result && result.reason) || "未知原因"}`);
     } catch (error) {
       toast(`打不开：${error && error.message ? error.message : error}`);
     }
   });
-  top.appendChild(folder);
-  card.appendChild(top);
+  actions.appendChild(folderBtn);
+
+  const addBtn = el("button", "primary small", "+ 新增技能");
+  addBtn.type = "button";
+  addBtn.addEventListener("click", () => openAddSkillDialog());
+  actions.appendChild(addBtn);
+  head.appendChild(actions);
+  card.appendChild(head);
+
   card.appendChild(
     el(
       "p",
-      "muted",
-      "这里展示的是 Solis 世界对话与任务流程技能（内置短流程不重复塞进 AstrBot 官方列表）；她实操新学会的技能会自动同步到 AstrBot 官方 Skills（vw_learned_*），而 solis-extension-dev 是随插件自带的官方扩展开发规范。",
+      "ui-tool-section-sub",
+      "Solis 流程技能与自学习固化经验；实操学会的技能会同步至 AstrBot 官方 Skills（vw_learned_*）。",
     ),
   );
-  card.appendChild(formHost);
-  if (!list.length) {
-    card.appendChild(el("p", "muted", "还没有流程：她先把一件事做成，经验攒够之后才会固化。"));
-    return card;
-  }
-  const box = el("div", "agent-skill-list");
-  list.forEach((raw) => {
-    const item = raw && typeof raw === "object" ? raw : {};
-    const official = String(item.source || "") === "official";
-    const row = el("div", "agent-skill");
-    const head = el("div", "agent-skill-head");
-    head.appendChild(el("strong", "", String(item.title || item.skill_id || "未命名流程")));
-    head.appendChild(el("span", "tag", agentSkillStatusText(item.status)));
-    head.appendChild(
-      el("span", "badge", official ? "内置" : String(item.source_label || "自己加的"))
-    );
-    const missing = Array.isArray(item.missing) ? item.missing.filter(Boolean) : [];
-    if (missing.length) head.appendChild(el("span", "badge off", `缺 ${missing.join("、")}`));
-    row.appendChild(head);
-    const triggers = Array.isArray(item.when_to_use)
-      ? item.when_to_use.filter(Boolean)
-      : Array.isArray(item.triggers)
-        ? item.triggers.filter(Boolean)
-        : [];
-    if (triggers.length) {
-      row.appendChild(el("p", "muted", `什么时候用：${triggers.join("、")}`));
+
+  // 来源筛选胶囊
+  const officialCount = list.filter((s) => String((s && s.source) || "") === "official").length;
+  const customCount = list.length - officialCount;
+  const pillsWrap = el("div", "ui-filter-pills");
+  const gridHost = el("div");
+
+  const renderSkillsGrid = () => {
+    const activeFilter = ui.agentSkillFilter || "all";
+    Array.from(pillsWrap.querySelectorAll("button")).forEach((b) => {
+      b.classList.toggle("on", b.dataset.filter === activeFilter);
+    });
+    gridHost.innerHTML = "";
+    const filtered = list.filter((raw) => {
+      const official = String((raw && raw.source) || "") === "official";
+      if (activeFilter === "official") return official;
+      if (activeFilter === "custom") return !official;
+      return true;
+    });
+    if (!filtered.length) {
+      gridHost.appendChild(
+        el("div", "ui-empty-note", "暂无符合条件的技能；她完成 Agent 任务积累经验后会自动固化到这里。"),
+      );
+      return;
     }
-    const steps = Array.isArray(item.steps) ? item.steps.filter(Boolean) : [];
-    const summary = String(item.summary || "").trim();
-    if (summary) row.appendChild(el("p", "muted", summary));
-    // 用户 m9693：步骤/说明/示例/坑太多，展开会把列表撑爆——统一放详情弹窗
-    if (official && String(item.file || "").trim()) {
-      const edit = el("button", "btn small ghost", "改");
-      edit.addEventListener("click", () => editSkillFile(String(item.file), edit));
-      head.appendChild(edit);
-    }
-    const detail = el("button", "btn small ghost", steps.length ? `详情（${steps.length} 步）` : "详情");
-    detail.addEventListener("click", () => openSkillDetail(item));
-    head.appendChild(detail);
-    if (!steps.length && String(item.note || "").trim()) {
-      row.appendChild(el("p", "muted", String(item.note)));
-    }
-    const caps = Array.isArray(item.capabilities) ? item.capabilities.filter(Boolean) : [];
-    if (caps.length) {
-      row.appendChild(el("p", "muted", `要用到：${caps.join("、")}`));
-    }
-    if (!official) {
-      const actions = el("div", "agent-actions");
-      if (String(item.status || "") !== "active") {
-        const on = el("button", "btn small", "发布");
-        on.addEventListener("click", () => setSkillStatus(item, "promote", on));
-        actions.appendChild(on);
+    const grid = el("div", "agent-skill-grid");
+    filtered.forEach((raw) => {
+      const item = raw && typeof raw === "object" ? raw : {};
+      const official = String(item.source || "") === "official";
+      const missing = Array.isArray(item.missing) ? item.missing.filter(Boolean) : [];
+      const steps = Array.isArray(item.steps) ? item.steps.filter(Boolean) : [];
+      const triggers = Array.isArray(item.when_to_use)
+        ? item.when_to_use.filter(Boolean)
+        : Array.isArray(item.triggers)
+          ? item.triggers.filter(Boolean)
+          : [];
+      const caps = Array.isArray(item.capabilities) ? item.capabilities.filter(Boolean) : [];
+
+      const skillCard = el("div", "agent-skill-card");
+      const top = el("div");
+      const titleRow = el("div", "agent-item-title-row");
+      titleRow.appendChild(el("span", "agent-item-title", String(item.title || item.skill_id || "未命名流程")));
+      const statusTone =
+        item.status === "active" ? "ok" : item.status === "candidate" ? "run" : item.status === "revoked" ? "bad" : "muted";
+      titleRow.appendChild(el("span", `agent-status-pill ${statusTone}`, agentSkillStatusText(item.status)));
+      titleRow.appendChild(el("span", "ui-tool-badge", official ? "内置" : String(item.source_label || "自建")));
+      if (missing.length) {
+        titleRow.appendChild(el("span", "agent-status-pill warn", `缺 ${missing.join("、")}`));
       }
-      if (String(item.status || "") !== "revoked") {
-        const off = el("button", "btn small danger", "撤销");
-        off.addEventListener("click", () => setSkillStatus(item, "revoke", off));
-        actions.appendChild(off);
+      top.appendChild(titleRow);
+
+      const descText =
+        String(item.summary || "").trim() ||
+        (triggers.length ? `适用：${triggers.join("、")}` : String(item.note || "").trim());
+      if (descText) top.appendChild(el("p", "agent-skill-desc", descText));
+      if (caps.length) {
+        top.appendChild(el("div", "agent-item-sub", `依赖工具：${caps.join("、")}`));
       }
-      const del = el("button", "btn small danger", "删掉");
-      del.addEventListener("click", () => deleteSkill(item, del));
-      actions.appendChild(del);
-      row.appendChild(actions);
-    }
-    box.appendChild(row);
+      skillCard.appendChild(top);
+
+      const foot = el("div", "agent-skill-foot");
+      const detailBtn = el("button", "ghost small", steps.length ? `查看步骤 (${steps.length})` : "查看详情");
+      detailBtn.type = "button";
+      detailBtn.addEventListener("click", () => openSkillDetail(item));
+      foot.appendChild(detailBtn);
+
+      if (official && String(item.file || "").trim()) {
+        const editBtn = el("button", "ghost small", "编辑 md");
+        editBtn.type = "button";
+        editBtn.addEventListener("click", () => editSkillFile(String(item.file), editBtn));
+        foot.appendChild(editBtn);
+      }
+      if (!official) {
+        if (String(item.status || "") !== "active") {
+          const onBtn = el("button", "small", "发布");
+          onBtn.type = "button";
+          onBtn.addEventListener("click", () => setSkillStatus(item, "promote", onBtn));
+          foot.appendChild(onBtn);
+        }
+        if (String(item.status || "") !== "revoked") {
+          const offBtn = el("button", "ghost small", "撤销");
+          offBtn.type = "button";
+          offBtn.addEventListener("click", () => setSkillStatus(item, "revoke", offBtn));
+          foot.appendChild(offBtn);
+        }
+        const delBtn = el("button", "danger small", "删除");
+        delBtn.type = "button";
+        delBtn.addEventListener("click", () => deleteSkill(item, delBtn));
+        foot.appendChild(delBtn);
+      }
+      skillCard.appendChild(foot);
+      grid.appendChild(skillCard);
+    });
+    gridHost.appendChild(grid);
+  };
+
+  [
+    ["all", `全部 (${list.length})`],
+    ["official", `内置 (${officialCount})`],
+    ["custom", `自建与自学 (${customCount})`],
+  ].forEach(([key, label]) => {
+    const btn = el("button", `ui-filter-pill${filterKey === key ? " on" : ""}`, label);
+    btn.type = "button";
+    btn.dataset.filter = key;
+    btn.addEventListener("click", () => {
+      ui.agentSkillFilter = key;
+      renderSkillsGrid();
+    });
+    pillsWrap.appendChild(btn);
   });
-  card.appendChild(box);
+
+  card.appendChild(pillsWrap);
+  renderSkillsGrid();
+  card.appendChild(gridHost);
   return card;
 }
 
-/** 手动新增流程的表单（填完存成「自己加的」，直接可用）。 */
+/** 结构化技能详情弹窗。 */
 function openSkillDetail(item) {
   const skill = item && typeof item === "object" ? item : {};
-  const lines = [];
-  const push = (label, value) => {
-    const text = String(value || "").trim();
-    if (text) lines.push(`${label}：${text}`);
-  };
-  push("说明", skill.summary);
   const triggers = Array.isArray(skill.when_to_use)
     ? skill.when_to_use.filter(Boolean)
     : Array.isArray(skill.triggers)
       ? skill.triggers.filter(Boolean)
       : [];
-  if (triggers.length) push("什么时候用", triggers.join("、"));
-  push("什么时候别用", skill.when_not);
   const steps = Array.isArray(skill.steps) ? skill.steps.filter(Boolean) : [];
-  if (steps.length) {
-    lines.push("步骤：");
-    steps.forEach((step, index) => {
-      const text = String((step && step.text) || step || "").trim();
-      const action = String((step && step.action) || "").trim();
-      if (text) lines.push(`  ${index + 1}. ${text}${action ? `（${action}）` : ""}`);
-    });
-  }
-  push("做完检查", skill.verify);
   const caps = Array.isArray(skill.capabilities) ? skill.capabilities.filter(Boolean) : [];
   const missing = Array.isArray(skill.missing) ? skill.missing.filter(Boolean) : [];
-  if (caps.length) {
-    push("要用到", missing.length ? `${caps.join("、")}（现在缺：${missing.join("、")}）` : caps.join("、"));
-  }
-  push("备注", skill.note);
-  confirmDialog({
-    title: String(skill.title || "这条流程"),
-    message: lines.join("\n"),
-    confirmText: "知道了",
-    danger: false,
+
+  openCustomDialog({
+    title: String(skill.title || skill.skill_id || "技能详情"),
+    hint: String(skill.summary || "").trim(),
+    confirmText: "关闭",
+    hideCancel: true,
+    onSubmit: () => true,
+    build: (body) => {
+      const wrap = el("div", "agent-detail-modal");
+      const addSec = (title, text) => {
+        const val = String(text || "").trim();
+        if (!val) return;
+        const sec = el("div", "agent-detail-sec");
+        sec.appendChild(el("h4", "", title));
+        sec.appendChild(el("p", "", val));
+        wrap.appendChild(sec);
+      };
+      if (triggers.length) addSec("适用场景", triggers.join("、"));
+      addSec("不要使用", skill.when_not);
+      if (steps.length) {
+        const sec = el("div", "agent-detail-sec");
+        sec.appendChild(el("h4", "", "执行步骤"));
+        const ol = document.createElement("ol");
+        steps.forEach((step) => {
+          const text = String((step && step.text) || step || "").trim();
+          const action = String((step && step.action) || "").trim();
+          if (text) {
+            const li = document.createElement("li");
+            li.textContent = `${text}${action ? `（${action}）` : ""}`;
+            ol.appendChild(li);
+          }
+        });
+        sec.appendChild(ol);
+        wrap.appendChild(sec);
+      }
+      addSec("完成检查", skill.verify);
+      if (caps.length) {
+        addSec(
+          "依赖工具",
+          missing.length ? `${caps.join("、")}（当前缺失：${missing.join("、")}）` : caps.join("、"),
+        );
+      }
+      addSec("备注", skill.note);
+      if (!wrap.children.length) {
+        wrap.appendChild(el("p", "muted", "暂无更多详情"));
+      }
+      body.appendChild(wrap);
+    },
   });
 }
 
@@ -596,83 +887,6 @@ async function editSkillFile(file, button) {
     toast(`读不出来：${error && error.message ? error.message : error}`);
   } finally {
     if (button) button.disabled = false;
-  }
-}
-
-function agentSkillForm(slot) {
-  if (!slot) return;
-  if (slot.childElementCount) {
-    slot.innerHTML = "";
-    return;
-  }
-  const box = el("div", "agent-skill-form");
-  const title = el("input", "input");
-  title.placeholder = "标题（例如「查账单之前先确认时间」）";
-  const triggers = el("input", "input");
-  triggers.placeholder = "什么时候用（逗号分开，例如：查账单, 对不上）";
-  const steps = el("textarea", "input");
-  steps.rows = 4;
-  steps.placeholder = "一步一步怎么写，一行一步";
-  const caps = el("input", "input");
-  caps.placeholder = "要用到的工具（可选，逗号分开，例如：deepseek_web_search）";
-  const summary = el("input", "input");
-  summary.placeholder = "一句话说明（可选，例如：发之前先对一遍数字）";
-  const whenNot = el("input", "input");
-  whenNot.placeholder = "什么时候别用（可选）";
-  const examples = el("textarea", "input");
-  examples.rows = 3;
-  examples.placeholder = "示例（可选，一行一个）";
-  const pitfalls = el("textarea", "input");
-  pitfalls.rows = 3;
-  pitfalls.placeholder = "常见坑（可选，一行一个）";
-  const verify = el("input", "input");
-  verify.placeholder = "怎么算做成（可选，例如：文件对方能打开）";
-  [title, triggers, summary, whenNot, steps, caps, examples, pitfalls, verify].forEach((field) =>
-    box.appendChild(field)
-  );
-  const actions = el("div", "agent-actions");
-  const save = el("button", "btn small", "存下这条流程");
-  save.addEventListener("click", () =>
-    saveSkill(
-      {
-        title: title.value,
-        triggers: triggers.value,
-        steps: steps.value,
-        capabilities: caps.value,
-        summary: summary.value,
-        when_not: whenNot.value,
-        examples: examples.value,
-        pitfalls: pitfalls.value,
-        verify: verify.value,
-      },
-      save
-    )
-  );
-  const cancel = el("button", "btn small ghost", "取消");
-  cancel.addEventListener("click", () => {
-    slot.innerHTML = "";
-  });
-  actions.appendChild(save);
-  actions.appendChild(cancel);
-  box.appendChild(actions);
-  slot.appendChild(box);
-}
-
-async function saveSkill(payload, button) {
-  if (!button || button.disabled) return;
-  if (!String(payload.title || "").trim() || !String(payload.steps || "").trim()) {
-    toast("标题和至少一步都要写");
-    return;
-  }
-  button.disabled = true;
-  try {
-    await apiPost("skills/create", payload);
-    toast("记下了：这条流程现在就能用");
-    await loadAgentLearning();
-  } catch (error) {
-    toast(`没存下：${error && error.message ? error.message : error}`);
-  } finally {
-    button.disabled = false;
   }
 }
 
@@ -738,10 +952,10 @@ function agentPaneLoader(name) {
   return null;
 }
 
-/** 切 Agent 页的四个页签（用户 m45903）：任务与产物 / 学习 / 插件草稿 / 工具调用。 */
+/** 切 Agent 页的七个页签：基础工具 / 外部工具与MCP / 运行概览 / 任务与产物 / 学习 / 插件草稿 / 工具调用。 */
 function showAgentPane(name, reload = false) {
-  const keys = ["work", "learning", "drafts", "runs"];
-  const key = keys.includes(name) ? name : "work";
+  const keys = ["tools", "external", "overview", "work", "learning", "drafts", "runs"];
+  const key = keys.includes(name) ? name : "tools";
   ui.agent.pane = key;
   const seg = $("agent-seg");
   // 冒烟测试里的 DOM 桩只有最小实现，没有 querySelectorAll；页面本身有，别让少一个节点就崩。
@@ -787,44 +1001,112 @@ async function loadAgentLearning() {
 }
 
 /**
- * Agent 页开关清单（用户 m8694）：和「全局设置 → Agent（自主能力）」那一节是同一批
- * 世界配置，只是标签更口语、不带说明。两处**必须**覆盖同一组键 ——
- * 以前这一页少了 `inspect_capability_enabled` / `ask_user_enabled`，同一件事在
- * 设置页能开、在 Agent 页看不到（用户 m00001 第 8 条）。测试按这张表逐键核对。
+ * 构建单个工具分组的 2 列卡片网格（供「基础工具」与「外部工具 / MCP」共用）。
  */
-function agentSwitchesCard() {
+function buildAgentToolGrid(agent, items, opts = {}) {
+  const grid = el("div", "ui-tool-grid");
+  items.forEach((item) => {
+    const isHigh = item.risk === "high";
+    const badge = opts.showSource
+      ? item.source || (isHigh ? "高风险" : "")
+      : isHigh
+        ? "高风险"
+        : "";
+    const badgeTone = isHigh && !opts.showSource ? "warn" : opts.showSource ? "accent" : "";
+    grid.appendChild(
+      uiToolCard({
+        icon: item.icon || "plug",
+        label: item.label || item.name,
+        code: item.name,
+        desc: item.desc || "",
+        fullDesc: item.full_desc || item.desc || "",
+        badge,
+        badgeTone,
+        checked: agentComputeToolEnabled(agent, item, {
+          ignoreConnectorGate: opts.ignoreConnectorGate === true,
+        }),
+        confirm: isHigh ? AGENT_FILE_POWER_WARNING : "",
+        confirmTitle: `确定要开启「${item.label || item.name}」吗？`,
+        onChange: (value) => {
+          agentSetSingleToolEnabled(agent, item, value);
+          if (typeof opts.onToggle === "function") opts.onToggle(value, item);
+        },
+      }),
+    );
+  });
+  return grid;
+}
+
+/**
+ * 基础工具页签：Solis 内置工具 + 宿主基础工具 + 协作策略 + 外部工具 Connector 入口卡。
+ */
+function agentSwitchesCard(agentInfo) {
   const world = ui.config.world || {};
   const agent = world.agent || (world.agent = {});
   const card = el("div", "card agent-card agent-card-wide");
-  card.appendChild(el("h2", "", "权限与开关"));
+  card.appendChild(el("h2", "", "基础工具与协作策略"));
   const host = el("div");
   card.appendChild(host);
 
-  const COMMON_ITEMS = [
-    ["翻聊天记录", "history_lookup_enabled"],
-    ["办不成先查资料", "research_enabled"],
-    ["生成文件", "artifact_generation_enabled"],
-    ["把文件发出去", "file_send_enabled"],
-    ["编辑世界与官方技能", "world_edit_enabled"],
-    ["缺信息时问一句", "ask_user_enabled"],
-    ["查看动作说明", "inspect_capability_enabled"],
+  const BEHAVIOR_ITEMS = [
+    {
+      key: "research_enabled",
+      label: "办不成先查资料",
+      icon: "search",
+      desc: "某一步工具执行失败时，允许先调用搜索或知识库查资料再重试，而不是原样死磕。",
+    },
+    {
+      key: "ask_user_enabled",
+      label: "缺信息时问一句",
+      icon: "send",
+      desc: "关键信息不够时主动向对话追问一句，此类追问不消耗正常闲聊预算。",
+    },
+    {
+      key: "inspect_capability_enabled",
+      label: "查看动作说明",
+      icon: "book",
+      desc: "允许按需只读查看某个世界动作的完整描述、前提与使用限制。",
+    },
   ];
+
+  const syncOtherViews = (skipExtPanel = false) => {
+    if (typeof renderSettings === "function") renderSettings();
+    if (!skipExtPanel) {
+      const extHost = $("agent-external-panel");
+      if (extHost) {
+        extHost.innerHTML = "";
+        extHost.appendChild(agentExternalToolsCard(ui.lastAgentInfo || agentInfo));
+      }
+    }
+  };
 
   const renderInner = () => {
     host.innerHTML = "";
+    const catalog = agentEffectiveCatalog(agentInfo);
+    const solisItems = catalog.filter((item) => item.group === "solis");
+    const hostItems = catalog.filter((item) => item.group === "host");
+    const extItems = catalog.filter((item) => item.group === "external");
+
     const bar = el("div", "agent-cfg-bar");
-    bar.appendChild(
-      checkboxField(
-        "总开关（允许她做事）",
-        agent.enabled === true,
-        (value) => {
-          agent.enabled = value === true;
-          markDirty();
-          groups.classList.toggle("is-disabled", !agent.enabled);
-        },
-        {},
-      ),
+    const barLeft = el("div", "agent-tool-topbar-left");
+    barLeft.appendChild(el("span", "ui-tool-label", "开启 Agent 功能"));
+    barLeft.appendChild(
+      uiSwitchControl(agent.enabled === true, (value) => {
+        agent.enabled = value === true;
+        markDirty();
+        groups.classList.toggle("is-disabled", !agent.enabled);
+        syncOtherViews();
+      }),
     );
+    const countPill = el("span", "agent-count-pill");
+    const refreshCounts = () => {
+      const s = agentEnabledSummary(world, agentInfo);
+      countPill.textContent = `总计已启用 ${s.enabledCount} / ${s.totalCount} 个工具`;
+    };
+    refreshCounts();
+    barLeft.appendChild(countPill);
+    bar.appendChild(barLeft);
+
     const presets = el("div", "agent-preset-bar");
     presets.appendChild(el("span", "muted", "一键预设："));
     Object.entries(AGENT_PRESETS).forEach(([key, preset]) => {
@@ -835,6 +1117,7 @@ function agentSwitchesCard() {
         if (!(await applyAgentPreset(agent, key))) return;
         markDirty();
         renderInner();
+        syncOtherViews();
       });
       presets.appendChild(btn);
     });
@@ -843,139 +1126,371 @@ function agentSwitchesCard() {
 
     const groups = el("div", agent.enabled ? "agent-cfg-groups" : "agent-cfg-groups is-disabled");
 
-    const commonGroup = el("div", "agent-cfg-group");
-    commonGroup.appendChild(el("div", "agent-cfg-group-title", "常用能力"));
-    const commonGrid = el("div", "agent-cfg-grid");
-    COMMON_ITEMS.forEach(([label, key]) => {
-      const checked = key === "world_edit_enabled" ? agent.world_edit_enabled !== false : agent[key] === true;
-      commonGrid.appendChild(
-        checkboxField(
-          label,
-          checked,
-          (value) => {
-            agent[key] = value === true;
-            markDirty();
+    // ① Solis 基础工具
+    const solisSec = el("div", "ui-tool-section");
+    const solisHead = el("div", "ui-tool-section-head");
+    solisHead.appendChild(el("h3", "ui-tool-section-title", "基础工具（Solis 内置）"));
+    solisHead.appendChild(el("span", "agent-count-pill", `${solisItems.length} 项`));
+    solisSec.appendChild(solisHead);
+    solisSec.appendChild(
+      el(
+        "p",
+        "ui-tool-section-sub",
+        "保留原有工具 ID 并翻译为中文，可按需逐个启停；改动仅作用于 Solis 后台任务白名单。",
+      ),
+    );
+    solisSec.appendChild(
+      buildAgentToolGrid(agent, solisItems, {
+        onToggle: () => {
+          refreshCounts();
+          syncOtherViews(true);
+        },
+      }),
+    );
+    groups.appendChild(solisSec);
+
+    // ② 宿主电脑与沙盒工具
+    const hostSec = el("div", "ui-tool-section");
+    const hostHead = el("div", "ui-tool-section-head");
+    hostHead.appendChild(el("h3", "ui-tool-section-title", "宿主工具（命令 / 代码 / 文件）"));
+    hostHead.appendChild(el("span", "agent-count-pill", `${hostItems.length} 项`));
+    hostSec.appendChild(hostHead);
+    hostSec.appendChild(
+      el(
+        "p",
+        "ui-tool-section-sub",
+        "来自 AstrBot 宿主的命令行与沙盒工具，不影响 AstrBot 本体聊天时的权限。",
+      ),
+    );
+    if (hostItems.length) {
+      hostSec.appendChild(
+        buildAgentToolGrid(agent, hostItems, {
+          onToggle: () => {
+            refreshCounts();
+            syncOtherViews(true);
           },
-          { confirm: key === "artifact_generation_enabled" ? AGENT_FILE_POWER_WARNING : "" },
+        }),
+      );
+    } else {
+      hostSec.appendChild(
+        el(
+          "p",
+          "muted",
+          "当前 AstrBot 宿主未启用命令执行或沙盒文件工具；在 AstrBot 启用电脑/沙盒工具后会自动出现在这里。",
         ),
       );
-    });
-    commonGroup.appendChild(commonGrid);
-    groups.appendChild(commonGroup);
+    }
+    groups.appendChild(hostSec);
 
-    const riskGroup = el("div", "agent-cfg-group agent-cfg-group-warn");
-    riskGroup.appendChild(el("div", "agent-cfg-group-title", "⚠️ 高风险与主人审批"));
-    const riskRow = el("div", "agent-cfg-row");
-    let forgeSelectWrap = null;
-    forgeSelectWrap = selectField(
-      "插件工坊模式",
-      pluginForgeModeOf(agent),
-      PLUGIN_FORGE_MODES,
-      async (value) => {
-        await confirmPluginForgeChange(agent, value, forgeSelectWrap);
-      },
-      {},
+    // ③ 协作策略（非工具类行为开关）
+    const stratSec = el("div", "ui-tool-section");
+    const stratHead = el("div", "ui-tool-section-head");
+    stratHead.appendChild(el("h3", "ui-tool-section-title", "协作策略"));
+    stratSec.appendChild(stratHead);
+    const stratGrid = el("div", "ui-tool-grid");
+    BEHAVIOR_ITEMS.forEach((item) => {
+      stratGrid.appendChild(
+        uiToolCard({
+          icon: item.icon,
+          label: item.label,
+          desc: item.desc,
+          checked: agent[item.key] === true,
+          onChange: (value) => {
+            agent[item.key] = value === true;
+            markDirty();
+            syncOtherViews(true);
+          },
+        }),
+      );
+    });
+    stratSec.appendChild(stratGrid);
+    groups.appendChild(stratSec);
+
+    // ④ Connector 风格入口卡：收起长清单，一键跳「外部工具 / MCP」页签
+    const extBox = el("div", "ui-connector-box");
+    const extHead = el("div", "ui-connector-head");
+    const extLeft = el("div", "ui-connector-left");
+    extLeft.appendChild(uiToolSvgIcon("plug"));
+    extLeft.appendChild(el("h3", "ui-connector-title", "外部插件与 MCP 工具"));
+    const extSwitchOn = agent.external_tools_enabled !== false;
+    const extCount = el("span", "ui-connector-count");
+    const refreshExtCount = () => {
+      const enabledExt = extItems.filter((item) =>
+        agentComputeToolEnabled(agent, item, { ignoreConnectorGate: true }),
+      ).length;
+      extCount.textContent = extItems.length
+        ? `已发现 ${extItems.length} 个 · 已启用 ${agent.external_tools_enabled === false ? 0 : enabledExt} 个`
+        : "暂未发现外部扩展工具";
+    };
+    refreshExtCount();
+
+    extLeft.appendChild(
+      uiSwitchControl(extSwitchOn, (value) => {
+        agent.external_tools_enabled = value === true;
+        markDirty();
+        refreshCounts();
+        refreshExtCount();
+        syncOtherViews();
+      }),
     );
-    riskRow.appendChild(forgeSelectWrap);
-    riskRow.appendChild(
-      selectField(
-        "动系统的事先问主人",
-        ownerApprovalModeOf(world),
-        OWNER_APPROVAL_MODES,
-        (value) => {
-          agent.owner_approval_mode = value;
-          agent.owner_approval_enabled = value !== "off";
-          markDirty();
-        },
-        {},
+    extHead.appendChild(extLeft);
+
+    const extRight = el("div", "ui-connector-right");
+    extRight.appendChild(extCount);
+    const manageExtBtn = el("button", "agent-link-btn", "管理外部工具 →");
+    manageExtBtn.type = "button";
+    manageExtBtn.addEventListener("click", () => showAgentPane("external"));
+    extRight.appendChild(manageExtBtn);
+    extHead.appendChild(extRight);
+    extBox.appendChild(extHead);
+    extBox.appendChild(
+      el(
+        "p",
+        "ui-tool-section-sub",
+        "动态接入 AstrBot 的联网搜索、知识库、第三方插件与 MCP 工具；可在「外部工具 / MCP」页签搜索与逐个开关。",
       ),
     );
-    riskRow.appendChild(
-      checkboxField(
-        "允许跑代码",
-        agent.code_execution_enabled === true,
-        (value) => {
-          agent.code_execution_enabled = value === true;
-          markDirty();
-        },
-        { confirm: AGENT_FILE_POWER_WARNING },
-      ),
-    );
-    riskGroup.appendChild(riskRow);
-    groups.appendChild(riskGroup);
+    groups.appendChild(extBox);
 
     host.appendChild(groups);
-    host.appendChild(
-      el("p", "muted", "主人账号 ID 与频率上限在「全局设置 → Agent」调整；改动后点右上角保存。"),
+
+    const foot = el("div", "agent-switch-foot");
+    foot.appendChild(
+      el(
+        "span",
+        "muted",
+        "主人账号 ID、审批级别与频率上限在「全局设置 → 高级功能 → Agent」调整；改动后点右上角「保存」生效。",
+      ),
     );
+    const toSettings = el("button", "ghost small", "设置审批与上限 →");
+    toSettings.type = "button";
+    toSettings.addEventListener("click", () => {
+      showTab("settings");
+      if (typeof openSettingsTab === "function") openSettingsTab("advanced");
+    });
+    foot.appendChild(toSettings);
+    host.appendChild(foot);
   };
 
   renderInner();
   return card;
 }
 
-/** Agent 页正文：状态条 + 五块事实卡，其余四块按页签现取（用户 m45903）。 */
+/**
+ * 外部工具 / MCP 页签：支持搜索框、按来源/已启用筛选，独立开关与整区总闸。
+ */
+function agentExternalToolsCard(agentInfo) {
+  const world = ui.config.world || {};
+  const agent = world.agent || (world.agent = {});
+  const filter = (ui.agentExtFilter = ui.agentExtFilter || { query: "", source: "all" });
+
+  const card = el("div", "card agent-card agent-card-wide");
+  card.appendChild(el("h2", "", "外部插件与 MCP 工具"));
+
+  const catalog = agentEffectiveCatalog(agentInfo);
+  const extItems = catalog.filter((item) => item.group === "external");
+  const extSwitchOn = agent.external_tools_enabled !== false;
+
+  const syncOtherViews = () => {
+    if (typeof renderSettings === "function") renderSettings();
+    const toolsHost = $("agent-tools-panel");
+    if (toolsHost) {
+      toolsHost.innerHTML = "";
+      toolsHost.appendChild(agentSwitchesCard(ui.lastAgentInfo || agentInfo));
+    }
+  };
+
+  const bar = el("div", "agent-cfg-bar");
+  const barLeft = el("div", "agent-tool-topbar-left");
+  barLeft.appendChild(el("span", "ui-tool-label", "允许接入外部插件与 MCP"));
+  barLeft.appendChild(
+    uiSwitchControl(extSwitchOn, (value) => {
+      agent.external_tools_enabled = value === true;
+      markDirty();
+      gridWrap.classList.toggle("is-dimmed", !agent.external_tools_enabled);
+      refreshCountPill();
+      syncOtherViews();
+    }),
+  );
+  const countPill = el("span", "agent-count-pill");
+  const refreshCountPill = () => {
+    const enabledCnt = extItems.filter((item) =>
+      agentComputeToolEnabled(agent, item, { ignoreConnectorGate: true }),
+    ).length;
+    countPill.textContent =
+      agent.external_tools_enabled === false
+        ? `共 ${extItems.length} 个 · 已总关`
+        : `共 ${extItems.length} 个 · 已启用 ${enabledCnt} 个`;
+  };
+  refreshCountPill();
+  barLeft.appendChild(countPill);
+  bar.appendChild(barLeft);
+
+  const backBtn = el("button", "ghost small", "← 返回基础工具");
+  backBtn.type = "button";
+  backBtn.addEventListener("click", () => showAgentPane("tools"));
+  bar.appendChild(backBtn);
+  card.appendChild(bar);
+
+  card.appendChild(
+    el(
+      "p",
+      "ui-tool-section-sub",
+      "按工具名称、ID、说明搜索，或按来源标签筛选；切换开关后点右上角「保存」生效。",
+    ),
+  );
+
+  // 搜索 + 来源筛选条（固定不销毁，防止输入中文时失焦）
+  const filterBar = el("div", "ui-filter-bar");
+  const searchInput = document.createElement("input");
+  searchInput.type = "search";
+  searchInput.className = "ui-filter-search";
+  searchInput.placeholder = "搜索外部工具名、ID 或描述…";
+  searchInput.value = filter.query || "";
+  filterBar.appendChild(searchInput);
+
+  const pillsWrap = el("div", "ui-filter-pills");
+  const sources = [];
+  extItems.forEach((item) => {
+    const src = String(item.source || "插件");
+    if (!sources.includes(src)) sources.push(src);
+  });
+  const pillDefs = [
+    ["all", "全部", extItems.length],
+    ["enabled", "已启用", null],
+    ...sources.map((src) => [
+      src,
+      src,
+      extItems.filter((item) => String(item.source || "插件") === src).length,
+    ]),
+  ];
+  const pillButtons = [];
+  const renderPillsActive = () => {
+    pillButtons.forEach(([key, btn, label, fixedCount]) => {
+      btn.classList.toggle("on", filter.source === key);
+      if (key === "enabled") {
+        const cnt = extItems.filter((item) =>
+          agentComputeToolEnabled(agent, item, { ignoreConnectorGate: true }),
+        ).length;
+        btn.textContent = `${label} (${cnt})`;
+      } else if (fixedCount != null) {
+        btn.textContent = `${label} (${fixedCount})`;
+      }
+    });
+  };
+  pillDefs.forEach(([key, label, fixedCount]) => {
+    const btn = el("button", "ui-filter-pill", label);
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      filter.source = key;
+      renderPillsActive();
+      renderGrid();
+    });
+    pillsWrap.appendChild(btn);
+    pillButtons.push([key, btn, label, fixedCount]);
+  });
+  renderPillsActive();
+  filterBar.appendChild(pillsWrap);
+  card.appendChild(filterBar);
+
+  const gridWrap = el(
+    "div",
+    `ui-connector-body${extSwitchOn && agent.enabled ? "" : " is-dimmed"}`,
+  );
+  const renderGrid = () => {
+    gridWrap.innerHTML = "";
+    const kw = String(filter.query || "").trim().toLowerCase();
+    const srcKey = filter.source || "all";
+    const matched = extItems.filter((item) => {
+      if (srcKey === "enabled") {
+        if (!agentComputeToolEnabled(agent, item, { ignoreConnectorGate: true })) return false;
+      } else if (srcKey !== "all") {
+        if (String(item.source || "插件") !== srcKey) return false;
+      }
+      if (!kw) return true;
+      const hay = `${item.label || ""} ${item.name || ""} ${item.desc || ""} ${item.source || ""}`.toLowerCase();
+      return hay.includes(kw);
+    });
+    if (!extItems.length) {
+      gridWrap.appendChild(
+        el("div", "ui-empty-note", "当前 AstrBot 未注册任何外部插件、搜索、知识库或 MCP 工具。"),
+      );
+      return;
+    }
+    if (!matched.length) {
+      gridWrap.appendChild(el("div", "ui-empty-note", "没有符合筛选条件的工具，请换个关键词或分类。"));
+      return;
+    }
+    gridWrap.appendChild(
+      buildAgentToolGrid(agent, matched, {
+        showSource: true,
+        ignoreConnectorGate: true,
+        onToggle: () => {
+          refreshCountPill();
+          renderPillsActive();
+          syncOtherViews();
+        },
+      }),
+    );
+  };
+
+  searchInput.addEventListener("input", () => {
+    filter.query = searchInput.value;
+    renderGrid();
+  });
+
+  renderGrid();
+  card.appendChild(gridWrap);
+  return card;
+}
+
+/** Agent 页正文：顶部状态条 + 七个分栏页签（基础工具 / 外部工具 / 运行概览 / 任务 / 学习 / 草稿 / 调用）。 */
 function renderAgentPage(agent) {
   const info = agent && typeof agent === "object" ? agent : {};
+  ui.lastAgentInfo = info;
   const head = $("agent-head");
   if (head) {
     head.innerHTML = "";
     head.appendChild(el("span", "chip", agentStatusText(info)));
     head.appendChild(el("span", "chip", `模型：${agentModelText(info)}`));
   }
+  const toolsHost = $("agent-tools-panel");
+  if (toolsHost) {
+    toolsHost.innerHTML = "";
+    toolsHost.appendChild(agentSwitchesCard(info));
+  }
+  const extHost = $("agent-external-panel");
+  if (extHost) {
+    extHost.innerHTML = "";
+    extHost.appendChild(agentExternalToolsCard(info));
+  }
   const box = $("agent-cards");
-  if (!box) return;
-  box.innerHTML = "";
-  box.appendChild(agentSwitchesCard());
-  agentFactCards(info).forEach((card) => box.appendChild(card));
+  if (box) {
+    box.innerHTML = "";
+    agentFactCards(info).forEach((card) => box.appendChild(card));
+  }
   const work = $("agent-work");
   if (work) {
     work.innerHTML = "";
     agentWorkCards(info).forEach((card) => work.appendChild(card));
   }
-  showAgentPane(ui.agent.pane || "work");
+  showAgentPane(ui.agent.pane || "tools");
 }
 
-/** 插件草稿：她自己写的东西，装不装由人按（用户 m31581 / m31660）。 */
+/** 插件草稿面板容器（原地重读用）。 */
 function agentDraftsPanel() {
   const card = el("div", "card agent-card agent-card-wide");
-  card.appendChild(el("h2", "", "插件草稿"));
+  const head = el("div", "agent-card-head-row");
+  head.appendChild(el("h2", "", "插件草稿"));
   const body = el("div", "agent-draft-body");
-  body.appendChild(el("p", "muted", "读不到草稿清单。"));
+  body.appendChild(el("div", "ui-empty-note", "加载中…"));
+  card.appendChild(head);
   card.appendChild(body);
-  // 记住这块面板：装完/删完要原地重读一遍，重新渲染整页会把滚动位置和别的页签状态丢掉。
   agentDraftsPane = body;
   return { card, body };
 }
 
-/** 一份草稿：叫什么、几个文件、装没装，以及三个只读动作。 */
-function agentDraftLines(data) {
-  const rows = [];
-  const forge = (data && data.forge) || {};
-  const drafts = (data && Array.isArray(data.drafts) && data.drafts) || [];
-  if (!forge.enabled) {
-    rows.push(["开关", "她还没被允许写插件（全局设置 → Agent（自主能力）里的「允许她写插件」）"]);
-  } else if (!forge.auto_install) {
-    rows.push(["自装", "关着：她只写草稿，装不装由你按"]);
-  }
-  if (!drafts.length) {
-    rows.push(["草稿", "还没有。让她办一件要动手的事，才可能写出一份。"]);
-    return rows;
-  }
-  drafts.forEach((item, index) => {
-    const files = Array.isArray(item.files) ? item.files : [];
-    const state = item.installed ? "已装进宿主" : "还没装";
-    rows.push([
-      `草稿 ${index + 1}`,
-      `${item.name}（${item.dir}）· ${files.length} 个文件 · ${state}`,
-    ]);
-  });
-  return rows;
-}
-
 async function loadAgentDrafts(pane = null) {
-  // 一律由 renderAgentPage 把面板交进来：这一段会被单独抽出来跑，别在模块里找 id。
-  // 装完/删完的重新加载不给 pane，走这里记住的那块（见 agentDraftsPanel）。
   const body = pane || agentDraftsPane;
   if (!body) return;
   let data = null;
@@ -983,63 +1498,172 @@ async function loadAgentDrafts(pane = null) {
     data = await apiGet("plugin-drafts");
   } catch (exc) {
     body.innerHTML = "";
-    body.appendChild(el("p", "muted", `读不到草稿清单：${exc && exc.message ? exc.message : exc}`));
+    body.appendChild(el("div", "ui-empty-note", `读不到草稿清单：${exc && exc.message ? exc.message : exc}`));
     return;
   }
   body.innerHTML = "";
-  agentDraftLines(data).forEach(([label, text]) => {
-    const row = el("div", "agent-draft-row");
-    row.appendChild(el("span", "muted", label));
-    row.appendChild(el("span", "", text));
-    body.appendChild(row);
-  });
+  const forge = (data && data.forge) || {};
   const drafts = (data && Array.isArray(data.drafts) && data.drafts) || [];
+
+  // 顶部紧凑工坊权限栏
+  const bar = el("div", "agent-cfg-bar");
+  const barLeft = el("div", "agent-tool-topbar-left");
+  const badgeText = !forge.enabled
+    ? "写草稿已关闭"
+    : forge.auto_install
+      ? "允许写草稿并自动安装"
+      : "允许写草稿（人工审阅后安装）";
+  const badgeTone = !forge.enabled ? "muted" : forge.auto_install ? "warn" : "ok";
+  barLeft.appendChild(el("span", "ui-tool-label", "工坊状态"));
+  barLeft.appendChild(el("span", `agent-status-pill ${badgeTone}`, badgeText));
+  bar.appendChild(barLeft);
+  if (!forge.enabled) {
+    const goTools = el("button", "ghost small", "去开启工坊权限 →");
+    goTools.type = "button";
+    goTools.addEventListener("click", () => showAgentPane("tools"));
+    bar.appendChild(goTools);
+  }
+  body.appendChild(bar);
+
+  if (!drafts.length) {
+    body.appendChild(
+      el("div", "ui-empty-note", "还没有插件草稿。开启「编写插件草稿」后，她完成扩展开发就会把草稿放在这里供你审阅安装。"),
+    );
+    return;
+  }
+
+  const list = el("div", "agent-item-list");
   drafts.forEach((item) => {
-    const row = el("div", "agent-draft-actions");
-    row.appendChild(el("span", "muted", item.name));
-    const look = el("button", "small", "看全文");
-    look.type = "button";
-    look.addEventListener("click", () => showDraftDetail(item.slug));
-    row.appendChild(look);
+    const files = Array.isArray(item.files) ? item.files : [];
+    const card = el("div", "agent-draft-card");
+    const meta = el("div", "agent-draft-meta");
+    const titleRow = el("div", "agent-item-title-row");
+    titleRow.appendChild(el("span", "agent-item-title", String(item.name || item.slug || "未命名草稿")));
+    titleRow.appendChild(
+      el(
+        "span",
+        `agent-status-pill ${item.installed ? "ok" : "warn"}`,
+        item.installed ? "已装入宿主" : "待审阅",
+      ),
+    );
+    meta.appendChild(titleRow);
+    meta.appendChild(el("div", "agent-item-sub", `目录：${item.dir || item.slug} · ${files.length} 个文件`));
+    card.appendChild(meta);
+
+    const actions = el("div", "agent-card-actions");
+    const viewBtn = el("button", "ghost small", "查看源码");
+    viewBtn.type = "button";
+    viewBtn.addEventListener("click", () => showDraftDetail(item.slug));
+    actions.appendChild(viewBtn);
+
     if (!item.installed) {
-      const install = el("button", "small", "装上");
-      install.type = "button";
-      install.addEventListener("click", () => installDraft(item.slug, install));
-      row.appendChild(install);
+      const installBtn = el("button", "primary small", "安装到 AstrBot");
+      installBtn.type = "button";
+      installBtn.addEventListener("click", () => installDraft(item.slug, item.name, installBtn));
+      actions.appendChild(installBtn);
     }
-    const drop = el("button", "small danger", "删掉");
-    drop.type = "button";
-    drop.addEventListener("click", () => deleteDraft(item.slug, drop));
-    row.appendChild(drop);
-    body.appendChild(row);
+    const delBtn = el("button", "danger small", "删除");
+    delBtn.type = "button";
+    delBtn.addEventListener("click", () => deleteDraft(item.slug, item.name, delBtn));
+    actions.appendChild(delBtn);
+
+    card.appendChild(actions);
+    list.appendChild(card);
   });
+  body.appendChild(list);
 }
 
+/** 打开宽弹窗审阅插件草稿全部文件源码与静态校验结果。 */
 async function showDraftDetail(slug) {
   try {
     const data = await apiGet(`plugin-drafts/detail?slug=${encodeURIComponent(slug)}`);
     const files = (data && data.files) || {};
     const names = Object.keys(files);
     if (!names.length) {
-      toast("这份草稿读不出来");
+      toast("这份草稿里没有可读的文件");
       return;
     }
-    const parts = names.map((name) => `${name}（${String(files[name]).length} 字）`);
     const check = (data && data.check) || {};
-    const trouble = [].concat(check.errors || [], check.warnings || []);
-    toast(
-      `${data.name}：${parts.join("、")}${trouble.length ? `｜${trouble[0]}` : "｜校验通过"}`,
-    );
+    const errors = Array.isArray(check.errors) ? check.errors : [];
+    const warnings = Array.isArray(check.warnings) ? check.warnings : [];
+
+    openCustomDialog({
+      title: `草稿源码：${data.name || slug}`,
+      hint: `共 ${names.length} 个文件；安装前请先确认源码安全。`,
+      confirmText: "关闭",
+      hideCancel: true,
+      onSubmit: () => true,
+      build: (body) => {
+        const viewer = el("div", "agent-code-viewer");
+        if (errors.length) {
+          const box = el("div", "agent-ready-banner is-warn");
+          box.appendChild(el("div", "agent-ready-item", `❌ 校验未通过：${errors.join("；")}`));
+          viewer.appendChild(box);
+        } else if (warnings.length) {
+          const box = el("div", "agent-ready-banner is-warn");
+          box.appendChild(el("div", "agent-ready-item", `⚠ 提示：${warnings.join("；")}`));
+          viewer.appendChild(box);
+        } else {
+          const box = el("div", "agent-ready-banner is-ok");
+          box.appendChild(el("div", "agent-ready-item", "✅ 静态语法与插件清单校验通过"));
+          viewer.appendChild(box);
+        }
+
+        let currentFile = names.includes("main.py") ? "main.py" : names[0];
+        const bar = el("div", "agent-code-bar");
+        const tabs = el("div", "ui-filter-pills");
+        const pre = document.createElement("pre");
+        pre.className = "agent-code-pre";
+
+        const renderFile = () => {
+          Array.from(tabs.querySelectorAll("button")).forEach((b) => {
+            b.classList.toggle("on", b.dataset.file === currentFile);
+          });
+          pre.textContent = String(files[currentFile] || "");
+        };
+
+        names.forEach((fname) => {
+          const btn = el("button", "ui-filter-pill", fname);
+          btn.type = "button";
+          btn.dataset.file = fname;
+          btn.addEventListener("click", () => {
+            currentFile = fname;
+            renderFile();
+          });
+          tabs.appendChild(btn);
+        });
+        bar.appendChild(tabs);
+
+        const copyBtn = el("button", "ghost small", "复制当前文件");
+        copyBtn.type = "button";
+        copyBtn.addEventListener("click", () =>
+          copyPlainText(String(files[currentFile] || ""), `已复制 ${currentFile}`),
+        );
+        bar.appendChild(copyBtn);
+
+        viewer.appendChild(bar);
+        renderFile();
+        viewer.appendChild(pre);
+        body.appendChild(viewer);
+      },
+    });
   } catch (exc) {
     toast(`读不到这份草稿：${exc && exc.message ? exc.message : exc}`);
   }
 }
 
-async function installDraft(slug, button) {
+async function installDraft(slug, name, button) {
+  const ok = await confirmDialog({
+    title: `安装插件草稿「${name || slug}」？`,
+    message: "会把草稿写入 AstrBot data/plugins/ 并加载生效；请先确认已审阅其源码。",
+    confirmText: "确认安装",
+    danger: true,
+  });
+  if (!ok) return;
   if (button) button.disabled = true;
   try {
     const result = await apiPost("plugin-drafts/install", { slug });
-    toast((result && result.reason) || "已装进 AstrBot，重启后生效");
+    toast((result && result.reason) || "已装进 AstrBot");
     await loadAgentDrafts();
   } catch (exc) {
     toast(`装不上：${exc && exc.message ? exc.message : exc}`);
@@ -1048,7 +1672,14 @@ async function installDraft(slug, button) {
   }
 }
 
-async function deleteDraft(slug, button) {
+async function deleteDraft(slug, name, button) {
+  const ok = await confirmDialog({
+    title: `删除草稿「${name || slug}」？`,
+    message: "删除后草稿文件将不可恢复。",
+    confirmText: "删除",
+    danger: true,
+  });
+  if (!ok) return;
   if (button) button.disabled = true;
   try {
     const result = await apiPost("plugin-drafts/delete", { slug });
@@ -1113,47 +1744,70 @@ function agentDurationText(value) {
   return restMinutes ? `${hours} 小时 ${restMinutes} 分` : `${hours} 小时`;
 }
 
-/** 一行明细：只写有值的字段，缺字段就跳过（这一页一律按缺省容错）。 */
+/** 一条调用明细：元信息胶囊 + 等宽可复制回执原文。 */
 function agentRunDetail(item) {
-  const kv = el("div", "agent-kv");
-  const add = (label, value) => {
+  const box = el("div", "agent-run-detail-box");
+  const chips = el("div", "agent-run-meta-chips");
+  const addChip = (label, value) => {
     const text = String(value === null || value === undefined ? "" : value).trim();
     if (!text) return;
-    kv.appendChild(el("span", "agent-kv-key", label));
-    kv.appendChild(el("span", "agent-kv-val", text));
+    chips.appendChild(el("span", "ui-tool-badge", `${label}：${text}`));
   };
-  add("事件编号", item.id);
-  add("会话", item.session);
-  add("工具调用", item.tool_call_id);
-  add("任务", item.task_id);
-  add("产物句柄", item.artifact_id);
-  add("下一页游标", item.next_cursor);
-  add("副作用", (item.side_effects || []).join("、"));
-  add("来源事件", (item.source_event_ids || []).join("、"));
+  addChip("状态", item.status_label || (item.ok ? "成功" : "失败"));
+  addChip("会话", item.session);
+  addChip("目标", item.target);
+  addChip("任务", item.task_id);
+  addChip("产物", item.artifact_id);
+  if (Array.isArray(item.side_effects) && item.side_effects.length) {
+    addChip("副作用", item.side_effects.join("、"));
+  }
+  if (chips.children.length) box.appendChild(chips);
+
   const content = String(item.content || "");
   if (content) {
-    const chars = num(item.content_chars, 0);
-    add(`回执原文（${chars} 字${item.truncated ? "，已截断" : ""}）`, content);
+    const rHead = el("div", "agent-run-receipt-head");
+    const chars = num(item.content_chars, content.length);
+    rHead.appendChild(
+      el("span", "", `回执原文（${chars} 字${item.truncated ? "，已截断" : ""}）`),
+    );
+    const copyBtn = el("button", "ghost small", "复制回执");
+    copyBtn.type = "button";
+    copyBtn.addEventListener("click", () => copyPlainText(content, "已复制工具回执"));
+    rHead.appendChild(copyBtn);
+    box.appendChild(rHead);
+
+    const pre = document.createElement("pre");
+    pre.className = "agent-run-receipt";
+    pre.textContent = content;
+    box.appendChild(pre);
   }
-  return kv;
+  return box;
 }
 
-/** 一行：一句话看完，点开才是编号、回执原文这些排查用的东西。 */
+/** 一条工具调用卡片：状态圆点 + 中文工具名 + 摘要 + 耗时 + 时间。 */
 function agentRunRow(item) {
-  const wrap = el("details", "agent-run");
-  const head = el("summary", "agent-run-row");
-  head.appendChild(el("span", "agent-run-cell time", agentRunStamp(item.at)));
-  head.appendChild(el("span", "agent-run-cell name", item.name || "（没记名字）"));
-  head.appendChild(el("span", "agent-run-cell where", item.target || "—"));
-  head.appendChild(
-    el("span", `agent-run-cell status ${item.ok ? "ok" : "bad"}`, item.status_label || ""),
-  );
+  const wrap = el("details", "agent-run-card");
+  const head = el("summary", "agent-run-summary");
+  head.appendChild(el("span", `agent-dot ${item.ok ? "ok" : "bad"}`));
+
+  const toolSpan = el("span", "agent-run-tool");
+  const rawName = String(item.name || "").trim();
+  const display = agentToolDisplayName(rawName);
+  const parenIdx = display.lastIndexOf(" (");
+  if (parenIdx > 0 && display.endsWith(")")) {
+    toolSpan.appendChild(document.createTextNode(display.slice(0, parenIdx)));
+    toolSpan.appendChild(el("span", "agent-run-code", display.slice(parenIdx + 1)));
+  } else {
+    toolSpan.textContent = display;
+  }
+  toolSpan.title = rawName;
+  head.appendChild(toolSpan);
+
+  head.appendChild(el("span", "agent-run-cell note agent-run-note", item.summary || item.target || "—"));
   head.appendChild(el("span", "agent-run-cell cost", agentDurationText(item.duration_ms)));
-  head.appendChild(el("span", "agent-run-cell note", item.summary || ""));
+  head.appendChild(el("span", "agent-run-cell time", agentRunStamp(item.at)));
   wrap.appendChild(head);
-  const body = el("div", "agent-run-body");
-  body.appendChild(agentRunDetail(item));
-  wrap.appendChild(body);
+  wrap.appendChild(agentRunDetail(item));
   return wrap;
 }
 
@@ -1162,22 +1816,38 @@ function renderAgentRuns() {
   if (!box) return;
   const state = ui.agent;
   const rows = state.items || [];
+  const kw = String(state.searchQuery || "").trim().toLowerCase();
+  const shown = kw
+    ? rows.filter((item) => {
+        const hay = `${agentToolDisplayName(item.name)} ${item.name || ""} ${item.summary || ""} ${item.target || ""}`.toLowerCase();
+        return hay.includes(kw);
+      })
+    : rows;
+
   box.innerHTML = "";
   if (state.loading && !rows.length) {
-    box.appendChild(el("p", "muted", "读取中…"));
-  }
-  if (rows.length) {
+    box.appendChild(el("div", "ui-empty-note", "读取中…"));
+  } else if (shown.length) {
     const table = el("div", "agent-run-table");
-    rows.forEach((row) => table.appendChild(agentRunRow(row)));
+    shown.forEach((row) => table.appendChild(agentRunRow(row)));
     box.appendChild(table);
-    // 已经有记录了：这一句只是"这一页没拉全"的说明，不能把表顶掉
     if (state.note) box.appendChild(el("p", "muted", state.note));
   } else if (!state.loading) {
-    box.appendChild(el("p", "muted", state.note || "她还没有调用过工具。"));
+    box.appendChild(
+      el(
+        "div",
+        "ui-empty-note",
+        kw ? "当前页没有匹配该关键词的调用记录。" : state.note || "她还没有调用过工具。",
+      ),
+    );
   }
   const count = $("agent-runs-count");
   if (count) {
-    count.textContent = rows.length ? `第 ${state.page || 1} 页 · ${rows.length} 条` : "";
+    count.textContent = rows.length
+      ? kw
+        ? `第 ${state.page || 1} 页 · 匹配 ${shown.length} / ${rows.length} 条`
+        : `第 ${state.page || 1} 页 · ${rows.length} 条`
+      : "";
   }
   const prev = $("agent-runs-prev");
   if (prev) prev.classList.toggle("hidden", !((state.page || 1) > 1 && !state.loading));
@@ -1232,7 +1902,7 @@ function loadAgentRuns() {
 /** Agent 页的刷新：五块事实现取，页签里那一块在看着才跟着重取（用户 m45903）。 */
 function refreshAgentPage() {
   loadAgentPage();
-  showAgentPane(ui.agent.pane || "work", true);
+  showAgentPane(ui.agent.pane || "tools", true);
 }
 
 /* ================================================================== */
@@ -1435,8 +2105,8 @@ function topicSyncFlag() {
     button.setAttribute(
       "title",
       enabled
-        ? "她能拿去讲给别人听的信息"
-        : "谈资功能关着，去「全局设置 → 说话与决策 → 谈资」里打开",
+        ? "可用于对话的谈资素材"
+        : "谈资功能已关闭，可在「素材 → 谈资规则」中开启",
     );
   }
   const pane = $("topic-pane");
@@ -1445,9 +2115,14 @@ function topicSyncFlag() {
   if (note) {
     if (ui.topics.enabled === null) note.textContent = "";
     else if (!enabled)
-      note.textContent = "谈资功能关着：在「全局设置 → 说话与决策 → 谈资」里打开";
-    else if (!(ui.topics.items || []).length) note.textContent = "没有谈资";
+      note.textContent = "谈资功能已关闭：可在「素材 → 谈资规则」中开启";
+    else if (!(ui.topics.items || []).length) note.textContent = "暂无谈资记录";
     else note.textContent = `共 ${ui.topics.total || ui.topics.items.length} 条`;
+  }
+  if (ui.materialPane === "topics" && $("materials-head-summary")) {
+    $("materials-head-summary").textContent = enabled
+      ? `谈资共 ${ui.topics.total || (ui.topics.items || []).length} 条`
+      : "谈资功能已关闭";
   }
   const more = $("topic-more");
   if (more) more.classList.toggle("hidden", !ui.topics.nextCursor);
@@ -1470,11 +2145,11 @@ const TOPIC_RECALL_RANKING_LABELS = {
   neutral: "按时间",
 };
 
-/** 没进她上下文的原因（短句，一行放得下；完整说法在悬停提示里）。 */
+/** 未注入本轮上下文的原因（短句展示，完整说明保留在 tooltip）。 */
 const TOPIC_RECALL_REASON_LABELS = {
-  blocked_by_policy: "没通过授权检查",
-  authorized_but_over_limit: "名额用完",
-  disabled: "谈资功能关着",
+  blocked_by_policy: "未通过授权检查",
+  authorized_but_over_limit: "已达单轮上限",
+  disabled: "谈资功能已关闭",
 };
 
 /** 一次召回明细里最多铺几行候选（再多就写「还有 N 条」）。 */
@@ -1500,26 +2175,25 @@ function topicRecallStamp(seconds) {
   return topicStamp(seconds) || "（时间不详）";
 }
 
-/** 悬停提示里的完整说法（页面上只印短句，别让每一行都写一长串）。 */
 function topicRecallReasonText(row) {
-  if (row && row.injected) return "已经进了她这次的上下文";
+  if (row && row.injected) return "已注入本轮上下文";
   const reason = String((row && row.reason) || "");
-  if (!reason || reason === "injected") return "没进她这次的上下文";
+  if (!reason || reason === "injected") return "未注入本轮上下文";
   if (Object.prototype.hasOwnProperty.call(TOPIC_RECALL_REASON_LABELS, reason)) {
-    return `没进她这次的上下文：${TOPIC_RECALL_REASON_LABELS[reason]}`;
+    return `未注入本轮上下文：${TOPIC_RECALL_REASON_LABELS[reason]}`;
   }
-  return `没进她这次的上下文（${reason}）`;
+  return `未注入本轮上下文（${reason}）`;
 }
 
-/** 行内那一格：短到一眼看完（没通过授权检查时**不显示内容**这条纪律不变）。 */
+/** 行内那一格：短到一眼看完（未通过授权检查时不显示正文）。 */
 function topicRecallShortReason(row) {
   if (row && row.injected) return "已进入上下文";
   const reason = String((row && row.reason) || "");
-  if (!reason || reason === "injected") return "没进上下文";
+  if (!reason || reason === "injected") return "未注入";
   if (Object.prototype.hasOwnProperty.call(TOPIC_RECALL_REASON_LABELS, reason)) {
     return TOPIC_RECALL_REASON_LABELS[reason];
   }
-  return "没进上下文";
+  return "未注入";
 }
 
 /** 内部编号拆成能读懂的部分：谈资 id 与「一次经历」的位置格式不同。 */
@@ -1588,7 +2262,7 @@ function topicRecallBox() {
     bar.appendChild(summary);
     const body = el("div", "topic-recall");
     const more = el("details", "topic-recall-more");
-    more.appendChild(el("summary", "", "看每次召回的明细"));
+    more.appendChild(el("summary", "", "查看各轮召回明细"));
     more.appendChild(body);
     // 卡片里那一格 .fields 是网格：整块占满一行，别让按钮和记录并排成两列
     const wrap = el("div", "full");
@@ -1637,11 +2311,10 @@ function topicRecallRecordBlock(record) {
   head.appendChild(el("span", "muted", topicRecallModeText(record.ranking)));
   const all = Array.isArray(record.candidates) ? record.candidates : [];
   const picked = all.filter((row) => row && row.injected).length;
-  head.appendChild(el("span", "muted", `翻到 ${all.length} 条，进入 ${picked} 条`));
+  head.appendChild(el("span", "muted", `检索命中 ${all.length} 条，注入 ${picked} 条`));
   block.appendChild(head);
-  // 她这一轮看到的原话：只有一句，放在明细里
   const text = String(record.query_text || "");
-  if (text) block.appendChild(el("p", "muted topic-recall-query", `她看到的原话：${text}`));
+  if (text) block.appendChild(el("p", "muted topic-recall-query", `触发语句：${text}`));
   if (!all.length) {
     block.appendChild(el("p", "muted", "这一轮没有候选。"));
     return block;
@@ -1671,10 +2344,9 @@ function renderTopicRecall() {
   }
   if (state.note) body.appendChild(el("p", "muted", state.note));
   if (!records.length) {
-    if (!state.note) body.appendChild(el("p", "muted", "还没有记录。"));
+    if (!state.note) body.appendChild(el("p", "muted", "暂无召回记录。"));
     return;
   }
-  // 一行小结：几轮、翻到几条、几条真进了上下文
   let total = 0;
   let picked = 0;
   records.forEach((record) => {
@@ -1683,7 +2355,7 @@ function renderTopicRecall() {
     picked += rows.filter((row) => row && row.injected).length;
   });
   if (summary) {
-    summary.textContent = `最近 ${records.length} 轮：翻到 ${total} 条，进入上下文 ${picked} 条`;
+    summary.textContent = `最近 ${records.length} 轮：命中 ${total} 条，注入上下文 ${picked} 条`;
   }
   records.forEach((record) => body.appendChild(topicRecallRecordBlock(record)));
 }
@@ -1697,7 +2369,7 @@ async function loadTopicRecall() {
   state.records = [];
   state.note = "";
   if (!session) {
-    state.note = "还没有会话。";
+    state.note = "尚未选择会话。";
     renderTopicRecall();
     return;
   }
@@ -1707,11 +2379,11 @@ async function loadTopicRecall() {
     const data = await apiGet("topics/recall", { session });
     if (state.session !== session) return; // 读的过程中换了会话
     if (!data || data.ok === false) {
-      state.note = String((data && data.reason) || "还没有召回记录");
+      state.note = String((data && data.reason) || "暂无召回记录");
       return;
     }
     state.records = (Array.isArray(data.records) ? data.records : []).slice(0, 5);
-    state.note = state.records.length ? "" : "还没有召回记录。";
+    state.note = state.records.length ? "" : "暂无召回记录。";
   } catch (error) {
     if (state.session !== session) return;
     state.note = `读取最近召回失败：${topicFailText(error)}`;
@@ -1730,7 +2402,7 @@ async function loadTopics({ append = false } = {}) {
   if (!session) {
     topicForget();
     box.innerHTML = "";
-    box.appendChild(el("p", "muted", "还没有会话。"));
+    box.appendChild(el("p", "muted", "尚未选择会话。"));
     topicSyncFlag();
     return;
   }
@@ -1788,22 +2460,40 @@ function renderTopicsList() {
   if (ui.topics.enabled === false) {
     box.appendChild(
       el(
-        "p",
-        "muted",
-        "谈资功能关着：在「全局设置 → 说话与决策 → 谈资」里打开，这里才会出现内容。",
+        "div",
+        "ui-empty-note",
+        "谈资功能已关闭：可在「素材 → 谈资规则」中开启后查看内容。",
       ),
     );
     return;
   }
-  const items = ui.topics.items || [];
-  if (!items.length) {
+  const allItems = ui.topics.items || [];
+  if (!allItems.length) {
     box.appendChild(
       el(
-        "p",
-        "muted",
-        "还没有谈资。她经历的事和聊天里的新信息都会成为素材，也可以点「新建谈资」自己写一条。",
+        "div",
+        "ui-empty-note",
+        "暂无谈资记录。经历事件与对话新信息会自动沉淀为素材，也可点击「新建谈资」手动添加。",
       ),
     );
+    return;
+  }
+  const keyword = String(ui.topics.keyword || "").trim().toLowerCase();
+  const items = keyword
+    ? allItems.filter((item) => {
+        const hay = [
+          item.summary,
+          topicLabel(TOPIC_SOURCE_LABELS, item.source_kind, ""),
+          item.topic_id,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        return hay.includes(keyword);
+      })
+    : allItems;
+  if (!items.length) {
+    box.appendChild(el("div", "ui-empty-note", "当前筛选条件下无匹配谈资。"));
     return;
   }
   items.forEach((topic) => box.appendChild(topicListRow(topic)));
@@ -1820,7 +2510,7 @@ function topicListRow(topic) {
   if (topic.topic_id === ui.topics.selected) row.classList.add("selected");
   const main = el("div", "list-main");
   const head = el("div", "topic-row-head");
-  head.appendChild(el("strong", "", topic.summary || "（还没有表达）"));
+  head.appendChild(el("strong", "", topic.summary || "（暂无表达内容）"));
   if (topic.pinned) head.appendChild(el("span", "pill topic-pin", "已固定"));
   const state = topic.status || "available";
   if (state !== "available") {
@@ -1923,7 +2613,7 @@ function topicLine(parent, label, value) {
 function topicSharesNode(shares) {
   const list = el("div", "list topic-shares");
   if (!shares.length) {
-    list.appendChild(el("p", "muted", "还没讲出去过。"));
+    list.appendChild(el("p", "muted", "暂无曝光记录。"));
     return list;
   }
   shares.forEach((share) => {
@@ -1942,7 +2632,7 @@ function topicSharesNode(shares) {
     if (share.text) main.appendChild(el("div", "topic-share-text", share.text));
     const bits = [
       topicStamp(share.created_at) ? `创建 ${topicStamp(share.created_at)}` : "",
-      topicStamp(share.sent_at) ? `发出 ${topicStamp(share.sent_at)}` : "还没发出",
+      topicStamp(share.sent_at) ? `发送 ${topicStamp(share.sent_at)}` : "尚未发送",
       `信息版本 ${num(share.information_revision, 0)}`,
       Array.isArray(share.media_ids) && share.media_ids.length
         ? `媒体 ${share.media_ids.join("、")}`
@@ -1967,13 +2657,13 @@ function renderTopicDetail() {
   const topic = ui.topics.detail;
   if (!topic) {
     box.appendChild(
-      el("p", "muted", "左边点一条谈资，这里看它的来源事实、曝光记录和能做的操作。"),
+      el("div", "ui-empty-note", "从左侧选择一条谈资，查看来源事实、曝光记录与操作选项。"),
     );
     return;
   }
   if (ui.topics.enabled === false) {
     box.appendChild(
-      el("p", "muted", "谈资功能关着：在「全局设置 → 说话与决策 → 谈资」里打开才能改。"),
+      el("div", "ui-empty-note", "谈资功能已关闭：可在「素材 → 谈资规则」中开启并编辑。"),
     );
     return;
   }
@@ -1990,31 +2680,31 @@ function renderTopicDetail() {
     el("span", "pill", topicLabel(TOPIC_SOURCE_LABELS, topic.source_kind, "未知来源")),
   );
   if (topic.pinned) head.appendChild(el("span", "pill topic-pin", "已固定"));
-  if (topic.user_edited) head.appendChild(el("span", "pill", "人工改过"));
+  if (topic.user_edited) head.appendChild(el("span", "pill", "人工修改"));
   head.appendChild(el("span", "pill", `版本 v${topicVersion(topic)}`));
   box.appendChild(head);
 
-  topicLine(box, "能不能用", topicPolicyText(topic));
-  if (topic.invalid_reason) topicLine(box, "为什么不能用", topic.invalid_reason);
+  topicLine(box, "可用状态", topicPolicyText(topic));
+  if (topic.invalid_reason) topicLine(box, "失效原因", topic.invalid_reason);
   if (topic.archived_at) topicLine(box, "归档时间", topicStamp(topic.archived_at));
   topicLine(box, "信息版本", String(num(topic.information_revision, 0)));
   topicLine(box, "重要度", `${Math.round(num(topic.importance, 0) * 100)}%`);
   topicLine(
     box,
-    "时间",
+    "时间记录",
     [topicStamp(topic.created_at) ? `创建 ${topicStamp(topic.created_at)}` : "",
      topicStamp(topic.updated_at) ? `更新 ${topicStamp(topic.updated_at)}` : ""]
       .filter(Boolean)
       .join(" · "),
   );
-  topicLine(box, "什么时候过期", topic.expires_at ? topicStamp(topic.expires_at) : "不过期");
+  topicLine(box, "过期时间", topic.expires_at ? topicStamp(topic.expires_at) : "永不过期");
 
-  const edit = el("button", "ghost small", "改表达");
+  const edit = el("button", "ghost small", "编辑表达");
   edit.addEventListener("click", () => openTopicEditDialog(topic));
-  topicSection(box, "她怎么讲（表达）", edit);
-  box.appendChild(el("p", "topic-summary", topic.summary || "（还没有表达）"));
+  topicSection(box, "表达内容", edit);
+  box.appendChild(el("p", "topic-summary", topic.summary || "（暂无表达内容）"));
   box.appendChild(
-    el("p", "muted topic-note-line", "这里只改她怎么讲；事实要去下面的来源事件里改。"),
+    el("p", "muted topic-note-line", "此处仅调整对外表达方式；如需修正原始事实请前往关联来源事件。"),
   );
 
   const sharesRefresh = el("button", "ghost small", "刷新分享记录");
@@ -2036,7 +2726,7 @@ function renderTopicDetail() {
     box.appendChild(list);
   }
 
-  topicSection(box, "曝光记录（她什么时候讲给了谁）", null);
+  topicSection(box, "曝光记录", null);
   box.appendChild(topicSharesNode(ui.topics.shares || []));
 
   const feedback = topicFeedback(topic);
@@ -2117,7 +2807,7 @@ async function topicPatch(topic, patch, okText) {
       await topicAfterConflict(topic.topic_id);
       return false;
     }
-    toast(`改不动：${topicFailText(error)}`);
+    toast(`保存失败：${topicFailText(error)}`);
     return false;
   }
 }
@@ -2149,7 +2839,7 @@ async function topicDelete(topic) {
       await topicAfterConflict(topic.topic_id);
       return;
     }
-    toast(`删不掉：${topicFailText(error)}`);
+    toast(`删除失败：${topicFailText(error)}`);
   }
 }
 
@@ -2162,8 +2852,8 @@ function openTopicSourceDialog(eventId) {
   openCustomDialog({
     title: "来源事实",
     hint:
-      "这是谈资的出处。要纠正事实请在来源事件里改，系统会留下审计记录；" +
-      "谈资页面只改她怎么讲。",
+      "此处仅用于核对事实来源。如需修正事实内容请在关联事件中编辑，系统将保留变更审计记录；" +
+      "谈资页面仅用于调整对外表达方式。",
     confirmText: "关闭",
     hideCancel: true,
     build: (body, inner) => {
@@ -2227,15 +2917,15 @@ function openTopicCreateDialog() {
   }
   openFormDialog({
     title: "新建谈资",
-    hint: "手工写的谈资没有来源事件；事实仍以事件和聊天为准，这里只定她怎么讲。",
+    hint: "手动新建的谈资不绑定来源事件；事实仍以事件与对话为准，此处仅定义对外表达方式。",
     confirmText: "创建",
     fields: [
       {
         key: "summary",
-        label: "她怎么讲",
+        label: "表达内容",
         type: "textarea",
         rows: 3,
-        placeholder: "例如：她学会了用烤箱",
+        placeholder: "例如：最近学会了使用烤箱烘焙点心",
       },
       {
         key: "facts",
@@ -2258,7 +2948,7 @@ function openTopicCreateDialog() {
     onSubmit: async (values) => {
       const summary = String(values.summary || "").trim();
       if (!summary) {
-        toast("先写一句她怎么讲");
+        toast("请填写表达内容");
         return false;
       }
       const facts = String(values.facts || "")
@@ -2277,10 +2967,10 @@ function openTopicCreateDialog() {
         const data = await topicSend(() => apiPost("topics/create", body));
         created = data.topic || null;
       } catch (error) {
-        toast(`建不了：${topicFailText(error)}`);
+        toast(`创建失败：${topicFailText(error)}`);
         return false;
       }
-      toast("已经新建");
+      toast("已新建谈资");
       await loadTopics();
       if (created) await loadTopicDetail(created.topic_id);
       return true;
@@ -2291,15 +2981,14 @@ function openTopicCreateDialog() {
 function openTopicEditDialog(topic) {
   if (!topic) return;
   openFormDialog({
-    title: "改表达",
+    title: "编辑表达",
     hint:
-      "只改她怎么讲这句话，事实不动。要纠正事实请回来源事实里改，" +
-      "系统会记下审计记录。",
+      "此处仅调整对外表达语句，原始事实保持不变。如需更正事实请前往关联来源事件编辑。",
     confirmText: "保存",
     fields: [
       {
         key: "summary",
-        label: "她怎么讲",
+        label: "表达内容",
         type: "textarea",
         rows: 4,
         value: topic.summary || "",
@@ -2333,8 +3022,95 @@ function openTopicEditDialog(topic) {
   });
 }
 
+function renderTopicRulesPane() {
+  const host = $("topic-rules-bento");
+  if (!host) return;
+  host.innerHTML = "";
+  const world = (ui.config && ui.config.world) || {};
+  if (!world.topics) world.topics = {};
+  const topics = world.topics;
+  const enabled = topics.enabled !== false;
+
+  // 第一行通栏：谈资总开关与占位租期
+  const baseCard = buildContactRuleCard({
+    icon: "sliders",
+    title: "基础开关与占位租期",
+    desc: "启用后，经历事件与对话新信息会自动沉淀为可用谈资；同会话不会重复提及相同内容。",
+    fullWidth: true,
+    enabled: true,
+    switchLabel: "启用谈资",
+    onToggle: (val) => {
+      topics.enabled = !!val;
+      markDirty();
+      topicSyncFlag();
+      renderTopicRulesPane();
+    },
+  });
+  // 开关反映的是总开关自身，手动纠正 uiSwitchControl 初态后绑定
+  const switchInput = baseCard.querySelector(".ui-switch input");
+  if (switchInput) switchInput.checked = enabled;
+
+  const baseRow = el("div", `topic-base-row${enabled ? "" : " is-disabled"}`);
+  const ttlField = el("div", "field topic-base-ttl");
+  ttlField.appendChild(
+    fieldHead(
+      "单条谈资占位时长（秒）",
+      "发起分享动作时先锁定该谈资，防止并发重复提及；若发送中断将在此时长后自动释放。",
+    ),
+  );
+  const ttlInput = document.createElement("input");
+  ttlInput.type = "number";
+  ttlInput.min = "1";
+  ttlInput.value = String(num(topics.claim_ttl_seconds, 120));
+  ttlInput.addEventListener("change", () => {
+    topics.claim_ttl_seconds = Math.max(1, num(ttlInput.value, 120));
+    markDirty();
+  });
+  ttlField.appendChild(ttlInput);
+  baseRow.appendChild(ttlField);
+  baseRow.appendChild(
+    el(
+      "div",
+      "topic-base-note muted",
+      "关闭总开关后，将停止从经历与对话中新增谈资记录，对话期间也不会检索或主动提及已有谈资。",
+    ),
+  );
+  baseCard._body.appendChild(baseRow);
+  host.appendChild(baseCard);
+
+  // 第二行双列均分（每卡 3 项）：左卡 召回与提及门槛，右卡 表达倾向与篇幅
+  const recallCard = buildContactRuleCard({
+    icon: "search",
+    title: "召回与提及门槛",
+    desc: "控制每轮对话召回及主动发起谈资的数量与重要度门槛。",
+    enabled,
+  });
+  recallCard._body.appendChild(topicSettingControl(world, "recall_limit", "单轮最大召回数量"));
+  recallCard._body.appendChild(topicSettingControl(world, "proactive_limit", "单轮最大主动提及数"));
+  recallCard._body.appendChild(topicSettingControl(world, "proactive_min_importance", "主动提及最低重要度"));
+  host.appendChild(recallCard);
+
+  const styleCard = buildContactRuleCard({
+    icon: "sparkles",
+    title: "表达倾向与篇幅",
+    desc: "调节分享经历的倾向权重、自然带入意愿与预期展开篇幅。",
+    enabled,
+  });
+  styleCard._body.appendChild(topicSettingControl(world, "share_purpose_weight", "分享目的软权重"));
+  styleCard._body.appendChild(
+    topicSettingControl(world, "experience_willingness", "自然带入经历意愿（不影响追问）"),
+  );
+  styleCard._body.appendChild(topicSettingControl(world, "expression_length", "谈资展开字符参考"));
+  host.appendChild(styleCard);
+
+  if (ui.materialPane === "topic-rules" && $("materials-head-summary")) {
+    $("materials-head-summary").textContent = enabled ? "谈资规则 · 已启用" : "谈资规则 · 已关闭";
+  }
+}
+
 function showMaterialPane(name) {
-  const paneKey = name === "meme" ? "meme" : "topics";
+  const allowed = ["topics", "meme", "topic-rules", "meme-rules"];
+  const paneKey = allowed.includes(name) ? name : "topics";
   ui.materialPane = paneKey;
   const seg = $("material-seg");
   if (seg) {
@@ -2344,24 +3120,43 @@ function showMaterialPane(name) {
   }
   const topics = $("topic-pane");
   const meme = $("meme-pane");
+  const topicRules = $("topic-rules-pane");
+  const memeRules = $("meme-rules-pane");
   if (topics) topics.classList.toggle("hidden", paneKey !== "topics");
   if (meme) meme.classList.toggle("hidden", paneKey !== "meme");
+  if (topicRules) topicRules.classList.toggle("hidden", paneKey !== "topic-rules");
+  if (memeRules) memeRules.classList.toggle("hidden", paneKey !== "meme-rules");
+
+  if (paneKey !== "meme" && typeof closeMemeDrawer === "function") {
+    closeMemeDrawer();
+  }
   if (paneKey === "topics") {
     loadTopics();
     loadTopicRecall();
-  } else {
-    // 这三块（配额 / 发送缩放 / 攒图）只在 init 建过一次，切走再切回就显示旧值：
-    // 每次进入都按当前世界配置重画一遍。
-    // 设置默认收起，但人已经切到表情包这一栏，多半就是来调的：进来就展开。
-    const settingsDetails = $("meme-settings-details");
-    if (settingsDetails) settingsDetails.open = true;
-    memeMasterField();
-    memeMasterBox();
-    memeQuotaFields();
-    memeScaleFields();
-    memeCollectFields();
+  } else if (paneKey === "meme") {
     loadMemes();
+  } else if (paneKey === "topic-rules") {
+    renderTopicRulesPane();
+  } else if (paneKey === "meme-rules") {
+    if (typeof renderMemeRulesPane === "function") renderMemeRulesPane();
+    else {
+      if (typeof memeMasterField === "function") memeMasterField();
+      if (typeof memeMasterBox === "function") memeMasterBox();
+      if (typeof memeQuotaFields === "function") memeQuotaFields();
+      if (typeof memeScaleFields === "function") memeScaleFields();
+      if (typeof memeCollectFields === "function") memeCollectFields();
+      if (typeof memeSummaryBox === "function") memeSummaryBox();
+    }
+    if ($("materials-head-summary")) {
+      const world = (ui.config && ui.config.world) || {};
+      const memeOn = ((world.meme || {}).enabled) !== false;
+      $("materials-head-summary").textContent = memeOn ? "表情包规则 · 已启用" : "表情包规则 · 已禁用";
+    }
   }
+}
+
+function refreshMaterialsPage() {
+  showMaterialPane(ui.materialPane || "topics");
 }
 
 function bindTopics() {
@@ -2372,8 +3167,17 @@ function bindTopics() {
       if (button) showMaterialPane(button.dataset.seg);
     });
   }
+  if ($("topic-keyword")) {
+    $("topic-keyword").addEventListener("input", () => {
+      ui.topics.keyword = $("topic-keyword").value;
+      renderTopicsList();
+    });
+  }
   if ($("topic-refresh")) {
-    $("topic-refresh").addEventListener("click", () => loadTopics());
+    $("topic-refresh").addEventListener("click", () => {
+      loadTopics();
+      loadTopicRecall();
+    });
   }
   if ($("topic-add")) {
     $("topic-add").addEventListener("click", openTopicCreateDialog);

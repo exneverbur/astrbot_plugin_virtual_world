@@ -51,71 +51,299 @@ function toolRequiredSummary(tool) {
 /* 预设：成套的世界配置                                                */
 /* ================================================================== */
 
+let presetToolbarBound = false;
+
+function formatPresetSize(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function presetPersonaModeLabel(mode) {
+  const key = String(mode || "astrbot").trim();
+  if (key === "plugin") return "独立人设";
+  if (key === "append") return "双份叠加";
+  return "跟随 AstrBot";
+}
+
+function bindPresetToolbarControls() {
+  if (presetToolbarBound) return;
+  const search = $("preset-search");
+  if (!search) return;
+  presetToolbarBound = true;
+  search.addEventListener("input", () => renderPresetList());
+}
+
+function renderCurrentWorkspaceSnapshot() {
+  const box = $("preset-current-summary");
+  if (!box) return;
+  box.innerHTML = "";
+
+  const world = (ui.config && ui.config.world) || {};
+  const schedules = Array.isArray(ui.schedules)
+    ? ui.schedules
+    : (ui.config && ui.config.schedules && ui.config.schedules.schedules) || [];
+  const sessions = Array.isArray(ui.sessions) ? ui.sessions : [];
+  const groups = Array.isArray(ui.groups) ? ui.groups : [];
+  const presets = Array.isArray(ui.presets) ? ui.presets : [];
+  const activeObj = ui.activePreset
+    ? presets.find((p) => p.id === ui.activePreset)
+    : null;
+  const dirty = Boolean(ui.dirtyTabs && ui.dirtyTabs.size > 0);
+
+  const head = el("div", "preset-workspace-head");
+  head.appendChild(el("h2", "preset-workspace-title", "当前运行中的世界"));
+  if (activeObj || ui.activePreset) {
+    head.appendChild(
+      el(
+        "span",
+        "badge on",
+        `当前基准：${(activeObj && activeObj.name) || ui.activePreset}`,
+      ),
+    );
+  } else {
+    head.appendChild(el("span", "badge", "未绑定基准预设"));
+  }
+  if (dirty) {
+    head.appendChild(el("span", "hero-dirty-pill", "● 有未保存修改"));
+  }
+  box.appendChild(head);
+
+  const pMode = presetPersonaModeLabel((world.persona || {}).mode);
+  const worldName = world.name || "小世界";
+  const botName = world.bot_name || (typeof pronoun === "function" ? pronoun() : "她");
+  box.appendChild(
+    el("div", "preset-workspace-sub", `${worldName} · ${botName} · ${pMode}`),
+  );
+
+  const pills = el("div", "preset-workspace-pills");
+  [
+    ["区域", (world.zones || []).length],
+    ["地点", (world.nodes || []).length],
+    ["动作", (world.actions || []).length],
+    ["日程", schedules.length],
+    ["会话组", groups.length],
+    ["会话", sessions.length],
+  ].forEach(([label, count]) => {
+    const pill = el("span", "preset-metric");
+    pill.appendChild(el("span", "preset-metric-k", label));
+    pill.appendChild(el("strong", "preset-metric-v", String(count)));
+    pills.appendChild(pill);
+  });
+  box.appendChild(pills);
+}
+
 async function loadPresets() {
+  bindPresetToolbarControls();
   const list = $("preset-list");
   if (!list) return;
-  list.innerHTML = "";
   try {
     const data = await apiGet("presets");
     ui.presets = data.presets || [];
     ui.activePreset = data.active || "";
+    renderCurrentWorkspaceSnapshot();
     renderPresetList();
   } catch (error) {
-    list.appendChild(el("p", "muted", error.message || "读取预设失败"));
+    renderCurrentWorkspaceSnapshot();
+    list.innerHTML = "";
+    list.appendChild(
+      el("div", "card preset-empty-state muted", error.message || "读取预设失败"),
+    );
   }
 }
 
 function renderPresetList() {
+  bindPresetToolbarControls();
+  renderCurrentWorkspaceSnapshot();
+
   const list = $("preset-list");
+  if (!list) return;
   list.innerHTML = "";
-  if (!(ui.presets || []).length) {
-    list.appendChild(
-      el("p", "muted", "还没有预设。改好当前配置后点「把当前配置存成预设」，就能随时切回来。"),
-    );
-    return;
+
+  const allPresets = Array.isArray(ui.presets) ? ui.presets : [];
+  const searchInput = $("preset-search");
+  const keyword = String((searchInput && searchInput.value) || "")
+    .trim()
+    .toLowerCase();
+
+  const filtered = keyword
+    ? allPresets.filter((preset) => {
+        const hay = [
+          preset.id,
+          preset.name,
+          preset.note,
+          preset.world_name,
+          preset.bot_name,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        return hay.includes(keyword);
+      })
+    : allPresets;
+
+  const countEl = $("preset-count-summary");
+  if (countEl) {
+    if (!allPresets.length) {
+      countEl.textContent = "共 0 份预设";
+    } else if (keyword) {
+      countEl.textContent = `匹配 ${filtered.length} / 共 ${allPresets.length} 份预设`;
+    } else {
+      countEl.textContent = `共 ${allPresets.length} 份预设`;
+    }
   }
-  ui.presets.forEach((preset) => {
-    const item = el("div", "list-item");
-    const info = el("div", "grow");
-    const head = el("div");
-    head.appendChild(el("strong", "", preset.name || preset.id));
-    if (preset.id === ui.activePreset) head.appendChild(el("span", "badge", "当前"));
-    info.appendChild(head);
-    info.appendChild(
+
+  if (!allPresets.length) {
+    const empty = el("div", "card preset-empty-state");
+    empty.appendChild(el("h3", "", "还没有保存任何预设"));
+    empty.appendChild(
       el(
-        "div",
-        "meta",
-        `${preset.id}｜${preset.nodes} 地点 / ${preset.actions} 动作 / ${preset.schedules} 日程 / ${preset.sessions} 会话` +
-          (preset.updated_at ? `｜${preset.updated_at}` : ""),
+        "p",
+        "muted",
+        "把当前配置存档后，就能在不同世界观、角色性格或测试方案之间一键切换，也可以随时导出成 .json 文件分享。",
       ),
     );
-    if (preset.note) info.appendChild(el("div", "meta", preset.note));
-    item.appendChild(info);
+    const emptyActions = el("div", "preset-empty-actions");
+    const saveFirst = el("button", "primary small", "存成第一份预设");
+    saveFirst.type = "button";
+    saveFirst.addEventListener("click", saveCurrentAsPreset);
+    const newDef = el("button", "ghost small", "新建默认世界");
+    newDef.type = "button";
+    newDef.addEventListener("click", newDefaultPreset);
+    const impBtn = el("button", "ghost small", "导入 .json 预设");
+    impBtn.type = "button";
+    impBtn.addEventListener("click", importPreset);
+    emptyActions.appendChild(saveFirst);
+    emptyActions.appendChild(newDef);
+    emptyActions.appendChild(impBtn);
+    empty.appendChild(emptyActions);
+    list.appendChild(empty);
+    return;
+  }
 
-    const actions = el("div", "row-item");
-    const apply = el("button", "small primary", "应用");
+  if (!filtered.length) {
+    const empty = el("div", "card preset-empty-state");
+    empty.appendChild(el("h3", "", "未找到匹配的预设"));
+    empty.appendChild(
+      el("p", "muted", `当前搜索词「${searchInput.value.trim()}」没有命中任何预设。`),
+    );
+    const resetBtn = el("button", "ghost small", "清空搜索");
+    resetBtn.type = "button";
+    resetBtn.addEventListener("click", () => {
+      if (searchInput) searchInput.value = "";
+      renderPresetList();
+    });
+    empty.appendChild(resetBtn);
+    list.appendChild(empty);
+    return;
+  }
+
+  filtered.forEach((preset) => {
+    const isActive = preset.id === ui.activePreset;
+    const card = el("article", `card preset-card${isActive ? " is-active" : ""}`);
+
+    const head = el("div", "preset-card-head");
+    const titleRow = el("div", "preset-card-title-row");
+    titleRow.appendChild(el("h3", "preset-card-name", preset.name || preset.id));
+    if (isActive) {
+      titleRow.appendChild(el("span", "badge on", "当前基准"));
+    }
+    head.appendChild(titleRow);
+
+    const timeBits = [];
+    if (preset.updated_at) timeBits.push(preset.updated_at);
+    const sizeLabel = formatPresetSize(preset.file_size);
+    if (sizeLabel) timeBits.push(sizeLabel);
+    if (timeBits.length) {
+      head.appendChild(el("span", "preset-card-time muted", timeBits.join(" · ")));
+    }
+    card.appendChild(head);
+
+    const identity = el("div", "preset-card-identity");
+    identity.appendChild(el("code", "preset-id-chip", preset.id));
+    if (preset.world_name || preset.bot_name) {
+      const worldDesc = [preset.world_name, preset.bot_name].filter(Boolean).join(" · ");
+      identity.appendChild(el("span", "preset-world-chip muted", worldDesc));
+    }
+    if (preset.persona_mode) {
+      identity.appendChild(el("span", "badge", presetPersonaModeLabel(preset.persona_mode)));
+    }
+    card.appendChild(identity);
+
+    if (preset.note) {
+      card.appendChild(el("p", "preset-card-note muted", preset.note));
+    }
+
+    const metrics = el("div", "preset-metrics");
+    if (typeof preset.zones === "number") {
+      const mZone = el("span", "preset-metric");
+      mZone.appendChild(el("span", "preset-metric-k", "区域"));
+      mZone.appendChild(el("strong", "preset-metric-v", String(preset.zones)));
+      metrics.appendChild(mZone);
+    }
+    [
+      ["地点", preset.nodes ?? 0],
+      ["动作", preset.actions ?? 0],
+      ["日程", preset.schedules ?? 0],
+    ].forEach(([label, val]) => {
+      const m = el("span", "preset-metric");
+      m.appendChild(el("span", "preset-metric-k", label));
+      m.appendChild(el("strong", "preset-metric-v", String(val)));
+      metrics.appendChild(m);
+    });
+    const mSession = el("span", "preset-metric");
+    mSession.appendChild(el("span", "preset-metric-k", "会话"));
+    const sessionVal =
+      typeof preset.groups === "number"
+        ? `${preset.sessions ?? 0}（${preset.groups} 组）`
+        : String(preset.sessions ?? 0);
+    mSession.appendChild(el("strong", "preset-metric-v", sessionVal));
+    metrics.appendChild(mSession);
+    card.appendChild(metrics);
+
+    const actions = el("div", "preset-card-actions");
+    const leftActs = el("div", "preset-card-actions-left");
+    const apply = el("button", "small primary", "应用预设");
     apply.type = "button";
-    apply.title = "切换到这个预设（会清空所有会话的状态，记忆和日志保留）";
+    apply.title = "按勾选模块切换到此预设，应用前会自动备份当前配置";
     apply.addEventListener("click", () => applyPreset(preset));
-    actions.appendChild(apply);
+    leftActs.appendChild(apply);
 
-    const rename = el("button", "small", "重命名");
+    const overwrite = el("button", "small ghost", "覆盖更新");
+    overwrite.type = "button";
+    overwrite.title = "用当前已保存的世界配置覆盖更新这份预设";
+    overwrite.addEventListener("click", () => overwritePreset(preset));
+    leftActs.appendChild(overwrite);
+    actions.appendChild(leftActs);
+
+    const rightActs = el("div", "preset-card-actions-right");
+    const exportBtn = el("button", "small ghost", "导出");
+    exportBtn.type = "button";
+    exportBtn.title = "下载为 .json 预设文件";
+    exportBtn.addEventListener("click", () => exportPresetFile(preset));
+    rightActs.appendChild(exportBtn);
+
+    const jsonBtn = el("button", "small ghost", "JSON");
+    jsonBtn.type = "button";
+    jsonBtn.title = "分区查看或编辑这个预设的 JSON";
+    jsonBtn.addEventListener("click", () => editPresetJson(preset));
+    rightActs.appendChild(jsonBtn);
+
+    const rename = el("button", "small ghost", "重命名");
     rename.type = "button";
     rename.addEventListener("click", () => renamePreset(preset));
-    actions.appendChild(rename);
-
-    const json = el("button", "small ghost", "JSON");
-    json.type = "button";
-    json.title = "看 / 改 / 复制这个预设的 JSON（方便导入导出）";
-    json.addEventListener("click", () => editPresetJson(preset));
-    actions.appendChild(json);
+    rightActs.appendChild(rename);
 
     const remove = el("button", "small danger", "删除");
     remove.type = "button";
     remove.addEventListener("click", () => deletePreset(preset));
-    actions.appendChild(remove);
-    item.appendChild(actions);
-    list.appendChild(item);
+    rightActs.appendChild(remove);
+    actions.appendChild(rightActs);
+
+    card.appendChild(actions);
+    list.appendChild(card);
   });
 }
 
@@ -142,11 +370,88 @@ async function saveCurrentAsPreset() {
   });
 }
 
+/** 用当前已保存的配置覆盖指定预设，保留原有名称与备注。 */
+async function overwritePreset(preset) {
+  const dirtyNote =
+    ui.dirtyTabs && ui.dirtyTabs.size > 0
+      ? "\n注意：当前编辑器尚有未保存的改动，建议先点击右上角「保存」再覆盖预设。"
+      : "";
+  const ok = await confirmDialog({
+    title: `覆盖更新预设「${preset.name || preset.id}」？`,
+    message: `将会使用服务端当前已保存的地图、动作、日程、世界设置与会话配置覆盖预设文件 ${preset.id}.json。${dirtyNote}`,
+    confirmText: "确认覆盖",
+    danger: false,
+  });
+  if (!ok) return;
+  try {
+    await apiPost("presets/save", {
+      id: preset.id,
+      name: preset.name || preset.id,
+      note: preset.note || "",
+    });
+    toast(`已用当前配置覆盖更新「${preset.name || preset.id}」`);
+    await loadPresets();
+  } catch (error) {
+    toast(error.message || "覆盖更新失败");
+  }
+}
+
+function triggerJsonDownload(filename, dataObj) {
+  const text = JSON.stringify(dataObj || {}, null, 2);
+  const blob = new Blob([text], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (error) {
+      /* 回退到临时输入框复制 */
+    }
+  }
+  const helper = document.createElement("textarea");
+  helper.value = text;
+  helper.style.position = "fixed";
+  helper.style.opacity = "0";
+  document.body.appendChild(helper);
+  helper.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch (error) {
+    ok = false;
+  }
+  helper.remove();
+  return ok;
+}
+
+/** 导出预设为本地 .json 文件。 */
+async function exportPresetFile(preset) {
+  try {
+    const data = await apiGet("presets/json", { id: preset.id });
+    const full = data.preset || {};
+    const filename = `${preset.id || "preset"}.json`;
+    triggerJsonDownload(filename, full);
+    toast(`已导出 ${filename}`);
+  } catch (error) {
+    toast(error.message || "导出失败");
+  }
+}
+
 /** 用内置默认世界新建一份预设：不覆盖当前配置，应用以后才切过去。 */
 async function newDefaultPreset() {
   openFormDialog({
     title: "新建默认预设",
-    hint: "把内置的默认世界存成一份新预设；当前配置不动，去列表点「应用」才切过去。",
+    hint: "把内置的默认世界存成一份新预设；当前配置不动，去列表点「应用预设」才切过去。",
     fields: [
       {
         key: "id",
@@ -176,11 +481,11 @@ async function applyPreset(preset) {
   // 切预设本来是想换世界，把会话一起换掉等于顺手清空了她聊天的地方。
   openFormDialog({
     title: `应用预设「${preset.name || preset.id}」`,
-    hint: "当前配置会先自动备份一份。只替换勾选的部分，其余保持当前配置。",
+    hint: "应用前会自动备份当前配置到「改动历史」。只替换勾选的模块，其余保持原样。",
     fields: [
       {
         key: "blocks",
-        label: "要替换的部分",
+        label: "要替换的模块",
         type: "checkboxes",
         value: ["map", "actions", "settings", "persona", "schedules"],
         options: [
@@ -189,23 +494,23 @@ async function applyPreset(preset) {
           { value: "settings", label: "世界设置（作息 / 情绪 / 画像 / 事件…）" },
           { value: "persona", label: `${pronoun()}（人设）` },
           { value: "schedules", label: "日程" },
-          { value: "sessions", label: "会话白名单与会话组（会把现在的换掉）" },
+          { value: "sessions", label: "会话白名单与会话组（会替换当前会话配置）" },
         ],
-        hint: "「会话」默认不勾：勾了会连着把会话组一起换掉。",
+        hint: "「会话」默认不勾选，避免切换世界预设时误覆盖现有会话列表。",
       },
       {
         key: "clear_state",
         label: "同时清空所有会话状态（位置 / 数值 / 计划 / 群聊留档）",
         type: "checkbox",
         value: false,
-        hint: "不勾就是保留原会话的上下文，只按上面勾的部分替换配置。",
+        hint: "不勾选则保留现有会话上下文，仅按以上勾选模块替换配置。",
       },
     ],
     confirmText: "应用",
     onSubmit: async (values) => {
       const blocks = Array.isArray(values.blocks) ? values.blocks : [];
       if (!blocks.length) {
-        toast("至少勾一块要替换的内容");
+        toast("请至少勾选一个要替换的模块");
         return false;
       }
       try {
@@ -214,7 +519,7 @@ async function applyPreset(preset) {
           blocks,
           clear_state: Boolean(values.clear_state),
         });
-        const bits = [`已应用 ${(result.blocks || []).length} 块`];
+        const bits = [`已应用 ${(result.blocks || []).length} 个模块`];
         if (result.cleared_sessions) bits.push(`清空状态 ${result.cleared_sessions} 个会话`);
         if ((result.repairs || []).length) bits.push(`修状态：${result.repairs.join("；")}`);
         if ((result.warnings || []).length) bits.push(`提醒：${result.warnings.join("；")}`);
@@ -240,6 +545,7 @@ function renamePreset(preset) {
     onSubmit: async (values) => {
       try {
         await apiPost("presets/rename", { id: preset.id, ...values });
+        toast("已保存重命名");
         await loadPresets();
       } catch (error) {
         toast(error.message || "重命名失败");
@@ -252,7 +558,7 @@ function renamePreset(preset) {
 async function deletePreset(preset) {
   const ok = await confirmDialog({
     title: `删除预设「${preset.name || preset.id}」？`,
-    message: "只删除这个预设文件，当前正在用的配置不动。",
+    message: "仅删除该预设文件，当前正在运行的世界配置不受影响。",
     confirmText: "删除",
   });
   if (!ok) return;
@@ -337,52 +643,87 @@ async function editPresetJson(preset) {
     toast(error.message || "读取失败");
     return;
   }
-  const jsonField = {
-    key: "json",
-    label: "预设（JSON）",
-    type: "textarea",
-    value: JSON.stringify(full, null, 2),
-    rows: 22,
-  };
-  openFormDialog({
+
+  let sectionSelect = null;
+  let jsonArea = null;
+
+  openCustomDialog({
     title: `预设 JSON：${preset.name || preset.id}`,
-    hint:
-      "整段可改；也能只挑一个分区看/改，保存时只并回这一段。复制走就是导出，贴进来就是导入。",
-    wide: true,
-    fields: [
-      {
-        key: "section",
-        label: "查看范围",
-        type: "select",
-        value: "all",
-        options: PRESET_SECTIONS,
-        hint: "换一个分区就只显示那一段，改它也只改这一段",
-        onChange: ({ control, body }) => {
-          const textarea = body.querySelector('[data-dialog-key="json"]');
-          if (!textarea) return;
-          // 先把当前编辑框里的改动收回 full，再切分区，免得切一下丢改动
-          const previous = control.dataset.prevSection || "all";
-          try {
-            const edited = JSON.parse(textarea.value || "{}");
-            full = mergePresetSection(full, previous, edited);
-          } catch (error) {
-            // 有语法错误就先不收回，切过去看别的，用户回来还能接着改
-          }
-          const section = control.value || "all";
-          control.dataset.prevSection = section;
-          textarea.value = JSON.stringify(presetSectionValue(full, section), null, 2);
-        },
-      },
-      jsonField,
-    ],
+    hint: "支持整段编辑或按分区浏览修改；也可以一键复制或下载整份 .json 文件。",
     confirmText: "保存",
-    onSubmit: async (values) => {
-      const section = String(values.section || "all");
+    build: (body) => {
+      const wrap = el("div", "preset-json-dialog");
+
+      const bar = el("div", "preset-json-bar");
+      const sectionWrap = el("label", "preset-json-section-wrap");
+      sectionWrap.appendChild(el("span", "muted", "查看范围："));
+      sectionSelect = document.createElement("select");
+      sectionSelect.dataset.prevSection = "all";
+      PRESET_SECTIONS.forEach((opt) => {
+        const o = document.createElement("option");
+        o.value = opt.value;
+        o.textContent = opt.label;
+        sectionSelect.appendChild(o);
+      });
+      sectionWrap.appendChild(sectionSelect);
+      bar.appendChild(sectionWrap);
+
+      const tools = el("div", "preset-json-tools");
+      const copyBtn = el("button", "ghost small", "复制当前 JSON");
+      copyBtn.type = "button";
+      copyBtn.addEventListener("click", async () => {
+        const copied = await copyTextToClipboard((jsonArea && jsonArea.value) || "");
+        toast(copied ? "已复制到剪贴板" : "复制失败，请手动全选复制");
+      });
+      const downloadBtn = el("button", "ghost small", "下载完整 .json");
+      downloadBtn.type = "button";
+      downloadBtn.addEventListener("click", () => {
+        const curSec = (sectionSelect && sectionSelect.value) || "all";
+        let merged = full;
+        try {
+          const edited = JSON.parse((jsonArea && jsonArea.value) || "{}");
+          merged = curSec === "all" ? edited : mergePresetSection(full, curSec, edited);
+        } catch (error) {
+          /* 若编辑框暂未合法，则下载最近一次合法 full */
+        }
+        triggerJsonDownload(`${preset.id || "preset"}.json`, merged);
+        toast(`已下载 ${preset.id || "preset"}.json`);
+      });
+      tools.appendChild(copyBtn);
+      tools.appendChild(downloadBtn);
+      bar.appendChild(tools);
+      wrap.appendChild(bar);
+
+      jsonArea = document.createElement("textarea");
+      jsonArea.className = "preset-json-textarea";
+      jsonArea.rows = 20;
+      jsonArea.value = JSON.stringify(full, null, 2);
+      wrap.appendChild(jsonArea);
+
+      sectionSelect.addEventListener("change", () => {
+        const prev = sectionSelect.dataset.prevSection || "all";
+        try {
+          const edited = JSON.parse(jsonArea.value || "{}");
+          full = prev === "all" ? edited : mergePresetSection(full, prev, edited);
+        } catch (error) {
+          /* 语法未完成时暂不并回 */
+        }
+        const nextSec = sectionSelect.value || "all";
+        sectionSelect.dataset.prevSection = nextSec;
+        jsonArea.value = JSON.stringify(presetSectionValue(full, nextSec), null, 2);
+      });
+
+      body.appendChild(wrap);
+    },
+    onSubmit: async () => {
+      const section = (sectionSelect && sectionSelect.value) || "all";
       let patch;
       try {
-        patch = JSON.parse(values.json || "{}");
+        patch = JSON.parse((jsonArea && jsonArea.value) || "{}");
       } catch (error) {
-        toast(`JSON 格式不对：${error.message}`);
+        const errBox = $("dialog-error");
+        if (errBox) errBox.textContent = `JSON 格式有误：${error.message}`;
+        toast(`JSON 格式有误：${error.message}`);
         return false;
       }
       const payload = section === "all" ? patch : mergePresetSection(full, section, patch);
@@ -394,7 +735,7 @@ async function editPresetJson(preset) {
         toast(
           (result.warnings || []).length
             ? `已保存，提醒：${result.warnings.join("；")}`
-            : "已保存",
+            : "已保存预设 JSON",
         );
         await loadPresets();
       } catch (error) {
@@ -405,29 +746,164 @@ async function editPresetJson(preset) {
   });
 }
 
+function summarizeImportedPresetJson(rawText) {
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed) return { valid: false, text: "请选择本地 .json 文件或在下方粘贴完整预设 JSON。" };
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { valid: false, text: "JSON 顶层必须是对象。" };
+    }
+    const world = parsed.world && typeof parsed.world === "object" ? parsed.world : {};
+    const nodes = Array.isArray(world.nodes) ? world.nodes.length : 0;
+    const actions = Array.isArray(world.actions) ? world.actions.length : 0;
+    const schedules =
+      parsed.schedules && Array.isArray(parsed.schedules.schedules)
+        ? parsed.schedules.schedules.length
+        : 0;
+    const sessions =
+      parsed.sessions && Array.isArray(parsed.sessions.sessions)
+        ? parsed.sessions.sessions.length
+        : 0;
+    const name = String(parsed.name || world.name || "未命名预设");
+    return {
+      valid: true,
+      suggestedId: String(parsed.id || "").trim(),
+      text: `解析成功：「${name}」· ${nodes} 地点 · ${actions} 动作 · ${schedules} 日程 · ${sessions} 会话`,
+    };
+  } catch (error) {
+    return { valid: false, text: `JSON 解析失败：${error.message}` };
+  }
+}
+
 function importPreset() {
-  openFormDialog({
-    title: "粘贴 JSON 导入预设",
-    hint: "把别人分享的预设 JSON 整段贴进来。id 重复时会被覆盖。",
-    wide: true,
-    fields: [
-      { key: "id", label: "存成什么 id", value: `imported_${Date.now().toString(36).slice(-4)}` },
-      { key: "json", label: "预设（JSON）", type: "textarea", value: "", rows: 18 },
-    ],
-    confirmText: "导入",
-    onSubmit: async (values) => {
+  let idInput = null;
+  let jsonArea = null;
+  let previewEl = null;
+
+  const refreshPreview = () => {
+    if (!previewEl || !jsonArea) return;
+    const info = summarizeImportedPresetJson(jsonArea.value);
+    previewEl.textContent = info.text;
+    previewEl.classList.toggle("is-valid", Boolean(info.valid));
+    previewEl.classList.toggle("is-invalid", Boolean(jsonArea.value.trim()) && !info.valid);
+  };
+
+  openCustomDialog({
+    title: "导入预设（支持文件或 JSON）",
+    hint: "支持拖入或选择本地 .json 预设文件，也支持直接粘贴整段 JSON；若预设 id 已存在将会覆盖更新。",
+    confirmText: "确认导入",
+    build: (body) => {
+      const wrap = el("div", "preset-import-dialog");
+
+      const dropzone = el("div", "preset-import-dropzone");
+      const fileInput = document.createElement("input");
+      fileInput.type = "file";
+      fileInput.accept = ".json,application/json";
+      fileInput.className = "hidden";
+      const pickBtn = el("button", "ghost small", "选择本地 .json 文件");
+      pickBtn.type = "button";
+      const dropHint = el(
+        "span",
+        "muted",
+        "支持将导出的预设 .json 文件拖到此处，或点击按钮选取文件",
+      );
+      dropzone.appendChild(pickBtn);
+      dropzone.appendChild(dropHint);
+      dropzone.appendChild(fileInput);
+
+      const loadFile = (file) => {
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          const text = String(reader.result || "");
+          if (jsonArea) jsonArea.value = text;
+          const info = summarizeImportedPresetJson(text);
+          const stem = String(file.name || "")
+            .replace(/\.json$/i, "")
+            .replace(/[^A-Za-z0-9._-]/g, "_")
+            .slice(0, 64);
+          const fallbackId = info.suggestedId || stem;
+          if (idInput && fallbackId) idInput.value = fallbackId;
+          refreshPreview();
+          toast(`已读取文件「${file.name}」`);
+        };
+        reader.onerror = () => toast("读取本地文件失败");
+        reader.readAsText(file, "utf-8");
+      };
+
+      pickBtn.addEventListener("click", () => fileInput.click());
+      fileInput.addEventListener("change", () => {
+        if (fileInput.files && fileInput.files[0]) loadFile(fileInput.files[0]);
+      });
+      dropzone.addEventListener("dragover", (event) => {
+        event.preventDefault();
+        dropzone.classList.add("drag-over");
+      });
+      dropzone.addEventListener("dragleave", (event) => {
+        if (!dropzone.contains(event.relatedTarget)) dropzone.classList.remove("drag-over");
+      });
+      dropzone.addEventListener("drop", (event) => {
+        event.preventDefault();
+        dropzone.classList.remove("drag-over");
+        if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0]) {
+          loadFile(event.dataTransfer.files[0]);
+        }
+      });
+      wrap.appendChild(dropzone);
+
+      const idField = el("div", "field");
+      idField.appendChild(el("label", "", "存成什么预设 id（英文 / 数字）"));
+      idInput = document.createElement("input");
+      idInput.type = "text";
+      idInput.value = `imported_${Date.now().toString(36).slice(-4)}`;
+      idField.appendChild(idInput);
+      wrap.appendChild(idField);
+
+      previewEl = el("div", "preset-import-preview muted");
+      wrap.appendChild(previewEl);
+
+      const jsonField = el("div", "field");
+      jsonField.appendChild(el("label", "", "预设内容（JSON）"));
+      jsonArea = document.createElement("textarea");
+      jsonArea.className = "preset-json-textarea";
+      jsonArea.rows = 14;
+      jsonArea.placeholder = "在此粘贴预设 JSON 内容，或通过上方区域选取 .json 文件…";
+      jsonArea.addEventListener("input", refreshPreview);
+      jsonField.appendChild(jsonArea);
+      wrap.appendChild(jsonField);
+
+      body.appendChild(wrap);
+      refreshPreview();
+    },
+    onSubmit: async () => {
+      const id = String((idInput && idInput.value) || "").trim();
+      const rawJson = String((jsonArea && jsonArea.value) || "").trim();
+      const errBox = $("dialog-error");
+      if (!id) {
+        if (errBox) errBox.textContent = "预设 id 不能为空";
+        toast("预设 id 不能为空");
+        return false;
+      }
+      const check = summarizeImportedPresetJson(rawJson);
+      if (!check.valid) {
+        if (errBox) errBox.textContent = check.text;
+        toast(check.text);
+        return false;
+      }
       try {
         const result = await apiPost("presets/json", {
-          id: values.id,
-          json: values.json,
+          id,
+          json: rawJson,
         });
         toast(
           (result.warnings || []).length
             ? `已导入，提醒：${result.warnings.join("；")}`
-            : "已导入",
+            : `已导入预设 ${id}`,
         );
         await loadPresets();
       } catch (error) {
+        if (errBox) errBox.textContent = error.message || "导入失败";
         toast(error.message || "导入失败");
         return false;
       }
@@ -435,28 +911,145 @@ function importPreset() {
   });
 }
 
+function debugToolSourceLabel(source) {
+  const key = String(source || "plugin").toLowerCase();
+  if (key === "builtin") return "内置";
+  if (key === "plugin") return "插件";
+  if (key === "mcp") return "MCP";
+  return source || "其他";
+}
+
+function renderDebugTools() {
+  const list = $("tools-list");
+  if (!list) return;
+  const tools = Array.isArray(ui.debugTools) ? ui.debugTools : [];
+  const globalAllowed = Array.isArray(ui.debugToolsGlobalAllowed) ? ui.debugToolsGlobalAllowed : [];
+  const allowAll = globalAllowed.includes("*");
+  const sourceFilter = ui.debugToolsSource || "all";
+  const keyword = String($("debug-tools-search") ? $("debug-tools-search").value : "")
+    .trim()
+    .toLowerCase();
+
+  // 统计各来源数量，生成筛选胶囊
+  const counts = { all: tools.length };
+  tools.forEach((tool) => {
+    const src = String(tool.source || "plugin").toLowerCase();
+    counts[src] = (counts[src] || 0) + 1;
+  });
+  if (sourceFilter !== "all" && !counts[sourceFilter]) {
+    ui.debugToolsSource = "all";
+  }
+  const activeSource = ui.debugToolsSource || "all";
+
+  const pillsBox = $("debug-tools-source-pills");
+  if (pillsBox) {
+    pillsBox.innerHTML = "";
+    const order = ["all", "builtin", "plugin", "mcp"];
+    Object.keys(counts).forEach((key) => {
+      if (!order.includes(key)) order.push(key);
+    });
+    order.forEach((key) => {
+      if (key !== "all" && !counts[key]) return;
+      const label = key === "all" ? "全部" : debugToolSourceLabel(key);
+      const pill = el(
+        "button",
+        `ui-filter-pill${activeSource === key ? " on" : ""}`,
+        `${label} (${counts[key] || 0})`,
+      );
+      pill.type = "button";
+      pill.addEventListener("click", () => {
+        ui.debugToolsSource = key;
+        renderDebugTools();
+      });
+      pillsBox.appendChild(pill);
+    });
+  }
+
+  const filtered = tools.filter((tool) => {
+    const src = String(tool.source || "plugin").toLowerCase();
+    if (activeSource !== "all" && src !== activeSource) return false;
+    if (!keyword) return true;
+    const haystack = [tool.name, tool.description, tool.plugin, tool.param_text]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(keyword);
+  });
+
+  const countNode = $("debug-tools-count");
+  if (countNode) {
+    if (!tools.length) {
+      countNode.textContent = "共 0 个工具";
+    } else if (filtered.length !== tools.length) {
+      countNode.textContent = `匹配 ${filtered.length} / 共 ${tools.length} 个 · 全局放行 ${allowAll ? "全部" : globalAllowed.length}`;
+    } else {
+      countNode.textContent = `共 ${tools.length} 个工具 · 全局放行 ${allowAll ? "全部" : globalAllowed.length}`;
+    }
+  }
+  if (ui.debugPane === "tools" && $("debug-head-summary")) {
+    $("debug-head-summary").textContent = `已注册工具 ${tools.length} 个`;
+  }
+
+  list.innerHTML = "";
+  if (!tools.length) {
+    list.appendChild(el("div", "ui-empty-note", "AstrBot 当前未注册任何工具。"));
+    return;
+  }
+  if (!filtered.length) {
+    list.appendChild(el("div", "ui-empty-note", "当前筛选条件下无匹配工具。"));
+    return;
+  }
+
+  filtered.forEach((tool) => {
+    const card = el("article", "card debug-tool-card");
+    const head = el("div", "debug-tool-head");
+    head.appendChild(el("span", "debug-tool-name", String(tool.name || "")));
+    const badges = el("div", "debug-tool-badges");
+    badges.appendChild(el("span", "pill", debugToolSourceLabel(tool.source)));
+    if (tool.plugin) badges.appendChild(el("span", "pill", String(tool.plugin)));
+    if (allowAll || globalAllowed.includes(tool.name)) {
+      badges.appendChild(el("span", "pill on", "全局放行"));
+    }
+    head.appendChild(badges);
+    card.appendChild(head);
+
+    card.appendChild(
+      el("p", "debug-tool-desc", String(tool.description || "暂无工具说明。")),
+    );
+    card.appendChild(
+      el("div", "meta debug-tool-meta", `参数：${tool.param_text || "（无参数）"}`),
+    );
+    card.appendChild(el("div", "meta debug-tool-meta", toolRequiredSummary(tool)));
+
+    const schema = normalizeToolSchema(tool.parameters);
+    if (Object.keys(schema.properties || {}).length) {
+      const detail = el("details", "debug-tool-schema");
+      detail.appendChild(el("summary", "", "查看参数 Schema"));
+      detail.appendChild(
+        el("pre", "pre debug-tool-schema-pre", JSON.stringify(tool.parameters, null, 2)),
+      );
+      card.appendChild(detail);
+    }
+    list.appendChild(card);
+  });
+}
+
 async function loadTools() {
   const list = $("tools-list");
-  list.innerHTML = "";
+  const refreshBtn = $("debug-tools-refresh");
+  if (refreshBtn) refreshBtn.disabled = true;
   try {
     const data = await apiGet("tools");
-    (data.tools || []).forEach((tool) => {
-      const item = el("div", "list-item");
-      const info = el("div");
-      info.appendChild(el("div", "", tool.name));
-      info.appendChild(el("div", "meta", tool.description || ""));
-      info.appendChild(el("div", "meta", `参数：${tool.param_text || "（无）"}`));
-      // 工具声明的必填和实现要的经常不一致（schema 写可选、代码里必填），
-      // 这里把原始 required 摆出来，排查「为什么没传参数」时一眼能看到
-      info.appendChild(el("div", "meta", toolRequiredSummary(tool)));
-      item.appendChild(info);
-      list.appendChild(item);
-    });
-    if (!(data.tools || []).length) {
-      list.appendChild(el("p", "muted", "AstrBot 还没有注册任何工具。"));
-    }
+    ui.debugTools = Array.isArray(data.tools) ? data.tools : [];
+    ui.debugToolsGlobalAllowed = Array.isArray(data.global_allowed) ? data.global_allowed : [];
+    renderDebugTools();
   } catch (error) {
-    list.appendChild(el("p", "muted", error.message || "加载失败"));
+    if (list) {
+      list.innerHTML = "";
+      list.appendChild(el("div", "ui-empty-note", error.message || "加载工具清单失败"));
+    }
+  } finally {
+    if (refreshBtn) refreshBtn.disabled = false;
   }
 }
 
@@ -1546,134 +2139,284 @@ function openWizard() {
  * 之前列表只渲染 content，整理过的和没整理过的长得一模一样，看起来就像"整理没生效"。
  */
 function openMemoryDetail(memory) {
-  const rows = [
-    ["整理状态", memory.tier === "gist" ? "已整理成要点" : "原文（还没整理）"],
-    ["内容", String(memory.content || "")],
-  ];
-  if (String(memory.context || "").trim()) {
-    rows.push(["整理前的原文", String(memory.context)]);
-  }
-  rows.push(
-    ["类型 / 作用域", `${memory.type || ""} · ${memory.scope || ""}`],
-    ["地点", memory.node_id || "无"],
-    ["相关的人", (memory.related_users || []).join("、") || "无"],
-    ["参与者", (memory.participants || []).join("、") || "无"],
-    ["情绪 / 权重", `${memory.emotion || "无"} · ${Number(memory.weight || 0).toFixed(2)}`],
-    ["来源", memory.source || "runtime"],
-    ["写入时间", memoryStamp(memory.created_at)],
-    ["整理时间", memory.folded_at ? memoryStamp(memory.folded_at) : "没整理过"],
-    [
-      "召回 / 回访",
-      `召回 ${Number(memory.recall_count || 0)} 次` +
-        (memory.next_review_at
-          ? `；下次回访 ${memoryStamp(memory.next_review_at)}`
-          : "；没有排回访"),
-    ],
-    ["钉住", memory.pinned ? "是（不会被顶掉）" : "否"],
-  );
+  const isGist = memory.tier === "gist";
   openCustomDialog({
-    title: "这条记忆",
-    hint: "整理过的记忆只保留要点，原文收在「整理前的原文」里——忘的是细节，不是那件事。",
+    title: `记忆档案 #${memory.id || "-"}`,
+    hint: "睡眠整理会将过往经历提炼为要点存入正文，原始记录保留于「整理前原文」以供追溯。",
     confirmText: "关闭",
+    hideCancel: true,
     build: (body) => {
-      rows.forEach(([label, text]) => {
-        const field = el("div", "field");
-        field.appendChild(el("div", "field-head", label));
-        field.appendChild(el("div", "sample-item-text", String(text || "（空）")));
-        body.appendChild(field);
+      const contentBox = el("div", "memory-detail-section");
+      const contentHead = el("div", "memory-detail-head");
+      contentHead.appendChild(el("span", "field-head", "记忆正文"));
+      contentHead.appendChild(
+        el("span", `pill${isGist ? " pill-bond" : ""}`, isGist ? "已整理要点" : "原始记录"),
+      );
+      contentBox.appendChild(contentHead);
+      contentBox.appendChild(el("div", "sample-item-text", String(memory.content || "（空）")));
+      body.appendChild(contentBox);
+
+      if (String(memory.context || "").trim()) {
+        const ctxBox = el("div", "memory-detail-section");
+        ctxBox.appendChild(el("div", "field-head", "整理前原文"));
+        ctxBox.appendChild(el("div", "sample-item-text muted", String(memory.context)));
+        body.appendChild(ctxBox);
+      }
+
+      const metaRows = [
+        ["类型 / 作用域", `${memory.type || "-"} · ${memory.scope || "-"}`],
+        ["关联地点", memory.node_id || "不限地点"],
+        ["相关联系人", (memory.related_users || []).join("、") || "无"],
+        ["参与者", (memory.participants || []).join("、") || "无"],
+        ["情绪 / 权重", `${memory.emotion || "无"} · ${Number(memory.weight || 0).toFixed(2)}`],
+        ["写入来源", memory.source || "runtime"],
+        ["写入时间", memoryStamp(memory.created_at) || "未知"],
+        ["整理时间", memory.folded_at ? memoryStamp(memory.folded_at) : "尚未整理"],
+        [
+          "召回与回访",
+          `已召回 ${Number(memory.recall_count || 0)} 次` +
+            (memory.next_review_at ? ` · 下次回访 ${memoryStamp(memory.next_review_at)}` : " · 无回访计划"),
+        ],
+        ["置顶保留", memory.pinned ? "是（不参与容量淘汰）" : "否"],
+      ];
+      const grid = el("div", "memory-detail-grid");
+      metaRows.forEach(([label, text]) => {
+        const cell = el("div", "memory-detail-cell");
+        cell.appendChild(el("span", "memory-detail-label", label));
+        cell.appendChild(el("div", "memory-detail-value", String(text || "（空）")));
+        grid.appendChild(cell);
       });
+      body.appendChild(grid);
     },
     onSubmit: () => true,
   });
 }
 
-async function loadPrompt(mode) {
-  const session = $("debug-session").value;
-  if (!session) {
-    toast("先选择会话");
-    return;
+function showDebugPane(pane, forceLoad = false) {
+  const next = pane === "tools" ? "tools" : "prompt";
+  ui.debugPane = next;
+  const seg = $("debug-seg");
+  if (seg) {
+    seg.querySelectorAll("button[data-seg]").forEach((btn) => {
+      btn.classList.toggle("on", btn.dataset.seg === next);
+    });
   }
-  try {
-    const data = await apiGet("prompt", { session, mode });
-    renderDebugOutput(data, mode);
-  } catch (error) {
-    toast(error.message || "读取失败");
+  const promptPane = $("debug-pane-prompt");
+  const toolsPane = $("debug-pane-tools");
+  if (promptPane) promptPane.classList.toggle("hidden", next !== "prompt");
+  if (toolsPane) toolsPane.classList.toggle("hidden", next !== "tools");
+  if (next === "tools") {
+    if (forceLoad || !(ui.debugTools || []).length) {
+      loadTools();
+    } else {
+      renderDebugTools();
+    }
   }
 }
 
+function syncDebugModeUI(mode) {
+  const activeMode = mode === "autonomous" ? "autonomous" : "takeover";
+  ui.debugMode = activeMode;
+  const injectBtn = $("debug-inject");
+  const autoBtn = $("debug-auto");
+  if (injectBtn) {
+    injectBtn.classList.toggle("primary", activeMode === "takeover");
+    injectBtn.classList.toggle("ghost", activeMode !== "takeover");
+  }
+  if (autoBtn) {
+    autoBtn.classList.toggle("primary", activeMode === "autonomous");
+    autoBtn.classList.toggle("ghost", activeMode !== "autonomous");
+  }
+  const compare = $("debug-mode-compare");
+  if (compare) {
+    compare.querySelectorAll(".debug-mode-option[data-mode]").forEach((opt) => {
+      opt.classList.toggle("is-active", opt.dataset.mode === activeMode);
+    });
+  }
+}
+
+function refreshDebugPage() {
+  showDebugPane(ui.debugPane || "prompt", ui.debugPane === "tools");
+  loadTools();
+  const select = $("debug-session");
+  if (select && select.value) {
+    loadPrompt(ui.debugMode || "takeover", { silentNoSession: true });
+  } else {
+    loadPrompt(ui.debugMode || "takeover", { silentNoSession: true });
+  }
+}
+
+async function loadPrompt(mode, opts = {}) {
+  const activeMode = mode === "autonomous" ? "autonomous" : "takeover";
+  syncDebugModeUI(activeMode);
+  const select = $("debug-session");
+  const session = select ? select.value : "";
+  const box = $("debug-output");
+  const summary = $("debug-summary");
+
+  if (!session) {
+    if (opts.silentNoSession) {
+      ui.debugPrompt = "";
+      if (summary) summary.textContent = "等待选择会话";
+      if ($("debug-head-summary")) $("debug-head-summary").textContent = "未选择调试会话";
+      if (box) {
+        box.innerHTML = "";
+        const emptyCard = el("div", "card debug-card");
+        emptyCard.appendChild(
+          el("div", "ui-empty-note", "当前尚未选择白名单会话，无法加载提示词预览。"),
+        );
+        box.appendChild(emptyCard);
+      }
+      return;
+    }
+    toast("请先选择会话");
+    return;
+  }
+
+  if (summary) summary.textContent = "正在加载预览…";
+  try {
+    const data = await apiGet("prompt", { session, mode: activeMode });
+    renderDebugOutput(data, activeMode);
+  } catch (error) {
+    if (summary) summary.textContent = "加载失败";
+    toast(error.message || "读取提示词失败");
+  }
+}
+
+function buildDebugKpiCard(label, value, sub) {
+  const card = el("div", "memory-kpi debug-kpi");
+  card.appendChild(el("div", "memory-kpi-label", label));
+  card.appendChild(el("div", "memory-kpi-val", value));
+  card.appendChild(el("div", "memory-kpi-sub", sub));
+  return card;
+}
+
 /**
- * 预览输出：把一次几千字的提示词拆成"可折叠的段落"。
- * 一屏只看一段，剩下的折起来；原来那段纯文本一点没丢，只是好翻了。
+ * 调试输出渲染：KPI 概览 + 模型调用追踪 + 上下文快照 + 可筛选分段的提示词全文。
  */
 function renderDebugOutput(data, mode) {
   const box = $("debug-output");
   if (!box) return;
+  const activeMode = mode === "autonomous" ? "autonomous" : "takeover";
+  syncDebugModeUI(activeMode);
+
   const prompt = String(data.prompt || "");
-  const slots = data.state_slots || [];
-  const samples = data.voice_samples || [];
+  const chars = Number(data.chars || prompt.length);
+  const slots = Array.isArray(data.state_slots) ? data.state_slots : [];
+  const samples = Array.isArray(data.voice_samples) ? data.voice_samples : [];
+  const calls = Array.isArray(data.calls) ? data.calls : [];
+  const mediaFails = Array.isArray(data.media_cache) ? data.media_cache : [];
+  const revision = Number(data.config_revision || 0);
+  const blocks = splitPromptBlocks(prompt);
+
   ui.debugPrompt = prompt;
   box.innerHTML = "";
 
-  const summary = $("debug-summary");
-  if (summary) {
-    const label = mode === "autonomous" ? "自主提示词（模拟预览）" : "接管请求（上一轮实际发出的）";
-    summary.textContent = `${label} · ${Number(data.chars || prompt.length)} 字符`;
+  const modeLabel = activeMode === "autonomous" ? "自主提示词（实时模拟）" : "接管请求（上一轮实发）";
+  if ($("debug-summary")) {
+    $("debug-summary").textContent = `${modeLabel} · ${chars} 字符 · ${blocks.length} 段`;
+  }
+  if ($("debug-head-summary")) {
+    $("debug-head-summary").textContent = `配置版本 rev ${revision} · ${chars} 字符`;
   }
 
-  // ⓪ 真实请求账：**模拟预览**和**实跑**分开说，别把预览当成实跑（P0-1 / DBG02）
-  const calls = Array.isArray(data.calls) ? data.calls : [];
-  const callBox = el("div", "debug-block");
-  const callTitle = el(
-    "div",
-    "debug-block-title",
-    `最近的模型请求（${calls.length ? `${calls.length} 条` : "还没有记录"}）`,
-  );
-  callBox.appendChild(callTitle);
-  if (calls.length) {
-    const list = el("div", "debug-kv");
-    calls.slice(0, 8).forEach((call) => {
-      const bits = [
-        String(call.kind_label || call.kind || "未知类型"),
-        String(call.stage || ""),
-        `${String(call.session_id || "").split(":").slice(-1)[0] || "（无会话）"}`,
-        `配置 rev ${call.config_revision ?? "?"}`,
-        call.provider ? `Provider ${call.provider}` : "Provider 未知",
-        call.ok === false ? `失败：${call.error || "原因不明"}` : `${call.reply_chars || 0} 字符回复`,
-      ].filter(Boolean);
-      list.appendChild(el("span", "debug-kv-key", String(call.request_id || "")));
-      const value = el("span", "debug-kv-val", bits.join("｜"));
-      // 进去了 / 没进去的块：每一条都要有理由
-      const included = (call.included || []).join("、");
-      const excluded = (call.excluded || [])
-        .map((item) => `${item.block}（${item.reason}）`)
-        .join("、");
-      if (included) value.appendChild(el("div", "muted", `进去了：${included}`));
-      if (excluded) value.appendChild(el("div", "muted", `没进去：${excluded}`));
-      list.appendChild(value);
-    });
-    callBox.appendChild(list);
-  } else {
-    callBox.appendChild(
-      el("p", "muted", "她还没发出过请求；上面那份只是按当前配置拼出来的模拟预览。"),
-    );
-  }
-  const revision = Number(data.config_revision || 0);
-  callBox.appendChild(
-    el(
-      "p",
-      "muted",
-      `当前配置 version ${revision}；预览不调用模型、不发消息、不动额度。`,
+  // ① KPI 概览条
+  const okCount = calls.filter((item) => item.ok !== false).length;
+  const failCount = calls.filter((item) => item.ok === false).length;
+  const activeSlotCount = slots.filter((item) => !item.expired && String(item.text || "").trim()).length;
+
+  const kpiGrid = el("div", "debug-kpi-grid");
+  kpiGrid.appendChild(buildDebugKpiCard("配置版本", `rev ${revision}`, "只读预览 · 不消耗额度"));
+  kpiGrid.appendChild(buildDebugKpiCard("提示词体积", `${chars} 字符`, `共 ${blocks.length} 个分段`));
+  kpiGrid.appendChild(
+    buildDebugKpiCard(
+      "模型调用追踪",
+      `${calls.length} 条记录`,
+      calls.length ? `${okCount} 成功 / ${failCount} 失败` : "本周期暂无实发调用",
     ),
   );
-  box.appendChild(callBox);
+  kpiGrid.appendChild(
+    buildDebugKpiCard(
+      "上下文注入",
+      `${activeSlotCount}/${slots.length} 状态槽`,
+      `抽中 ${samples.length} 条声音样例`,
+    ),
+  );
+  box.appendChild(kpiGrid);
 
-  // ①- 收图失败流水（2026-10-20）：她"看不见图"的时候，这里能看出是哪一步掉的
-  const mediaFails = Array.isArray(data.media_cache) ? data.media_cache : [];
-  if (mediaFails.length) {
-    const mediaBox = el("div", "debug-block");
-    mediaBox.appendChild(
-      el("div", "debug-block-title", `没取到的图（最近 ${mediaFails.length} 张）`),
+  // ② 最近模型请求追踪（真实调用记录与提示词块注入情况）
+  const callCard = el("div", "card debug-card");
+  const callHead = el("div", "debug-card-head");
+  callHead.appendChild(
+    el("h3", "debug-card-title", `最近模型请求追踪（${calls.length} 条）`),
+  );
+  callHead.appendChild(
+    el("span", "muted", `当前配置 version ${revision} · 预览不发起模型请求`),
+  );
+  callCard.appendChild(callHead);
+
+  if (calls.length) {
+    const list = el("div", "debug-call-list");
+    calls.slice(0, 12).forEach((call) => {
+      const row = el("div", "debug-call-item");
+      const top = el("div", "debug-call-top");
+      top.appendChild(el("span", "debug-call-id", String(call.request_id || "未知请求")));
+      const kind = String(call.kind_label || call.kind || "未知类型");
+      const stage = String(call.stage || "");
+      top.appendChild(el("span", "pill", stage ? `${kind} · ${stage}` : kind));
+      const shortSid = String(call.session_id || "").split(":").slice(-1)[0] || "无会话";
+      top.appendChild(el("span", "muted", `会话 ${shortSid}`));
+      top.appendChild(el("span", "muted", `配置 rev ${call.config_revision ?? "?"}`));
+      top.appendChild(
+        el("span", "muted", call.provider ? `Provider ${call.provider}` : "Provider 未知"),
+      );
+      const statusPill = el(
+        "span",
+        `pill ${call.ok === false ? "debug-status-fail" : "debug-status-ok"}`,
+        call.ok === false ? `失败：${call.error || "原因不明"}` : `成功 · ${call.reply_chars || 0} 字符`,
+      );
+      top.appendChild(statusPill);
+      row.appendChild(top);
+
+      const included = Array.isArray(call.included) ? call.included : [];
+      const excluded = Array.isArray(call.excluded) ? call.excluded : [];
+      if (included.length || excluded.length) {
+        const tags = el("div", "debug-call-tags");
+        if (included.length) {
+          tags.appendChild(el("span", "debug-tag-in", `已注入：${included.join("、")}`));
+        }
+        if (excluded.length) {
+          const exText = excluded.map((item) => `${item.block}（${item.reason}）`).join("、");
+          tags.appendChild(el("span", "debug-tag-out", `未注入：${exText}`));
+        }
+        row.appendChild(tags);
+      }
+      list.appendChild(row);
+    });
+    callCard.appendChild(list);
+  } else {
+    callCard.appendChild(
+      el(
+        "div",
+        "ui-empty-note",
+        "当前运行周期尚无实际模型调用记录；预览操作不会触发真实请求。",
+      ),
     );
+  }
+  box.appendChild(callCard);
+
+  // ③ 近期图片拉取失败记录（仅当有失败记录时展示）
+  if (mediaFails.length) {
+    const mediaCard = el("div", "card debug-card debug-card-warn");
+    const mediaHead = el("div", "debug-card-head");
+    mediaHead.appendChild(
+      el("h3", "debug-card-title", `近期图片拉取失败（${mediaFails.length} 条）`),
+    );
+    mediaHead.appendChild(
+      el("span", "muted", "仅保留当前运行周期记录；调高单轮收图上限可减少超限拦截。"),
+    );
+    mediaCard.appendChild(mediaHead);
+
     const list = el("div", "debug-kv");
     mediaFails
       .slice()
@@ -1682,37 +2425,33 @@ function renderDebugOutput(data, mode) {
         const reason = String(item.reason || "");
         const label =
           {
-            download_failed: "地址失效 / 取不回来",
-            over_round_limit: "超了这一轮上限",
-            timed_out: "等超时了",
-            store_failed: "入库失败",
-            disabled: "本地资产库关着",
-            empty_source: "地址是空的",
+            download_failed: "地址失效或拉取失败",
+            over_round_limit: "超出单轮收图上限",
+            timed_out: "请求超时",
+            store_failed: "资产入库失败",
+            disabled: "本地资产库未启用",
+            empty_source: "媒体地址为空",
           }[reason] || reason || "原因不明";
         const when = item.at ? new Date(Number(item.at)).toLocaleTimeString() : "";
-        list.appendChild(el("span", "debug-kv-key", `${when} ${label}`));
+        list.appendChild(el("span", "debug-kv-key", `${when ? `${when} · ` : ""}${label}`));
         const src = String(item.source || "");
-        const tail = src.length > 60 ? `…${src.slice(-58)}` : src;
+        const tail = src.length > 72 ? `…${src.slice(-70)}` : src;
         list.appendChild(
           el("span", "debug-kv-val", `${tail}${item.detail ? `（${item.detail}）` : ""}`),
         );
       });
-    mediaBox.appendChild(list);
-    mediaBox.appendChild(
-      el(
-        "p",
-        "muted",
-        "重启就清空；放宽「一轮最多收几张图」能减少超限这一种。",
-      ),
-    );
-    box.appendChild(mediaBox);
+    mediaCard.appendChild(list);
+    box.appendChild(mediaCard);
   }
 
-  // ① 状态槽：槽里有东西却没进提示词，只可能是过期了
-  const slotBox = el("div", "debug-block");
-  slotBox.appendChild(
-    el("div", "debug-block-title", `状态槽（${slots.length ? `${slots.length} 个` : "没有"}）`),
-  );
+  // ④ 上下文快照双栏卡片：状态槽 + 声音样例
+  const ctxGrid = el("div", "debug-context-grid");
+
+  const slotCard = el("div", "card debug-card");
+  const slotHead = el("div", "debug-card-head");
+  slotHead.appendChild(el("h3", "debug-card-title", `状态槽（${slots.length} 项）`));
+  slotHead.appendChild(el("span", "muted", `有效 ${activeSlotCount} 项`));
+  slotCard.appendChild(slotHead);
   if (slots.length) {
     const list = el("div", "debug-kv");
     slots.forEach((item) => {
@@ -1720,66 +2459,118 @@ function renderDebugOutput(data, mode) {
       const text = String(item.text || "").trim() || "（空）";
       list.appendChild(el("span", "debug-kv-key", label));
       list.appendChild(
-        el("span", `debug-kv-val${item.expired ? " expired" : ""}`, item.expired ? `${text}（已过期，不会写进提示词）` : text),
+        el(
+          "span",
+          `debug-kv-val${item.expired ? " expired" : ""}`,
+          item.expired ? `${text}（已过期，未注入提示词）` : text,
+        ),
       );
     });
-    slotBox.appendChild(list);
+    slotCard.appendChild(list);
   } else {
-    slotBox.appendChild(el("p", "muted", "（没有状态槽）"));
+    slotCard.appendChild(el("div", "ui-empty-note", "当前会话暂无状态槽记录。"));
   }
-  box.appendChild(slotBox);
+  ctxGrid.appendChild(slotCard);
 
-  // ② 声音样例：它就排在第 2 段，长提示词里靠肉眼翻太费劲
-  const sampleBox = el("div", "debug-block");
-  sampleBox.appendChild(
-    el("div", "debug-block-title", `声音样例（本轮抽到 ${samples.length} 条）`),
+  const sampleCard = el("div", "card debug-card");
+  const sampleHead = el("div", "debug-card-head");
+  sampleHead.appendChild(
+    el("h3", "debug-card-title", `声音样例（本轮抽中 ${samples.length} 条）`),
   );
+  sampleHead.appendChild(el("span", "muted", "按当前场景与说话习惯抽取"));
+  sampleCard.appendChild(sampleHead);
   if (samples.length) {
     samples.forEach((item) => {
       const row = el("div", "debug-sample");
-      row.appendChild(el("span", "pill", item.scene_label || "不限"));
-      row.appendChild(el("span", "", String(item.text || "")));
+      row.appendChild(el("span", "pill", item.scene_label || "通用"));
+      row.appendChild(el("span", "debug-sample-text", String(item.text || "")));
       if (item.move) row.appendChild(el("span", "muted", `（${item.move}）`));
-      sampleBox.appendChild(row);
+      sampleCard.appendChild(row);
     });
   } else {
-    sampleBox.appendChild(
-      el("p", "muted", "（没有已采用的样例，这一段整段不会出现在提示词里）"),
+    sampleCard.appendChild(
+      el("div", "ui-empty-note", "当前未抽中已采用样例，对应段落未注入提示词。"),
     );
   }
-  box.appendChild(sampleBox);
+  ctxGrid.appendChild(sampleCard);
+  box.appendChild(ctxGrid);
 
-  // ③ 全文：按 Markdown 标题切段，和服务端那份「分段索引」对得上
-  const blocks = splitPromptBlocks(prompt);
+  // ⑤ 提示词全文阅读器（支持段落关键词筛选、快速跳转与分段复制）
+  const readerCard = el("div", "card debug-card");
+  const readerHead = el("div", "debug-card-head debug-reader-head");
+  readerHead.appendChild(el("h3", "debug-card-title", `提示词全文（${blocks.length} 段）`));
+
+  const filterInput = el("input", "ui-filter-search debug-section-filter");
+  filterInput.id = "debug-section-filter";
+  filterInput.type = "search";
+  filterInput.placeholder = "筛选分段标题或正文关键词…";
+  readerHead.appendChild(filterInput);
+  readerCard.appendChild(readerHead);
+
   const index = el("div", "debug-index");
-  index.appendChild(el("div", "debug-block-title", `提示词全文（${blocks.length} 段）`));
   const chips = el("div", "debug-index-chips");
+  const chipNodes = [];
   blocks.forEach((block, i) => {
     const jump = el("button", "chip debug-jump", `${block.title} · ${block.text.length}`);
     jump.type = "button";
+    jump.dataset.block = String(i);
     jump.addEventListener("click", () => {
-      const target = box.querySelector(`[data-block="${i}"]`);
+      const target = readerCard.querySelector(`.debug-section[data-block="${i}"]`);
       if (!target) return;
       target.setAttribute("open", "open");
       target.scrollIntoView({ behavior: "smooth", block: "start" });
+      applyDebugExpandState();
     });
     chips.appendChild(jump);
+    chipNodes.push(jump);
   });
   index.appendChild(chips);
-  box.appendChild(index);
+  readerCard.appendChild(index);
 
+  const sectionNodes = [];
   blocks.forEach((block, i) => {
     const detail = el("details", "debug-section");
     detail.dataset.block = String(i);
-    // 第一段默认展开，剩下折起来：一屏就能看清结构
     if (i === 0) detail.setAttribute("open", "open");
     const head = el("summary");
     head.appendChild(el("span", "debug-section-title", block.title));
-    head.appendChild(el("span", "muted", `${block.text.length} 字符`));
+    const right = el("span", "debug-section-meta");
+    right.appendChild(el("span", "muted", `${block.text.length} 字符`));
+    const copySegBtn = el("button", "ghost small debug-section-copy", "复制本段");
+    copySegBtn.type = "button";
+    copySegBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      copyText(block.text || "");
+    });
+    right.appendChild(copySegBtn);
+    head.appendChild(right);
     detail.appendChild(head);
     detail.appendChild(el("pre", "pre debug-section-body", block.text));
-    box.appendChild(detail);
+    detail.addEventListener("toggle", applyDebugExpandState);
+    readerCard.appendChild(detail);
+    sectionNodes.push(detail);
   });
+
+  const emptyFilterNote = el("div", "ui-empty-note hidden", "没有匹配当前关键词的提示词分段。");
+  readerCard.appendChild(emptyFilterNote);
+
+  filterInput.addEventListener("input", () => {
+    const q = filterInput.value.trim().toLowerCase();
+    let matched = 0;
+    blocks.forEach((block, i) => {
+      const hit =
+        !q ||
+        block.title.toLowerCase().includes(q) ||
+        block.text.toLowerCase().includes(q);
+      if (sectionNodes[i]) sectionNodes[i].classList.toggle("hidden", !hit);
+      if (chipNodes[i]) chipNodes[i].classList.toggle("hidden", !hit);
+      if (hit) matched += 1;
+    });
+    emptyFilterNote.classList.toggle("hidden", matched > 0 || !blocks.length);
+  });
+
+  box.appendChild(readerCard);
   applyDebugExpandState();
 }
 

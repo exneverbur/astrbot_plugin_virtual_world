@@ -15,15 +15,18 @@ from ...core.meme_store import asset_facts
 from ...protocol import _gif_first_frame
 from ...protocol import _positive_int
 from astrbot.api.web import error_response
+from astrbot.api.web import file_response
 from astrbot.api.web import json_response
 from astrbot.api.web import request
 from pathlib import Path
 import asyncio
 import base64
 import os
+import tempfile
 import threading
 import time
 import uuid
+import zipfile
 
 from .base import BaseController, _main_override
 
@@ -157,13 +160,7 @@ class MemeController(BaseController):
             source = self.engine.media_file_source(media_id) if media_id else ""
             if not source or not os.path.isfile(source):
                 continue
-            try:
-                with open(source, "rb") as handle:
-                    data = handle.read()
-            except OSError:
-                continue
-            if data:
-                rows.append({**dict(view), "data": data})
+            rows.append({**dict(view), "source_path": source})
         if not rows:
             # 「一条都没收藏」和「有收藏但文件都不在盘」要分开说。原先两种情况共用
             # 一句"图都不在本机了"，真机上库里明明有图、文件也在盘时也这么提示，
@@ -171,19 +168,31 @@ class MemeController(BaseController):
             if views:
                 return {"ok": False, "reason": "表情包的文件都不在本机了"}
             return {"ok": False, "reason": "还没有收藏过表情包"}
-        filename, blob, count = await asyncio.to_thread(_meme_pack.pack, rows)
-        target = await asyncio.to_thread(
-            _meme_pack.write_pack, self._meme_export_dir(), blob, filename
+        target, count, size = await asyncio.to_thread(
+            _meme_pack.pack_files_to_disk, rows, self._meme_export_dir()
         )
         return {
             "ok": True,
             "filename": target.name,
             "count": count,
-            "size": len(blob),
+            "size": size,
             # 相对插件数据目录的路径（页面直接显示这个，用户在宿主里找得到）
             "relative": f"{_meme_pack.EXPORTS_DIR}/{target.name}",
             "path": str(target),
         }
+
+    async def api_meme_export_download(self):
+        """把导出好的压缩包直接通过响应流发给浏览器下载，无需转 Base64。"""
+
+        guard = self._guard()
+        if guard is not None:
+            return guard
+        name = str(request.query.get("name", "") or "").strip()
+        try:
+            path = _meme_pack.resolve_pack(self._meme_export_dir(), name)
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+        return file_response(path, filename=path.name, content_type="application/zip")
 
     async def api_meme_export(self):
         """把选中的收藏（没选就是全部）打成一个压缩包：图片 + 描述 json。
@@ -238,10 +247,7 @@ class MemeController(BaseController):
         )
 
     async def api_meme_import_pack_file(self):
-        """从 ``data/exports/`` 里直接读一个压缩包导进来。
-
-        客户端只传文件名：几十 MB 的包不再是 base64 过页面桥，读盘最稳。
-        """
+        """从 ``data/exports/`` 或指定路径直接流式读取压缩包导进来。"""
 
         payload = await request.json(default={}) or {}
         guard = self._guard(payload)
@@ -250,45 +256,224 @@ class MemeController(BaseController):
         if not isinstance(payload, dict):
             payload = {}
         name = str(payload.get("name") or "").strip()
+        raw_path = str(payload.get("path") or "").strip()
         on_conflict = "skip" if str(payload.get("on_conflict") or "") == "skip" else "rename"
+        if raw_path:
+            path = Path(os.path.expanduser(raw_path))
+            if not path.is_file():
+                return json_response({"ok": False, "reason": f"找不到这个压缩包：{raw_path}"})
+            if path.suffix.lower() != ".zip":
+                return json_response({"ok": False, "reason": "请选择 .zip 格式的压缩包"})
+        else:
+            try:
+                path = _meme_pack.resolve_pack(self._meme_exports_dir(), name)
+            except ValueError as exc:
+                return json_response({"ok": False, "reason": str(exc)})
+        return await self._meme_import_zip_path(path, on_conflict)
+
+    async def api_meme_import_pack_upload(self):
+        """接收浏览器通过 bridge.upload() 发来的二进制 .zip，先落临时盘再流式逐张入库。"""
+
+        guard = self._guard()
+        if guard is not None:
+            return guard
+        on_conflict = (
+            "skip" if str(request.query.get("on_conflict", "") or "") == "skip" else "rename"
+        )
+        files = await request.files()
+        upload = files.get("file")
+        if upload is None:
+            return error_response("请选择要上传的压缩包", status_code=400)
+        suffix = Path(str(upload.filename or "pack.zip")).suffix.lower()
+        if suffix and suffix != ".zip":
+            return json_response({"ok": False, "reason": "仅支持导入 .zip 格式的表情包压缩包"})
+
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix="vw_pack_", suffix=".zip")
+        os.close(tmp_fd)
+        tmp_path = Path(tmp_name)
         try:
-            path = _meme_pack.resolve_pack(self._meme_exports_dir(), name)
-        except ValueError as exc:
-            return json_response({"ok": False, "reason": str(exc)})
+            try:
+                await upload.save(tmp_path, max_bytes=128 * 1024 * 1024)
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc or "")
+                if "too large" in msg.lower() or "UploadTooLarge" in type(exc).__name__:
+                    return json_response(
+                        {
+                            "ok": False,
+                            "reason": "压缩包超过 128 MB 上限，请放到服务器导出目录或用目录路径导入",
+                        }
+                    )
+                return self._meme_error(exc, "保存上传压缩包失败")
+            return await self._meme_import_zip_path(tmp_path, on_conflict)
+        finally:
+            try:
+                await upload.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _pack_error_response(exc: BaseException) -> Any:
+        text = str(exc or "")
+        if (
+            "BadZipFile" in type(exc).__name__
+            or "not a zip" in text.lower()
+            or "central directory" in text.lower()
+        ):
+            return json_response(
+                {
+                    "ok": False,
+                    "reason": "压缩包不完整（多半是下载或传输时被截断了）：请重新导出或重试上传",
+                }
+            )
+        return json_response({"ok": False, "reason": f"无法读取这个压缩包：{exc}"})
+
+    async def _meme_collect_pack_row(
+        self,
+        row: dict[str, Any],
+        blob: bytes,
+        *,
+        store: Any,
+        media: Any,
+        now: float,
+    ) -> str:
+        """把压缩包里的单条记录写入资产库与收藏表，返回 created / duplicate / failed。"""
+
+        name = " ".join(str(row.get("name") or "").split())[:40] or "导入的表情"
         try:
-            blob = await asyncio.to_thread(path.read_bytes)
-        except OSError as exc:
-            return self._meme_error(exc, "读不出这个压缩包")
-        return await self._meme_import_blob(blob, on_conflict)
+            encoded = base64.b64encode(blob).decode("ascii")
+            media_id = await self.engine.cache_media(f"base64://{encoded}")
+            if not media_id:
+                return "failed"
+            result = await asyncio.to_thread(
+                store.collect_image,
+                media_id=media_id,
+                scope_id="*",
+                name=name,
+                meaning=str(row.get("meaning") or ""),
+                use_when=str(row.get("use_when") or ""),
+                avoid_when=str(row.get("avoid_when") or ""),
+                personal_note=str(row.get("note") or ""),
+                source={
+                    "origin": "pack",
+                    "origin_kind": "import",
+                    "occurred_at": now,
+                },
+                asset=asset_facts(media, media_id),
+                now=now,
+            )
+        except Exception:  # noqa: BLE001 - 单条损坏不影响其余条目
+            return "failed"
+        if result.get("created"):
+            return "created"
+        if result.get("ok"):
+            return "duplicate"
+        return "failed"
+
+    @staticmethod
+    def _build_pack_import_response(
+        *,
+        imported: int,
+        duplicates: int,
+        missing: list[str],
+        failed: list[str],
+        total: int,
+    ) -> Any:
+        parts = [f"导入 {imported} 张"]
+        if duplicates:
+            parts.append(f"{duplicates} 张已存在")
+        if missing:
+            parts.append(f"{len(missing)} 张包内缺图")
+        if failed:
+            parts.append(f"{len(failed)} 张未能导入")
+        note = "，".join(parts)
+        return json_response(
+            {
+                "ok": True,
+                "imported": imported,
+                "duplicates": duplicates,
+                "missing": missing[:20],
+                "failed": failed[:20],
+                "total": total,
+                "note": note,
+                "message": note,
+            }
+        )
+
+    async def _meme_import_zip_path(self, zip_path: Path, on_conflict: str = "rename"):
+        """从磁盘压缩包按条目流式逐张导入，避免将整包图片解压到内存。"""
+
+        try:
+            manifest = await asyncio.to_thread(_meme_pack.read_pack_manifest, zip_path)
+        except Exception as exc:  # noqa: BLE001
+            return self._pack_error_response(exc)
+        rows = [item for item in (manifest or {}).get("entries") or [] if isinstance(item, dict)]
+        if not rows:
+            return json_response({"ok": False, "reason": "这个压缩包里没有收藏记录（manifest 为空）"})
+
+        store = self._meme_store()
+        media = self.engine.media_store()
+        now = time.time()
+        imported = 0
+        duplicates = 0
+        missing: list[str] = []
+        failed: list[str] = []
+
+        def _read_member(archive_obj: zipfile.ZipFile, arcname: str) -> bytes | None:
+            try:
+                return archive_obj.read(arcname)
+            except (KeyError, OSError, RuntimeError, zipfile.BadZipFile):
+                return None
+
+        try:
+            with zipfile.ZipFile(zip_path, "r") as archive:
+                for index, row in enumerate(rows):
+                    arcname = str(row.get("file") or "").strip()
+                    if not arcname:
+                        missing.append(f"第 {index + 1} 条")
+                        continue
+                    blob = await asyncio.to_thread(_read_member, archive, arcname)
+                    if not blob:
+                        missing.append(arcname)
+                        continue
+                    name = " ".join(str(row.get("name") or "").split())[:40] or "导入的表情"
+                    outcome = await self._meme_collect_pack_row(
+                        row, blob, store=store, media=media, now=now
+                    )
+                    del blob
+                    if outcome == "created":
+                        imported += 1
+                    elif outcome == "duplicate":
+                        duplicates += 1
+                    else:
+                        failed.append(name)
+        except Exception as exc:  # noqa: BLE001
+            return self._pack_error_response(exc)
+
+        return self._build_pack_import_response(
+            imported=imported,
+            duplicates=duplicates,
+            missing=missing,
+            failed=failed,
+            total=len(rows),
+        )
 
     async def _meme_import_blob(self, blob: bytes, on_conflict: str):
-        """导入一个压缩包的字节（文件选择与导出目录列表共用这一条路）。"""
+        """导入一个压缩包的字节（保留以兼容单测与旧调用方）。"""
 
         try:
             manifest, files = await asyncio.to_thread(_meme_pack.unpack, blob)
         except Exception as exc:  # noqa: BLE001
-            text = str(exc or "")
-            # 截断的包最常见：浏览器下载/页面桥半路断了，zip 的目录就读不出来
-            if "BadZipFile" in type(exc).__name__ or "not a zip" in text.lower() or "central directory" in text.lower():
-                return json_response(
-                    {
-                        "ok": False,
-                        "reason": "压缩包不完整（多半是下载或传输时被截断了）：重新导出一次，"
-                        "或者把 data/exports 里的那个包直接拿过来导",
-                    }
-                )
-            return json_response({"ok": False, "reason": f"这个压缩包不认识：{exc}"})
+            return self._pack_error_response(exc)
         return await self._meme_import_entries(manifest, files, on_conflict)
 
     async def _meme_import_entries(
         self, manifest: dict, files: dict, on_conflict: str = "rename"
     ):
-        """把解出来的清单一条条收进收藏（用户 m08043：导入成功必须给出结果）。
-
-        之前这条成功路径**整个漏了**——函数在 `try` 之后直接结束，正常包会返回
-        `None`，页面拿到的就是 `data is null`（用户反复看到的
-        `can't access property "ok", data is null`），只有坏包才有 JSON。
-        """
+        """把解出来的清单一条条收进收藏（兼容单元测试与内存解包调用方）。"""
 
         rows = [item for item in (manifest or {}).get("entries") or [] if isinstance(item, dict)]
         if not rows:
@@ -307,55 +492,22 @@ class MemeController(BaseController):
                 missing.append(path or f"第 {index + 1} 条")
                 continue
             name = " ".join(str(row.get("name") or "").split())[:40] or "导入的表情"
-            try:
-                encoded = base64.b64encode(blob).decode("ascii")
-                media_id = await self.engine.cache_media(f"base64://{encoded}")
-                if not media_id:
-                    failed.append(name)
-                    continue
-                result = await asyncio.to_thread(
-                    store.collect_image,
-                    media_id=media_id,
-                    scope_id="*",
-                    name=name,
-                    meaning=str(row.get("meaning") or ""),
-                    use_when=str(row.get("use_when") or ""),
-                    avoid_when=str(row.get("avoid_when") or ""),
-                    personal_note=str(row.get("note") or ""),
-                    source={
-                        "origin": "pack",
-                        "origin_kind": "import",
-                        "occurred_at": now,
-                    },
-                    asset=asset_facts(media, media_id),
-                    now=now,
-                )
-            except Exception:  # noqa: BLE001 - 单条坏了不该让整包失败
-                failed.append(name)
-                continue
-            if result.get("created"):
+            outcome = await self._meme_collect_pack_row(
+                row, blob, store=store, media=media, now=now
+            )
+            if outcome == "created":
                 imported += 1
-            elif result.get("ok"):
+            elif outcome == "duplicate":
                 duplicates += 1
             else:
                 failed.append(name)
-        data: dict[str, Any] = {
-            "ok": True,
-            "imported": imported,
-            "duplicates": duplicates,
-            "missing": missing[:20],
-            "failed": failed[:20],
-            "total": len(rows),
-        }
-        parts = [f"导入 {imported} 张"]
-        if duplicates:
-            parts.append(f"{duplicates} 张之前就有")
-        if missing:
-            parts.append(f"{len(missing)} 张包内缺图")
-        if failed:
-            parts.append(f"{len(failed)} 张没导进来")
-        data["note"] = "，".join(parts)
-        return json_response(data)
+        return self._build_pack_import_response(
+            imported=imported,
+            duplicates=duplicates,
+            missing=missing,
+            failed=failed,
+            total=len(rows),
+        )
 
     async def api_meme_import_pack(self):
         """把导出的压缩包收回来（用户 m14731：要考虑同名和冲突）。

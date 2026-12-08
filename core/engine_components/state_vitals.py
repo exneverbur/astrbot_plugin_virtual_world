@@ -1907,6 +1907,24 @@ class StateVitalsSubsystem(EngineComponent):
         active_id = str((active or {}).get("id") or "")
         help_thread_id = str(info.get("thread_id") or "")
         help_state = str(info.get("state") or "")
+        aftermaths: list[dict[str, Any]] = []
+        for raw in list(getattr(state, "active_aftermaths", None) or []):
+            if not isinstance(raw, dict):
+                continue
+            expires_at = float(raw.get("expires_at") or 0.0)
+            if expires_at > 0 and expires_at <= now:
+                continue
+            label = str(raw.get("label") or "").strip()
+            if not label:
+                continue
+            aftermaths.append(
+                {
+                    "kind": str(raw.get("kind") or "").strip(),
+                    "label": label,
+                    "created_at": float(raw.get("created_at") or 0.0),
+                    "expires_at": expires_at,
+                }
+            )
         return {
             "abilities": {
                 name: {
@@ -1921,6 +1939,7 @@ class StateVitalsSubsystem(EngineComponent):
             "enabled": bool(getattr(self.world.events, "enabled", True)),
             "now": float(now),
             "world_time": int(state.world_time),
+            "aftermaths": aftermaths,
             "pending_help": {
                 "state": help_state,
                 "title": str(info.get("title") or ""),

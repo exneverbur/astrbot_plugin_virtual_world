@@ -15,6 +15,11 @@
   -webkit-backdrop-filter: blur(3px);
 }
 
+/* 二次确认与表单弹窗可从历史 / 测评 / 优化等大弹窗内部唤起，必须始终叠在最顶层 */
+#dialog.modal {
+  z-index: 160;
+}
+
 .modal-card {
   display: flex;
   flex-direction: column;
@@ -184,7 +189,11 @@
 }
 
 .dialog-wide {
-  width: min(760px, 94vw);
+  width: 100%;
+}
+
+#dialog-card.wide {
+  width: min(860px, 94vw);
 }
 
 .dialog-error {
@@ -276,7 +285,7 @@
   position: fixed;
   left: 50%;
   bottom: 26px;
-  z-index: 120;
+  z-index: 240;
   max-width: min(620px, 88vw);
   padding: 10px 16px;
   line-height: 1.5;

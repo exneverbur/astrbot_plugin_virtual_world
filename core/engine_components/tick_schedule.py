@@ -3270,9 +3270,9 @@ class TickScheduleSubsystem(EngineComponent):
         version = " ".join(str(getattr(self, "plugin_version", "") or "").split())
         lines = ["# 你的处境"]
         if version:
-            lines.append(f"- 你是通过「虚拟世界」{version} 跟人说话的，不是直接连着 QQ。")
+            lines.append(f"- 你是通过「SOLIS」{version} 系统跟外界联络的，不是直接连着聊天软件。")
         else:
-            lines.append("- 你是通过「虚拟世界」跟人说话的，不是直接连着 QQ。")
+            lines.append("- 你是通过「SOLIS」系统跟外界联络的，不是直接连着聊天软件。")
         label = self.session_label(session_id)
         if label.startswith("私聊"):
             lines.append("- 这会儿是私聊，只有你们两个人。")
@@ -3495,6 +3495,10 @@ class TickScheduleSubsystem(EngineComponent):
             # 用户手写过的（哪怕只改一个字）一个字不动。
             plugin_doc = str(getattr(self, "MANUAL_PLUGIN_DOC", "") or "")
             if plugin_doc and body.strip() == plugin_doc.strip():
+                path.write_text(self.MANUAL_DEFAULT, encoding="utf-8")
+                return self.MANUAL_DEFAULT
+            cap_legacy = str(getattr(self, "MANUAL_CAPABILITY_LEGACY", "") or "")
+            if cap_legacy and body.strip() == cap_legacy.strip():
                 path.write_text(self.MANUAL_DEFAULT, encoding="utf-8")
                 return self.MANUAL_DEFAULT
             return body

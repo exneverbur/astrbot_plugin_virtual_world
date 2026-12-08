@@ -106,9 +106,11 @@ function refreshScopePage() {
   // 与 showTab() 里那张表保持同一套函数名（那些才是真正会按会话重读的入口）
   const loaders = {
     status: "refreshStatus",
-    memories: "loadMemories",
+    events: "loadEvents",
+    materials: "refreshMaterialsPage",
+    memories: "refreshMemoriesPage",
     logs: "loadLogs",
-    debug: "loadTools",
+    debug: "refreshDebugPage",
     contacts: "loadContacts",
     map: "loadOverview",
   };
@@ -496,10 +498,12 @@ function renderHero(data, stateLabel) {
   if (!avatar || !nameBox || !subBox) return;
   const kpiBox = $("hero-kpis");
   if (kpiBox) kpiBox.innerHTML = "";
+  avatar.classList.remove("is-idle", "is-busy", "is-sleeping");
   if (!data) {
     avatar.textContent = "？";
     nameBox.textContent = "（还没选会话）";
     subBox.textContent = "先去「会话」页把群或私聊加进白名单。";
+    renderLockscreenState(null, "");
     return;
   }
   const base = String(data.nickname_base || "").trim();
@@ -507,25 +511,38 @@ function renderHero(data, stateLabel) {
   const label = base || sessionShortName(data.session_id || "") || nickname;
   // 她自己有 QQ 号就用真头像（用户 m14014），没有 QQ 号（合成身份）才退回名字首字。
   fillHeroAvatar(avatar, String(data.self_id || "").trim(), label);
-  nameBox.textContent = label || "（还没设置群名片）";
+  const sleeping = data.state === "sleeping" || data.state === "napping";
   const action = data.current_action || {};
+  avatar.classList.add(sleeping ? "is-sleeping" : action.type ? "is-busy" : "is-idle");
+  nameBox.textContent = label || "（还没设置群名片）";
   const where = [data.zone_name, data.node_name].filter(Boolean).join(" · ");
   const doing = action.desc || (action.type ? actionLabel(action.type) : "");
+  const dayMood = data.day_mood || {};
   subBox.textContent = [
     stateLabel || data.state || "",
-    where,
-    doing ? `在做：${doing}` : "没在做什么",
-    data.mood ? `心情 ${data.mood}` : "",
+    dayMood.label ? `今日基调：${dayMood.label}` : "",
   ]
     .filter(Boolean)
-    .join(" ｜ ");
+    .join(" · ");
+  renderLockscreenState(data, stateLabel);
 
   // 人物面板下方四张指标卡：一眼看全"在哪、在做什么、心情、下一个节点"
   if (!kpiBox) return;
   const next = data.next_schedule || null;
+  const tickSeconds = Math.max(1, Math.round(Number(data.tick_seconds || 60)));
+  let doingNote = "";
+  if (action.type) {
+    const leftTicks = Math.max(
+      0,
+      Number(action.duration_ticks || 0) - Number(action.elapsed_ticks || 0),
+    );
+    if (leftTicks > 0) {
+      doingNote = `剩 ${durationText(Math.round((leftTicks * tickSeconds) / 60))}`;
+    }
+  }
   [
     { label: "地点", value: where || "（未知）", tone: "accent" },
-    { label: "正在做", value: doing || "没在做什么", tone: "accent" },
+    { label: "正在做", value: doing || "没在做什么", note: doingNote, tone: "accent" },
     { label: "心情", value: data.mood || "（未记录）", tone: "violet" },
     {
       label: "下一条日程",
@@ -698,9 +715,6 @@ function renderStatusSections(data, stateLabel) {
   } else {
     statusMeter(progressBox, "计划进度", 0, "没有进行中的计划");
   }
-  const zoneName = data.zone_name || "（未归属区域）";
-  const nodeName = data.node_name || data.node_id || "未知";
-  statusLine(progressBox, "区域 · 地点", `${zoneName} · ${nodeName}`);
   const travel = data.travel || [];
   statusLine(
     progressBox,
@@ -906,6 +920,12 @@ function renderStatusSections(data, stateLabel) {
     `${channel.llm_provider ? channel.llm_provider : "跟随当前会话供应商"} · ${llmText}`,
     llmTone,
   );
+  const briefEl = $("wb-details-brief");
+  if (briefEl) {
+    briefEl.textContent = `tick #${data.world_time ?? 0} · 留档 ${Number(data.chat_history_count || 0)} 条 · ${
+      blocked ? "⚠ 发送通道异常" : "通道正常"
+    }`;
+  }
   renderAgency(data);
 }
 
@@ -926,14 +946,15 @@ const AGENCY_MODE_TONES = {
  * 后端没给（老版本 / 读失败）就画一句"暂时没有"，不报错、不占位。
  */
 function renderAgency(data) {
+  const drawerHost = $("wb-details-agency-host");
   const progress = $("status-progress");
-  const card = progress ? progress.closest(".status-card") : null;
+  const card = drawerHost || (progress ? progress.closest(".status-card") : null);
   if (!card) return;
   let block = card.querySelector(".agency-block");
   if (!block) {
     block = el("section", "status-block agency-block");
     block.appendChild(el("h3", "", "她自己的打算"));
-    const host = progress.closest(".status-block");
+    const host = drawerHost ? null : progress && progress.closest(".status-block");
     if (host && host.parentNode === card) card.insertBefore(block, host.nextSibling);
     else card.appendChild(block);
   }
@@ -1234,11 +1255,11 @@ function radarPointText(points) {
 }
 
 /**
- * 画四维能力雷达。值变了就从上一帧补间过去——直接重画会「啪」地跳一下，
- * 看起来像页面卡了一帧。
+ * 画四维发光动态能力雷达。支持从零展开动画、数值补间、雷达扫描光束、
+ * 顶点呼吸脉冲与悬浮提示，并返回 ``highlight(key)`` 供右侧进度条双向联动。
  */
-function renderAbilityRadar(box, abilities) {
-  if (!box) return;
+function renderAbilityRadar(box, abilities, opts = {}) {
+  if (!box) return { highlight: () => {} };
   const items = RADAR_KEYS.map((key) => {
     const item = (abilities || {})[key] || {};
     return {
@@ -1250,51 +1271,145 @@ function renderAbilityRadar(box, abilities) {
   });
   if (!items.some((item) => item.value > 0)) {
     box.innerHTML = "";
-    box.appendChild(el("p", "muted", "还没有能力值数据。"));
-    return;
+    box.appendChild(el("div", "ui-empty-note", "还没有能力值数据。"));
+    return { highlight: () => {} };
   }
 
-  const size = 210;
-  const cx = size / 2;
-  const cy = size / 2 + 2;
-  const radius = size / 2 - 42;
+  const width = 320;
+  const height = 290;
+  const cx = 160;
+  const cy = 148;
+  const radius = 94;
   const svgNS = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(svgNS, "svg");
-  svg.setAttribute("viewBox", `0 0 ${size} ${size}`);
-  svg.setAttribute("class", "radar");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("class", "radar radar-v2");
   svg.setAttribute("role", "img");
   svg.setAttribute("aria-label", "能力值雷达图");
 
-  const defs = document.createElementNS(svgNS, "defs");
-  const gradient = document.createElementNS(svgNS, "linearGradient");
-  gradient.setAttribute("id", "radar-fill");
-  gradient.setAttribute("x1", "0");
-  gradient.setAttribute("y1", "0");
-  gradient.setAttribute("x2", "1");
-  gradient.setAttribute("y2", "1");
-  // 渐变用页面 token，和数值条/曲线的颜色保持一致
   const palette = getComputedStyle(document.body);
+  const accentCol = palette.getPropertyValue("--accent").trim() || "#4c8dff";
+  const okCol = palette.getPropertyValue("--ok").trim() || "#35c98b";
+
+  const defs = document.createElementNS(svgNS, "defs");
+
+  // 多边形面积渐变
+  const fillGrad = document.createElementNS(svgNS, "linearGradient");
+  fillGrad.setAttribute("id", "radar-fill");
+  fillGrad.setAttribute("x1", "0%");
+  fillGrad.setAttribute("y1", "0%");
+  fillGrad.setAttribute("x2", "100%");
+  fillGrad.setAttribute("y2", "100%");
   [
-    ["0%", palette.getPropertyValue("--accent").trim() || "#5b7cfa"],
-    ["100%", palette.getPropertyValue("--ok").trim() || "#35a06b"],
+    ["0%", accentCol, "0.42"],
+    ["100%", okCol, "0.24"],
+  ].forEach(([offset, color, opacity]) => {
+    const stop = document.createElementNS(svgNS, "stop");
+    stop.setAttribute("offset", offset);
+    stop.setAttribute("stop-color", color);
+    stop.setAttribute("stop-opacity", opacity);
+    fillGrad.appendChild(stop);
+  });
+  defs.appendChild(fillGrad);
+
+  // 高亮描边渐变
+  const strokeGrad = document.createElementNS(svgNS, "linearGradient");
+  strokeGrad.setAttribute("id", "radar-stroke");
+  strokeGrad.setAttribute("x1", "0%");
+  strokeGrad.setAttribute("y1", "0%");
+  strokeGrad.setAttribute("x2", "100%");
+  strokeGrad.setAttribute("y2", "100%");
+  [
+    ["0%", accentCol],
+    ["100%", okCol],
   ].forEach(([offset, color]) => {
     const stop = document.createElementNS(svgNS, "stop");
     stop.setAttribute("offset", offset);
     stop.setAttribute("stop-color", color);
-    gradient.appendChild(stop);
+    strokeGrad.appendChild(stop);
   });
-  defs.appendChild(gradient);
+  defs.appendChild(strokeGrad);
+
+  // 扫描扇形渐变
+  const sweepGrad = document.createElementNS(svgNS, "linearGradient");
+  sweepGrad.setAttribute("id", "radar-sweep-grad");
+  sweepGrad.setAttribute("x1", "0%");
+  sweepGrad.setAttribute("y1", "0%");
+  sweepGrad.setAttribute("x2", "100%");
+  sweepGrad.setAttribute("y2", "100%");
+  [
+    ["0%", accentCol, "0.22"],
+    ["100%", accentCol, "0"],
+  ].forEach(([offset, color, opacity]) => {
+    const stop = document.createElementNS(svgNS, "stop");
+    stop.setAttribute("offset", offset);
+    stop.setAttribute("stop-color", color);
+    stop.setAttribute("stop-opacity", opacity);
+    sweepGrad.appendChild(stop);
+  });
+  defs.appendChild(sweepGrad);
+
+  // 柔光滤镜
+  const glow = document.createElementNS(svgNS, "filter");
+  glow.setAttribute("id", "radar-glow");
+  glow.setAttribute("x", "-30%");
+  glow.setAttribute("y", "-30%");
+  glow.setAttribute("width", "160%");
+  glow.setAttribute("height", "160%");
+  const blur = document.createElementNS(svgNS, "feGaussianBlur");
+  blur.setAttribute("stdDeviation", "3.2");
+  blur.setAttribute("result", "coloredBlur");
+  const merge = document.createElementNS(svgNS, "feMerge");
+  const mn1 = document.createElementNS(svgNS, "feMergeNode");
+  mn1.setAttribute("in", "coloredBlur");
+  const mn2 = document.createElementNS(svgNS, "feMergeNode");
+  mn2.setAttribute("in", "SourceGraphic");
+  merge.appendChild(mn1);
+  merge.appendChild(mn2);
+  glow.appendChild(blur);
+  glow.appendChild(merge);
+  defs.appendChild(glow);
   svg.appendChild(defs);
 
+  // 外罗盘圈与刻度
+  const compass = document.createElementNS(svgNS, "circle");
+  compass.setAttribute("cx", String(cx));
+  compass.setAttribute("cy", String(cy));
+  compass.setAttribute("r", String(radius + 8));
+  compass.setAttribute("class", "radar-compass-ring");
+  svg.appendChild(compass);
+
+  for (let i = 0; i < 16; i += 1) {
+    const a = (i * Math.PI) / 8;
+    const r1 = radius + 6;
+    const r2 = i % 4 === 0 ? radius + 12 : radius + 9;
+    const tick = document.createElementNS(svgNS, "line");
+    tick.setAttribute("x1", (cx + Math.cos(a) * r1).toFixed(1));
+    tick.setAttribute("y1", (cy + Math.sin(a) * r1).toFixed(1));
+    tick.setAttribute("x2", (cx + Math.cos(a) * r2).toFixed(1));
+    tick.setAttribute("y2", (cy + Math.sin(a) * r2).toFixed(1));
+    tick.setAttribute("class", "radar-compass-ring");
+    svg.appendChild(tick);
+  }
+
+  // 同心网格与刻度数字
   [0.25, 0.5, 0.75, 1].forEach((ratio) => {
     const ring = document.createElementNS(svgNS, "polygon");
     ring.setAttribute("points", radarPointText(radarPoints(items.map(() => ratio), cx, cy, radius)));
-    ring.setAttribute("class", ratio === 1 ? "radar-ring outer" : "radar-ring");
+    ring.setAttribute("class", ratio === 1 ? "radar-ring-v2 outer" : "radar-ring-v2");
     svg.appendChild(ring);
+
+    const scaleTxt = document.createElementNS(svgNS, "text");
+    scaleTxt.setAttribute("class", "radar-axis-tick");
+    scaleTxt.setAttribute("x", String(cx + 4));
+    scaleTxt.setAttribute("y", (cy - radius * ratio + 3).toFixed(1));
+    scaleTxt.textContent = String(Math.round(ratio * 100));
+    svg.appendChild(scaleTxt);
   });
 
+  // 射线骨架
   const spokes = document.createElementNS(svgNS, "g");
-  spokes.setAttribute("class", "radar-spokes");
+  spokes.setAttribute("class", "radar-spokes-v2");
   items.forEach((_item, index) => {
     const angle = -Math.PI / 2 + (index * 2 * Math.PI) / items.length;
     const line = document.createElementNS(svgNS, "line");
@@ -1306,75 +1421,167 @@ function renderAbilityRadar(box, abilities) {
   });
   svg.appendChild(spokes);
 
+  // 雷达旋转扫描光束（~48度扇形）
+  const sweepWrap = document.createElementNS(svgNS, "g");
+  sweepWrap.setAttribute("class", "radar-sweep-wrap");
+  sweepWrap.style.transformOrigin = `${cx}px ${cy}px`;
+  const sweepAngle = (48 * Math.PI) / 180;
+  const sx1 = cx;
+  const sy1 = cy - radius;
+  const sx2 = cx + Math.sin(sweepAngle) * radius;
+  const sy2 = cy - Math.cos(sweepAngle) * radius;
+  const sweepPath = document.createElementNS(svgNS, "path");
+  sweepPath.setAttribute(
+    "d",
+    `M ${cx} ${cy} L ${sx1.toFixed(1)} ${sy1.toFixed(1)} A ${radius} ${radius} 0 0 1 ${sx2.toFixed(1)} ${sy2.toFixed(1)} Z`,
+  );
+  sweepPath.setAttribute("fill", "url(#radar-sweep-grad)");
+  sweepWrap.appendChild(sweepPath);
+  svg.appendChild(sweepWrap);
+
+  // 发光数据多边形
   const shape = document.createElementNS(svgNS, "polygon");
-  shape.setAttribute("class", "radar-shape");
+  shape.setAttribute("class", "radar-shape-v2");
+  shape.setAttribute("filter", "url(#radar-glow)");
   svg.appendChild(shape);
+
+  const pulses = [];
   const dots = [];
+  const hits = [];
+  const labelGroups = [];
+
+  const tooltip = el("div", "radar-tooltip hidden");
+  const setActiveKey = (activeKey, notify = false) => {
+    items.forEach((item, index) => {
+      const on = activeKey === item.key;
+      if (dots[index]) {
+        dots[index].classList.toggle("is-active", on);
+        dots[index].setAttribute("r", on ? "6.2" : "4.5");
+      }
+      if (labelGroups[index]) {
+        labelGroups[index].classList.toggle("is-active", on);
+      }
+    });
+    const picked = items.find((item) => item.key === activeKey);
+    if (picked) {
+      tooltip.textContent = `${picked.label} ${picked.value.toFixed(2)}${picked.hint ? ` · ${picked.hint}` : ""}`;
+      tooltip.classList.remove("hidden");
+    } else {
+      tooltip.classList.add("hidden");
+    }
+    if (notify && typeof opts.onHover === "function") {
+      opts.onHover(activeKey);
+    }
+  };
+
   items.forEach((item, index) => {
+    const pulse = document.createElementNS(svgNS, "circle");
+    pulse.setAttribute("class", "radar-pulse");
+    pulse.setAttribute("r", "4.5");
+    pulse.style.animationDelay = `${index * 0.55}s`;
+    svg.appendChild(pulse);
+    pulses.push(pulse);
+
     const dot = document.createElementNS(svgNS, "circle");
-    dot.setAttribute("class", "radar-dot");
-    dot.setAttribute("r", "3.2");
+    dot.setAttribute("class", "radar-dot-v2");
+    dot.setAttribute("r", "4.5");
+    dot.setAttribute("filter", "url(#radar-glow)");
     svg.appendChild(dot);
     dots.push(dot);
 
+    const hit = document.createElementNS(svgNS, "circle");
+    hit.setAttribute("r", "16");
+    hit.setAttribute("fill", "transparent");
+    hit.style.cursor = "pointer";
+    hit.addEventListener("mouseenter", () => setActiveKey(item.key, true));
+    hit.addEventListener("mouseleave", () => setActiveKey(null, true));
+    svg.appendChild(hit);
+    hits.push(hit);
+
+    // 轴标签组（名称 + 分数）
     const angle = -Math.PI / 2 + (index * 2 * Math.PI) / items.length;
-    const text = document.createElementNS(svgNS, "text");
-    text.setAttribute("class", "radar-label");
-    text.setAttribute("x", (cx + Math.cos(angle) * (radius + 24)).toFixed(1));
-    text.setAttribute("y", (cy + Math.sin(angle) * (radius + 18)).toFixed(1));
-    text.setAttribute(
-      "text-anchor",
-      Math.abs(Math.cos(angle)) < 0.2 ? "middle" : Math.cos(angle) > 0 ? "start" : "end",
-    );
-    text.setAttribute("dominant-baseline", "middle");
-    text.textContent = `${item.label} ${item.value.toFixed(2)}`;
-    svg.appendChild(text);
+    const lx = cx + Math.cos(angle) * (radius + 26);
+    const ly = cy + Math.sin(angle) * (radius + 22);
+    const anchor =
+      Math.abs(Math.cos(angle)) < 0.2 ? "middle" : Math.cos(angle) > 0 ? "start" : "end";
+
+    const g = document.createElementNS(svgNS, "g");
+    g.setAttribute("class", "radar-label-group");
+    const nameEl = document.createElementNS(svgNS, "text");
+    nameEl.setAttribute("class", "radar-label-name");
+    nameEl.setAttribute("x", lx.toFixed(1));
+    nameEl.setAttribute("y", (ly - 5).toFixed(1));
+    nameEl.setAttribute("text-anchor", anchor);
+    nameEl.setAttribute("dominant-baseline", "middle");
+    nameEl.textContent = item.label;
+
+    const scoreEl = document.createElementNS(svgNS, "text");
+    scoreEl.setAttribute("class", "radar-label-score");
+    scoreEl.setAttribute("x", lx.toFixed(1));
+    scoreEl.setAttribute("y", (ly + 10).toFixed(1));
+    scoreEl.setAttribute("text-anchor", anchor);
+    scoreEl.setAttribute("dominant-baseline", "middle");
+    scoreEl.textContent = item.value.toFixed(2);
+
+    g.appendChild(nameEl);
+    g.appendChild(scoreEl);
+    g.addEventListener("mouseenter", () => setActiveKey(item.key, true));
+    g.addEventListener("mouseleave", () => setActiveKey(null, true));
+    svg.appendChild(g);
+    labelGroups.push(g);
   });
 
   const paint = (values) => {
     const points = radarPoints(values, cx, cy, radius);
     shape.setAttribute("points", radarPointText(points));
     points.forEach(([x, y], index) => {
-      if (!dots[index]) return;
-      dots[index].setAttribute("cx", x.toFixed(1));
-      dots[index].setAttribute("cy", y.toFixed(1));
+      const fx = x.toFixed(1);
+      const fy = y.toFixed(1);
+      if (pulses[index]) {
+        pulses[index].setAttribute("cx", fx);
+        pulses[index].setAttribute("cy", fy);
+      }
+      if (dots[index]) {
+        dots[index].setAttribute("cx", fx);
+        dots[index].setAttribute("cy", fy);
+      }
+      if (hits[index]) {
+        hits[index].setAttribute("cx", fx);
+        hits[index].setAttribute("cy", fy);
+      }
     });
   };
 
   const target = items.map((item) => item.value);
   const from =
-    Array.isArray(ui.radarValues) && ui.radarValues.length === target.length
-      ? ui.radarValues
-      : target.map(() => 0);
+    opts.animateFromZero || !Array.isArray(ui.radarValues) || ui.radarValues.length !== target.length
+      ? target.map(() => 0.05)
+      : ui.radarValues;
   ui.radarValues = target;
   paint(from);
 
   box.innerHTML = "";
   box.appendChild(svg);
-  const legend = el("div", "radar-legend");
-  items.forEach((item) => {
-    const row = el("div", "radar-legend-row");
-    row.appendChild(el("span", "radar-legend-name", item.label));
-    row.appendChild(el("span", "radar-legend-value", item.value.toFixed(2)));
-    row.appendChild(el("span", "radar-legend-hint muted", item.hint || ""));
-    legend.appendChild(row);
-  });
-  box.appendChild(legend);
+  box.appendChild(tooltip);
 
   const changed = from.some((value, index) => Math.abs(value - target[index]) > 0.001);
-  if (!changed) {
+  if (changed) {
+    const started = performance.now();
+    const duration = opts.animateFromZero ? 560 : 420;
+    const step = (at) => {
+      const t = Math.min(1, (at - started) / duration);
+      const eased = 1 - (1 - t) ** 3;
+      paint(target.map((value, index) => from[index] + (value - from[index]) * eased));
+      if (t < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  } else {
     paint(target);
-    return;
   }
-  const started = performance.now();
-  const duration = 420;
-  const step = (at) => {
-    const t = Math.min(1, (at - started) / duration);
-    const eased = 1 - (1 - t) ** 3;
-    paint(target.map((value, index) => from[index] + (value - from[index]) * eased));
-    if (t < 1) requestAnimationFrame(step);
+
+  return {
+    highlight: (key) => setActiveKey(key, false),
   };
-  requestAnimationFrame(step);
 }
 
 /* ---------------- 一幕：她选了什么 → 判定 → 结果 ---------------- */
@@ -1415,7 +1622,7 @@ function currentEventNote(thread, pending, now) {
     return `在等群友拿主意，${formatCountdown((pending || {}).until)}后自己动手`;
   }
   if (thread.pending_followup) {
-    return `下一幕：${eventWaitText(thread.next_step_at, now)}后（还没完的是「${thread.pending_followup}」）`;
+    return `下一幕：${eventWaitText(thread.next_step_at, now)}后（待续：「${thread.pending_followup}」）`;
   }
   return `${thread.step_count || 0} 幕 · 开始于 ${eventTimeText(thread.opened_at, now)}`;
 }
@@ -1436,9 +1643,9 @@ function renderCurrentEvent(box, badgeBox, data) {
   if (!active) {
     box.appendChild(
       el(
-        "p",
-        "muted event-empty",
-        "现在没遇上什么事。上面「给她安排一件事」可以直接投递一件，她会当场遇上。",
+        "div",
+        "ui-empty-note",
+        "当前无进行中事件。可在上方输入事件内容或点选示例直接投递。",
       ),
     );
     return;
@@ -1451,7 +1658,7 @@ function renderCurrentEvent(box, badgeBox, data) {
   if (active.genre) titleRow.appendChild(eventBadge(active.genre, "genre"));
   if (active.critical) titleRow.appendChild(eventBadge("危险", "danger"));
   box.appendChild(titleRow);
-  if (active.hook) box.appendChild(el("p", "event-hook", active.hook));
+  if (active.hook) box.appendChild(el("p", "event-hook event-hook-quote", active.hook));
   box.appendChild(eventTimeline(active.steps));
 
   const foot = el("div", "event-foot");
@@ -1478,15 +1685,15 @@ function renderCurrentEvent(box, badgeBox, data) {
   box.appendChild(foot);
 }
 
-/** 最近的线索：一行一条，点开进历史弹窗看细节。 */
+/** 最近的事件预览（最多 3 条）：点击直接跳到「事件档案」展开对应那一条。 */
 function renderRecentThreads(box, data) {
   if (!box) return;
   box.innerHTML = "";
   const now = num(data.now, Date.now() / 1000);
   const activeId = data.active_id || "";
-  const others = (data.threads || []).filter((item) => item.id !== activeId).slice(0, 4);
+  const others = (data.threads || []).filter((item) => item.id !== activeId).slice(0, 3);
   if (!others.length) {
-    box.appendChild(el("p", "muted", "还没有别的线索。"));
+    box.appendChild(el("div", "ui-empty-note", "还没有别的事件线索。"));
     return;
   }
   others.forEach((thread) => {
@@ -1496,6 +1703,7 @@ function renderRecentThreads(box, data) {
     row.appendChild(el("span", `event-dot ${meta.cls}`));
     row.appendChild(el("span", "event-recent-title", thread.title || "一件事"));
     row.appendChild(eventBadge(meta.label, `status ${meta.cls}`));
+    if (thread.tier_label) row.appendChild(eventBadge(thread.tier_label, "tier"));
     row.appendChild(
       el(
         "span",
@@ -1503,9 +1711,344 @@ function renderRecentThreads(box, data) {
         `${thread.step_count || 0} 幕 · ${eventTimeText(thread.updated_at || thread.opened_at, now)}`,
       ),
     );
-    row.addEventListener("click", () => openEventModal(thread.id));
+    row.addEventListener("click", () => openEventArchiveItem(thread.id));
     box.appendChild(row);
   });
+}
+
+/* ---------------- 锁屏时钟与全屏陪伴视图 ---------------- */
+
+const LOCKSCREEN_IDLE_KEY = "vw-lockscreen-idle-seconds";
+const LOCKSCREEN_IDLE_CHOICES = [0, 30, 60, 180, 300, 600, 1800];
+let lockscreenClockTimer = null;
+let lockscreenIdleTimer = null;
+let lockscreenHideTimer = null;
+let lockscreenEnteredAt = 0;
+let lockscreenBound = false;
+
+function normalizeLockscreenIdleSeconds(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 300;
+  if (n <= 0) return 0;
+  return Math.max(15, Math.min(7200, Math.round(n)));
+}
+
+function readLockscreenIdleSeconds() {
+  const world = ui.config && ui.config.world;
+  if (world && Object.prototype.hasOwnProperty.call(world, "ui_lockscreen_idle_seconds")) {
+    return normalizeLockscreenIdleSeconds(world.ui_lockscreen_idle_seconds);
+  }
+  try {
+    const saved = window.localStorage.getItem(LOCKSCREEN_IDLE_KEY);
+    if (saved !== null && saved !== "") return normalizeLockscreenIdleSeconds(saved);
+  } catch (error) {
+    /* ignore */
+  }
+  return 300;
+}
+
+function syncLockscreenSelectControl(selectEl, value) {
+  if (!selectEl) return;
+  const target = String(value);
+  const hasOpt = Array.from(selectEl.options || []).some((opt) => opt.value === target);
+  if (!hasOpt) {
+    const opt = document.createElement("option");
+    opt.value = target;
+    opt.textContent = value === 0 ? "关闭自动锁屏" : `${value} 秒`;
+    selectEl.appendChild(opt);
+  }
+  selectEl.value = target;
+}
+
+function setLockscreenIdleSeconds(sec, persist = true) {
+  const next = normalizeLockscreenIdleSeconds(sec);
+  syncLockscreenSelectControl($("lockscreen-idle-select"), next);
+  try {
+    window.localStorage.setItem(LOCKSCREEN_IDLE_KEY, String(next));
+  } catch (error) {
+    /* ignore */
+  }
+  if (persist) {
+    if (!ui.config) ui.config = {};
+    if (!ui.config.world) ui.config.world = {};
+    if (ui.config.world.ui_lockscreen_idle_seconds !== next) {
+      ui.config.world.ui_lockscreen_idle_seconds = next;
+      const rawJson = document.querySelector("#world-json-editor textarea");
+      if (rawJson) rawJson.value = JSON.stringify(ui.config.world, null, 2);
+      markDirty("world");
+    }
+  }
+  resetLockscreenIdleTimer();
+  return next;
+}
+
+function syncLockscreenConfigFromWorld() {
+  const sec = readLockscreenIdleSeconds();
+  setLockscreenIdleSeconds(sec, false);
+}
+
+function renderLockscreenClock() {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  const ss = String(now.getSeconds()).padStart(2, "0");
+  const hmEl = $("lock-hm");
+  const secEl = $("lock-sec");
+  const dateEl = $("lock-date");
+
+  if (hmEl) hmEl.textContent = `${hh}:${mm}`;
+  if (secEl) secEl.textContent = `:${ss}`;
+  if (dateEl) {
+    const weekNames = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+    const h = now.getHours();
+    const period =
+      h < 5
+        ? "凌晨"
+        : h < 9
+          ? "早晨"
+          : h < 12
+            ? "上午"
+            : h < 14
+              ? "中午"
+              : h < 18
+                ? "午后"
+                : h < 22
+                  ? "傍晚"
+                  : "夜晚";
+    dateEl.textContent = `${now.getMonth() + 1}月${now.getDate()}日 · ${weekNames[now.getDay()]} · ${period}`;
+  }
+}
+
+function renderLockscreenState(data, stateLabel) {
+  const avatar = $("lock-avatar");
+  const nameEl = $("lock-name");
+  const stateEl = $("lock-state-pill");
+  const subEl = $("lock-where-doing");
+  const moodEl = $("lock-mood");
+  const thoughtEl = $("lock-thought");
+  const nextEl = $("lock-next");
+  if (!avatar || !nameEl) return;
+
+  if (!data) {
+    avatar.textContent = "♡";
+    nameEl.textContent = "SOLIS 陪伴视图";
+    if (stateEl) stateEl.textContent = "待接入";
+    if (subEl) subEl.textContent = "尚未选中活跃会话";
+    if (moodEl) moodEl.classList.add("hidden");
+    if (thoughtEl) thoughtEl.classList.add("hidden");
+    if (nextEl) nextEl.classList.add("hidden");
+    return;
+  }
+
+  const base = String(data.nickname_base || "").trim();
+  const nickname = String(data.nickname || "").trim();
+  const worldBot = (ui.config && ui.config.world && ui.config.world.bot_name) || "";
+  const label = base || worldBot || sessionShortName(data.session_id || "") || nickname || "她";
+  fillHeroAvatar(avatar, String(data.self_id || "").trim(), label);
+  nameEl.textContent = label;
+  if (stateEl) {
+    stateEl.textContent = stateLabel || data.state || "在线";
+    stateEl.classList.toggle("is-sleeping", data.state === "sleeping" || data.state === "napping");
+  }
+
+  const action = data.current_action || {};
+  const where = [data.zone_name, data.node_name].filter(Boolean).join(" · ");
+  const doing = action.desc || (action.type ? actionLabel(action.type) : "");
+  if (subEl) {
+    subEl.textContent = [where || "所在地点未知", doing ? `正在${doing}` : "静静待着"]
+      .filter(Boolean)
+      .join(" · ");
+  }
+
+  if (moodEl) {
+    if (data.mood) {
+      moodEl.textContent = data.mood;
+      moodEl.classList.remove("hidden");
+    } else {
+      moodEl.classList.add("hidden");
+    }
+  }
+
+  if (thoughtEl) {
+    const thoughts = Array.isArray(data.thoughts) ? data.thoughts : [];
+    const lastThought = thoughts.length ? String((thoughts[thoughts.length - 1] || {}).content || "").trim() : "";
+    const reasoning = data.last_reasoning || {};
+    const hintText = lastThought || String(reasoning.why || reasoning.situation || "").trim();
+    if (hintText) {
+      thoughtEl.textContent = `“${hintText}”`;
+      thoughtEl.classList.remove("hidden");
+    } else {
+      thoughtEl.classList.add("hidden");
+    }
+  }
+
+  if (nextEl) {
+    const next = data.next_schedule || null;
+    if (next) {
+      const cd = next.in_minutes != null ? `（${countdownText(next.in_minutes)}）` : "";
+      nextEl.textContent = `下一条日程：${next.time || ""} ${next.actions || ""} ${cd}`.trim();
+      nextEl.classList.remove("hidden");
+    } else {
+      nextEl.classList.add("hidden");
+    }
+  }
+}
+
+function hasBlockingModalOpen() {
+  return Boolean(document.querySelector(".modal:not(.hidden), .wizard-backdrop:not(.hidden)"));
+}
+
+function isLockscreenActive() {
+  const overlay = $("vw-lockscreen");
+  return Boolean(overlay && !overlay.classList.contains("hidden") && overlay.classList.contains("is-visible"));
+}
+
+function enterLockscreen() {
+  const overlay = $("vw-lockscreen");
+  const app = $("app");
+  if (!overlay || !app || app.classList.contains("hidden")) return;
+
+  if (lockscreenHideTimer) {
+    window.clearTimeout(lockscreenHideTimer);
+    lockscreenHideTimer = null;
+  }
+  const moreMenu = $("wb-more-menu");
+  if (moreMenu && moreMenu.open) moreMenu.open = false;
+
+  if (typeof applyDashboardTheme === "function" && typeof readDashboardTheme === "function") {
+    applyDashboardTheme(readDashboardTheme(), false);
+  }
+  syncLockscreenConfigFromWorld();
+  renderLockscreenClock();
+  const snap = ui.status || null;
+  renderLockscreenState(snap, snap ? stateLabelOf(snap.state, snap) : "");
+
+  if (lockscreenClockTimer) window.clearInterval(lockscreenClockTimer);
+  lockscreenClockTimer = window.setInterval(renderLockscreenClock, 1000);
+
+  lockscreenEnteredAt = Date.now();
+  overlay.classList.remove("hidden");
+  overlay.setAttribute("aria-hidden", "false");
+  void overlay.offsetWidth;
+  overlay.classList.add("is-visible");
+  document.body.classList.add("is-lockscreen-active");
+
+  if (lockscreenIdleTimer) {
+    window.clearTimeout(lockscreenIdleTimer);
+    lockscreenIdleTimer = null;
+  }
+}
+
+function exitLockscreen() {
+  const overlay = $("vw-lockscreen");
+  if (!overlay) return;
+  overlay.classList.remove("is-visible");
+  document.body.classList.remove("is-lockscreen-active");
+
+  if (lockscreenClockTimer) {
+    window.clearInterval(lockscreenClockTimer);
+    lockscreenClockTimer = null;
+  }
+  if (lockscreenHideTimer) window.clearTimeout(lockscreenHideTimer);
+  lockscreenHideTimer = window.setTimeout(() => {
+    overlay.classList.add("hidden");
+    overlay.setAttribute("aria-hidden", "true");
+    lockscreenHideTimer = null;
+  }, 460);
+
+  resetLockscreenIdleTimer();
+}
+
+function resetLockscreenIdleTimer() {
+  if (lockscreenIdleTimer) {
+    window.clearTimeout(lockscreenIdleTimer);
+    lockscreenIdleTimer = null;
+  }
+  if (isLockscreenActive()) return;
+  const app = $("app");
+  if (!app || app.classList.contains("hidden")) return;
+
+  const sec = readLockscreenIdleSeconds();
+  if (sec <= 0) return;
+
+  lockscreenIdleTimer = window.setTimeout(() => {
+    if (hasBlockingModalOpen()) {
+      resetLockscreenIdleTimer();
+      return;
+    }
+    enterLockscreen();
+  }, sec * 1000);
+}
+
+function initLockscreen() {
+  if (lockscreenBound || typeof document === "undefined") return;
+  lockscreenBound = true;
+
+  syncLockscreenConfigFromWorld();
+
+  const enterBtn = $("lockscreen-enter");
+  if (enterBtn) enterBtn.addEventListener("click", () => enterLockscreen());
+
+  const exitBtn = $("lockscreen-exit-btn");
+  if (exitBtn) {
+    exitBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      exitLockscreen();
+    });
+  }
+
+  const idleSel = $("lockscreen-idle-select");
+  if (idleSel) {
+    idleSel.addEventListener("click", (event) => event.stopPropagation());
+    idleSel.addEventListener("change", (event) => {
+      event.stopPropagation();
+      setLockscreenIdleSeconds(Number(idleSel.value), true);
+    });
+  }
+
+  const overlay = $("vw-lockscreen");
+  if (overlay) {
+    overlay.addEventListener("click", () => {
+      if (Date.now() - lockscreenEnteredAt < 450) return;
+      exitLockscreen();
+    });
+  }
+
+  let lastMove = 0;
+  const bump = () => resetLockscreenIdleTimer();
+  ["pointerdown", "wheel", "touchstart"].forEach((evt) => {
+    document.addEventListener(evt, bump, { passive: true });
+  });
+  document.addEventListener("pointermove", () => {
+    const now = Date.now();
+    if (now - lastMove < 2000) return;
+    lastMove = now;
+    bump();
+  }, { passive: true });
+  document.addEventListener("keydown", (event) => {
+    if (isLockscreenActive()) {
+      if (Date.now() - lockscreenEnteredAt < 450) return;
+      if (event.target && event.target.tagName === "SELECT") return;
+      exitLockscreen();
+      return;
+    }
+    bump();
+  });
+
+  document.addEventListener("click", (event) => {
+    const menu = $("wb-more-menu");
+    if (menu && menu.open && !menu.contains(event.target)) {
+      menu.open = false;
+    }
+  });
+}
+
+if (typeof document !== "undefined") {
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initLockscreen);
+  } else {
+    initLockscreen();
+  }
 }
 
 /* ---------------- 历史事件弹窗 ---------------- */

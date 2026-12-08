@@ -66,17 +66,71 @@ function memeVisibleItems() {
 }
 
 function memeScopeParams(offset) {
-  // 表情包一律通用（用户 m20）：范围维度已经不参与判定，页面也不再传它。
-  // 一页 30 条（用户 m18846/m18961）：后端按 offset+limit 分页，页面靠「加载更多」翻页。
-  // 排序（用户 m21273）：收藏时间 / 使用次数，正序倒序都能切；默认收藏时间倒序。
+  // 一页 30 条：后端按 offset+limit 分页；启用/禁用/已删除透传给后端过滤，确保跨页完整
   const order = ui.meme.order === "used" ? "used" : "collected";
   const desc = ui.meme.desc !== false;
-  return {
+  const params = {
     limit: MEME_PAGE_SIZE,
     offset: Math.max(0, Number(offset) || 0),
     order,
     desc: desc ? "1" : "0",
   };
+  const state = String(ui.meme.state || "").trim();
+  if (state && state !== "missing") params.status = state;
+  return params;
+}
+
+function renderMemeKpi() {
+  const host = $("meme-kpi-grid");
+  const summary = ui.meme.summary || {};
+  const counts = summary.counts || {};
+  const total = Number(ui.meme.total) || Number(counts.enabled || 0) + Number(counts.disabled || 0) || (ui.meme.items || []).length;
+  const enabledCount = num(counts.enabled, 0);
+  const disabledCount = num(counts.disabled, 0);
+  const usedBytes = num(summary.used_bytes, 0);
+  const quotaBytes = num(summary.quota_bytes, 0);
+  const budget = summary.budget || {};
+  const exposures = summary.exposures || {};
+
+  if (ui.materialPane === "meme" && $("materials-head-summary")) {
+    $("materials-head-summary").textContent = `表情包共 ${total} 张 · 可用 ${enabledCount} 张`;
+  }
+  if (!host) return;
+  host.innerHTML = "";
+
+  const addCard = (label, value, sub, pct) => {
+    const card = el("div", "memory-kpi");
+    card.appendChild(el("div", "memory-kpi-label", label));
+    card.appendChild(el("div", "memory-kpi-val", value));
+    if (typeof pct === "number") {
+      const bar = el("div", "memory-kpi-bar");
+      const fill = el("div", "memory-kpi-fill");
+      fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+      bar.appendChild(fill);
+      card.appendChild(bar);
+    }
+    card.appendChild(el("div", "memory-kpi-sub", sub));
+    host.appendChild(card);
+  };
+
+  addCard("收藏总数", `${total} 张`, `可用 ${enabledCount} · 已禁用 ${disabledCount}`);
+  const usagePct = quotaBytes > 0 ? Math.round((usedBytes / quotaBytes) * 100) : null;
+  addCard(
+    "磁盘占用",
+    formatBytes(usedBytes),
+    quotaBytes > 0 ? `配额上限 ${formatBytes(quotaBytes)}（${usagePct}%）` : "未限制配额上限",
+    usagePct === null ? undefined : usagePct,
+  );
+  addCard(
+    "发送额度",
+    `${num(budget.max_send_per_reply, 1)} 张/轮`,
+    `每小时 ${num(budget.send_meme_per_hour, 20)} · 每日 ${num(budget.max_send_per_day, 100)}`,
+  );
+  addCard(
+    "展示记录",
+    `${num(exposures.delivered, 0)} 已展示`,
+    `待补 ${num(exposures.pending, 0)} · 失败 ${num(exposures.failed, 0)}`,
+  );
 }
 
 async function loadMemes() {
@@ -117,6 +171,7 @@ async function loadMemes() {
     if (note) note.textContent = `读取失败：${error.message || error}`;
   } finally {
     ui.meme.loading = false;
+    renderMemeKpi();
     memeMasterBox();
     memeSummaryBox();
   }
@@ -231,10 +286,10 @@ async function loadMemeDetail(entryId) {
   try {
     const data = await apiGet("meme/detail", { id: entryId });
     ui.meme.detail = data.ok ? data : null;
-    if (!data.ok) toast(data.reason || "读不到这条收藏");
+    if (!data.ok) toast(data.reason || "读取收藏详情失败");
   } catch (error) {
     ui.meme.detail = null;
-    toast(error.message || "读不到这条收藏");
+    toast(error.message || "读取收藏详情失败");
   }
   renderMemeDetail();
 }
@@ -634,31 +689,34 @@ function entryIdOf(item) {
   return String((item && item.entry_id) || "");
 }
 
-/** 勾选状态变了：让「删除选中 / 导出选中 / 全部导出」跟着亮或灰。 */
+/** 勾选状态变了：控制动态批量操作栏显隐及按钮计数。 */
 function memeSyncCheckedButtons() {
   const count = memeCheckedIds().length;
+  const bulkBar = $("meme-bulk-bar");
+  const bulkCount = $("meme-bulk-count");
+  if (bulkBar) bulkBar.classList.toggle("hidden", count === 0);
+  if (bulkCount) bulkCount.textContent = `已选 ${count} 张`;
+
   const del = $("meme-delete-checked");
   const exp = $("meme-export-checked");
   if (del) {
     del.disabled = count === 0;
     del.textContent = count ? `删除选中（${count}）` : "删除选中";
-    del.title = count ? `删除选中的 ${count} 条（连图片文件一起删）` : "先选几张";
+    del.title = count ? `删除选中的 ${count} 条收藏与无引用图片文件` : "请先勾选图片";
   }
   if (exp) {
     exp.disabled = count === 0;
-    exp.textContent = count ? `导出选中（${count}）` : "导出选中";
+    exp.textContent = count ? `导出选中并下载（${count}）` : "导出选中并下载";
   }
-  // 全部导出跟勾选无关，只看列表里有没有东西：空列表点它只会换来一句失败。
+  const describeBtn = $("meme-describe");
+  if (describeBtn && !ui.meme.describeTimer) {
+    describeBtn.textContent = count ? `重写选中描述（${count}）` : "AI 补全描述";
+  }
   const all = $("meme-export-all");
   if (all) all.disabled = !(ui.meme.items || []).length;
 }
 
-/** 把一份 base64 存成用户的下载文件。 */
-/** 导出：选中了几张就只导这几张，``null`` 才是全部。
- *
- * 空数组不再等于「全部」：勾选集与列表求交后为空时（刚把选中的都删了这类），
- * 顺手导出全库会让人以为勾选没生效。那种情况下直接返回，顺手把按钮刷新一遍。
- */
+/** 打包并触发浏览器直接下载（服务端同时留存 data/exports/ 副本）。 */
 async function memeExport(ids) {
   const picked = Array.isArray(ids) ? ids.filter(Boolean) : [];
   if (Array.isArray(ids) && !picked.length) {
@@ -672,109 +730,111 @@ async function memeExport(ids) {
     const params = picked.length ? { ids: picked.join(",") } : {};
     const data = await apiGet("meme/export", params);
     if (!data.ok) {
-      // 后端把「选中的没了 / 一条都没收藏 / 文件不在盘」拆成了不同的人话，
-      // 这里照抄；只有它什么都没说时才用兜底文案。
       toast(String(data.reason || data.error || data.message || "导出失败"), "warn");
       return;
     }
-    // 包直接落在宿主的插件数据目录里（<data>/exports/…）：页面不下载，只报路径。
     const where = String(data.relative || data.filename || "");
-    toast(`导出 ${data.count} 张 → ${where}`, "ok");
-    if (data.path) console.info("表情包导出：", data.path);
+    if (data.filename && bridge && typeof bridge.download === "function") {
+      try {
+        const dlParams = { name: data.filename };
+        if (ui.token) dlParams.token = ui.token;
+        await bridge.download("meme/export/download", dlParams, data.filename);
+        toast(`已导出 ${data.count} 张并开始下载（副本：${where}）`, "ok");
+      } catch (dlError) {
+        toast(`已打包 ${data.count} 张 → ${where}（触发下载失败：${dlError.message || dlError}）`, "warn");
+      }
+    } else {
+      toast(`已导出 ${data.count} 张 → ${where}`, "ok");
+    }
   } catch (error) {
     toast(`导出失败：${error.message || error}`, "warn");
   } finally {
     if (button) {
       button.disabled = false;
-      button.textContent = label || "导出";
+      if (label) button.textContent = label;
     }
     memeSyncCheckedButtons();
   }
 }
 
-/** 多选删除（默认只删记录，文件留给资产库清理；与单条删除同一套语义）。 */
+/** 多选删除：删除记录并后台清理无引用的图片文件。 */
 async function memeDeleteChecked() {
   const ids = memeCheckedIds();
   if (!ids.length) return;
   const ok = await confirmDialog({
     title: `删除这 ${ids.length} 条收藏？`,
     message:
-      "收藏记录与图片文件都会一起删掉，不能恢复。" +
-      "同一张图如果还挂在别的收藏上、或者正被使用，文件会先留着。",
+      "收藏记录与图片文件都会一并清理，删除后无法恢复。" +
+      "若同一张图仍被其他条目引用，文件会保留至最后一条删除时释放。",
     confirmText: "删除",
     danger: true,
   });
   if (!ok) return;
   try {
     const data = await apiPost("meme/delete", { ids });
-    toast(String(data.message || "删好了"), "ok");
+    toast(String(data.message || "已删除"), "ok");
     ui.meme.checked.clear();
     ui.meme.selected = "";
+    closeMemeDrawer();
     await loadMemes();
   } catch (error) {
     toast(`删除失败：${error.message || error}`, "warn");
   }
 }
 
-/** 导入压缩包（同名冲突默认改名，另一台机器导出的包可直接吃）。 */
+/** 通过 bridge.upload() 原生二进制直传 .zip 压缩包并流式导入（最大 128 MB）。 */
 async function memeImportPack(file) {
   if (!file) return;
-  // 几十 MB 的包过一遍 base64 页面桥并不可靠（用户 m07774：导出那么干就失败过）：
-  // 超过 1.5MB 就让他把包放进 data/exports/，从下拉框里导。
-  if (Number(file.size || 0) > 1.5 * 1024 * 1024) {
-    toast("这个包太大，页面传不过去：把它放进插件数据目录的 exports/ 里，再用「导入压缩包」里的下拉框导入", "warn");
+  if (Number(file.size || 0) > 128 * 1024 * 1024) {
+    toast("压缩包超过 128 MB 上限，请放入插件数据目录 exports/ 后从下拉框导入", "warn");
     return;
   }
+  const note = $("meme-pack-note");
+  if (note) note.textContent = `正在上传并导入：${file.name}…`;
+  memeProgress(`正在上传并导入压缩包：${file.name}…`, 35, 100);
   try {
-    const dataUrl = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result || ""));
-      reader.onerror = () => reject(reader.error || new Error("读不出文件"));
-      reader.readAsDataURL(file);
-    });
-    const data = await apiPost("meme/import-pack", {
-      data: dataUrl,
-      on_conflict: "rename",
-    });
+    const query = ["on_conflict=rename"];
+    if (ui.token) query.push(`token=${encodeURIComponent(ui.token)}`);
+    const endpoint = `meme/import-pack/upload?${query.join("&")}`;
+    const data = await bridge.upload(endpoint, file);
     if (!data) {
-      toast("后端没有响应这条导入接口：插件可能还没重载，重启 AstrBot 再试", "warn");
+      toast("后端未响应上传导入接口，请确认插件已重启加载最新路由", "warn");
       return;
     }
     if (!data.ok) {
-      toast(String(data.reason || "这个压缩包用不了"), "warn");
+      toast(String(data.reason || "压缩包导入失败"), "warn");
       return;
     }
-    toast(String(data.message || "导入完成"), "ok");
+    toast(String(data.note || data.message || "导入完成"), "ok");
     await loadMemes();
   } catch (error) {
     toast(`导入失败：${error.message || error}`, "warn");
+  } finally {
+    memeProgressHide();
+    if (note) note.textContent = "";
   }
 }
 
-/** 「导入压缩包」：先列 data/exports 里现成的包（大包不过页面桥），也能转去选本机文件。 */
-async function memeTogglePackBar() {
-  const bar = $("meme-pack-bar");
+async function memeRefreshExportPacks() {
   const select = $("meme-pack-select");
   const note = $("meme-pack-note");
-  if (!bar || !select) return;
-  if (!bar.classList.contains("hidden")) {
-    bar.classList.add("hidden");
-    return;
-  }
-  if (note) note.textContent = "正在看导出目录…";
+  if (!select) return false;
+  if (note) note.textContent = "正在读取导出目录…";
   try {
     const data = await apiGet("meme/export/packs");
     if (!data) {
       if (note) note.textContent = "";
-      toast("后端没有响应导出目录列表：插件可能还没重载，重启 AstrBot 再试", "warn");
-      return;
+      toast("后端未响应导出目录列表接口", "warn");
+      return false;
     }
     const packs = data.packs || [];
     select.innerHTML = "";
     if (!packs.length) {
-      select.appendChild(el("option", "", "（导出目录里还没有压缩包）"));
+      const emptyOpt = el("option", "", "（导出目录暂无压缩包）");
+      emptyOpt.value = "";
+      select.appendChild(emptyOpt);
       select.value = "";
-      if (note) note.textContent = `把压缩包放进 data/${(data && data.relative) || "exports"}/，刷新这里就能选`;
+      if (note) note.textContent = `可将大包放入 data/${(data && data.relative) || "exports"}/ 后刷新选择`;
     } else {
       packs.forEach((pack) => {
         const size = Number(pack.size || 0);
@@ -783,39 +843,54 @@ async function memeTogglePackBar() {
         node.value = pack.name;
         select.appendChild(node);
       });
-      if (note) note.textContent = `共 ${packs.length} 个，按时间新的在前`;
+      if (note) note.textContent = `导出目录共 ${packs.length} 个压缩包`;
     }
-    bar.classList.remove("hidden");
+    return true;
   } catch (error) {
     if (note) note.textContent = "";
-    toast(`读不出导出目录：${error.message || error}`, "warn");
+    toast(`读取导出目录失败：${error.message || error}`, "warn");
+    return false;
   }
 }
 
-/** 从 data/exports 里导一个包：只传文件名，字节由服务端自己读。 */
+/** 切换「导入与导出」统一折叠面板。 */
+async function memeToggleIoPanel() {
+  const panel = $("meme-io-panel");
+  if (!panel) return;
+  const willOpen = panel.classList.contains("hidden");
+  panel.classList.toggle("hidden", !willOpen);
+  if ($("meme-io-toggle")) {
+    $("meme-io-toggle").classList.toggle("on", willOpen);
+  }
+  if (willOpen) {
+    await memeRefreshExportPacks();
+  }
+}
+
+/** 从 data/exports 里直接流式导一个包（服务端读盘，不经过页面桥）。 */
 async function memeImportPackFromDir() {
   const select = $("meme-pack-select");
   const note = $("meme-pack-note");
   const name = select ? String(select.value || "") : "";
   if (!name) {
-    toast("先选一个压缩包", "warn");
+    toast("请先选择一个导出目录中的压缩包", "warn");
     return;
   }
-  if (note) note.textContent = "导入中…";
+  if (note) note.textContent = "正在流式导入…";
   try {
     const data = await apiPost("meme/import-pack/file", { name, on_conflict: "rename" });
     if (!data) {
       if (note) note.textContent = "";
-      toast("后端没有响应这条导入接口：插件可能还没重载，重启 AstrBot 再试", "warn");
+      toast("后端未响应目录包导入接口", "warn");
       return;
     }
     if (!data.ok) {
       if (note) note.textContent = "";
-      toast(String(data.reason || "这个压缩包用不了"), "warn");
+      toast(String(data.reason || "压缩包导入失败"), "warn");
       return;
     }
     if (note) note.textContent = "";
-    toast(String(data.message || "导入完成"), "ok");
+    toast(String(data.note || data.message || "导入完成"), "ok");
     await loadMemes();
   } catch (error) {
     if (note) note.textContent = "";
@@ -857,14 +932,12 @@ function renderMemeList() {
       el(
         "p",
         "muted",
-        "还没有收藏。等她在群里决定收下第一张表情，这里就会出现；" +
-          "总开关关着时只会记录，不会在聊天里发图。",
+        "暂无表情包收藏。对话中自动收录或手动上传的图片将展示于此。",
       ),
     );
   } else if (!rows.length) {
-    box.appendChild(el("p", "muted", "按当前筛选条件没有符合条件的收藏。"));
+    box.appendChild(el("p", "muted", "当前筛选条件下无匹配收藏。"));
   }
-  // 只铺前 N 张（用户 m18846）：剩下的靠「加载更多」，别一次把一百多张卡片塞进 DOM
   const shown = Math.max(
     MEME_PAGE_SIZE,
     Math.min(Number(ui.meme.shown) || MEME_PAGE_SIZE, rows.length)
@@ -872,7 +945,7 @@ function renderMemeList() {
   const pageRows = rows.slice(0, shown);
   pageRows.forEach((entry) => {
     const state = String(entry.state || "");
-    const name = entry.name || "还没有起名字";
+    const name = entry.name || "未命名表情";
     const tile = el("div", "meme-tile");
     tile.dataset.entryId = String(entry.entry_id || "");
     tile.classList.toggle("selected", entry.entry_id === ui.meme.selected);
@@ -907,7 +980,7 @@ function renderMemeList() {
       MEME_STATE_LABELS[state] || state || "未知",
       entry.is_animated || entry.asset_is_animated ? "动图" : "",
       memePixelText(entry),
-      used > 0 ? `已用 ${used} 次` : "还没用过",
+      used > 0 ? `已用 ${used} 次` : "未使用",
     ].filter(Boolean);
     overlay.appendChild(el("span", "meme-tile-meta", meta.join(" · ")));
     const meaning = String(entry.meaning || "").trim();
@@ -917,6 +990,13 @@ function renderMemeList() {
     media.appendChild(
       el("span", `meme-tile-state ${state}`, MEME_STATE_LABELS[state] || state || "未知"),
     );
+    const useBadge = el(
+      "span",
+      `meme-tile-uses${used > 0 ? " has-uses" : ""}`,
+      used > 0 ? `已用 ${used} 次` : "0 次",
+    );
+    useBadge.title = `累计使用 ${used} 次`;
+    media.appendChild(useBadge);
     tile.appendChild(media);
 
     const open = () => {
@@ -984,33 +1064,53 @@ function renderMemeDetail() {
   const entry = (ui.meme.detail && ui.meme.detail.entry) || null;
   if (!entry) {
     if (title) title.textContent = "收藏详情";
-    box.appendChild(el("p", "muted", "从左侧选择一条收藏，这里显示它的可用状态与原因。"));
+    box.appendChild(el("p", "muted", "从左侧选择一条收藏，可查看状态、参数与编辑信息。"));
     return;
   }
   if (title) title.textContent = entry.name || memeShortId(entry.entry_id);
   const view = ui.meme.detail;
+  const listRow = (ui.meme.items || []).find((item) => item.entry_id === entry.entry_id);
+  const used =
+    Number(
+      entry.use_count !== undefined
+        ? entry.use_count
+        : view.use_count !== undefined
+          ? view.use_count
+          : (listRow && listRow.use_count) || 0,
+    ) || 0;
   box.appendChild(memeThumbBox(entry));
-  box.appendChild(memeStateChip(entry));
-  if (view.state_reason) box.appendChild(el("p", "muted", view.state_reason));
-  box.appendChild(el("p", "muted", view.file_present ? "底层图片文件在本机。" : "底层图片文件不在本机。"));
+
+  const metaRow = el("div", "meme-detail-meta-row");
+  metaRow.appendChild(memeStateChip(entry));
+  metaRow.appendChild(
+    el("span", "pill", view.file_present ? "文件在本地" : "文件缺失"),
+  );
+  metaRow.appendChild(
+    el("span", `pill${used > 0 ? " on" : ""}`, `使用 ${used} 次`),
+  );
+  const chipText = MEME_STATE_LABELS[entry.state] || entry.state || "";
+  const reasonText = String(view.state_reason || "").trim();
+  if (reasonText && reasonText !== chipText) {
+    metaRow.appendChild(el("span", "muted", reasonText));
+  }
+  box.appendChild(metaRow);
 
   const fields = el("div", "meme-fields");
   fields.appendChild(
-    inputField("名字", entry.name || "", (value) => memePatch(entry, { name: value })),
+    inputField("名称", entry.name || "", (value) => memePatch(entry, { name: value })),
   );
   fields.appendChild(
     textareaField("含义", entry.meaning || "", (value) => memePatch(entry, { meaning: value })),
   );
   fields.appendChild(
-    textareaField("什么时候用", entry.use_when || "", (value) => memePatch(entry, { use_when: value })),
+    textareaField("适用场景", entry.use_when || "", (value) => memePatch(entry, { use_when: value })),
   );
   fields.appendChild(
-    textareaField("什么时候不要用", entry.avoid_when || "", (value) => memePatch(entry, { avoid_when: value })),
+    textareaField("禁用场景", entry.avoid_when || "", (value) => memePatch(entry, { avoid_when: value })),
   );
   fields.appendChild(
     textareaField("备注", entry.personal_note || "", (value) => memePatch(entry, { personal_note: value })),
   );
-  // 范围那一栏已经拆掉：表情包一律通用（用户 m20），没有再让用户填会话的理由
   box.appendChild(fields);
 
   const actions = el("div", "topic-actions");
@@ -1022,28 +1122,25 @@ function renderMemeDetail() {
   disableButton.type = "button";
   if (entry.status === "disabled" || entry.status === "deleted") disableButton.classList.add("hidden");
   disableButton.addEventListener("click", () => memeSetEnabled(entry, false));
-  const forgetButton = el("button", "ghost small", "删掉收藏记录");
-  forgetButton.type = "button";
-  forgetButton.addEventListener("click", () => memeDelete(entry, false));
-  const purgeButton = el("button", "ghost small", "彻底清掉这条记录");
-  purgeButton.type = "button";
-  purgeButton.addEventListener("click", () => memeDelete(entry, true));
+  const deleteButton = el("button", "danger small", "删除");
+  deleteButton.type = "button";
+  deleteButton.addEventListener("click", () => memeDelete(entry));
   actions.appendChild(enableButton);
   actions.appendChild(disableButton);
-  actions.appendChild(forgetButton);
-  actions.appendChild(purgeButton);
+  actions.appendChild(deleteButton);
   box.appendChild(actions);
   box.appendChild(
     el(
       "p",
       "muted",
-      "停用与删除都只改收藏记录，底层图片文件留在资产库里（需要释放空间时用「媒体」一节的清理）。",
+      "停用仅禁止发送并保留文件；删除将移除收藏记录并在后台清理未被引用的图片文件。",
     ),
   );
 
   const facts = el("div", "topic-section");
-  facts.appendChild(el("div", "pane-label", "这条收藏的明细"));
+  facts.appendChild(el("div", "pane-label", "收藏明细"));
   facts.appendChild(memeLine("编号", memeShortId(entry.entry_id)));
+  facts.appendChild(memeLine("使用次数", `${used} 次`));
   facts.appendChild(memeLine("图片身份", entry.media_id || "—"));
   facts.appendChild(memeLine("类型", entry.asset_mime || "—"));
   facts.appendChild(memeLine("大小", entry.asset_size_bytes ? formatBytes(entry.asset_size_bytes) : "—"));
@@ -1102,15 +1199,15 @@ async function memePatch(entry, fields) {
   try {
     const data = await apiPost("meme/edit", body);
     if (!data.ok) {
-      toast(data.reason || "改不动这条收藏");
+      toast(data.reason || "保存失败");
       await loadMemeDetail(entry.entry_id);
       return;
     }
-    toast("已经保存");
+    toast("已保存");
     await loadMemes();
     await loadMemeDetail(entry.entry_id);
   } catch (error) {
-    toast(error.message || "改不动这条收藏");
+    toast(error.message || "保存失败");
   }
 }
 
@@ -1118,25 +1215,22 @@ async function memeSetEnabled(entry, enabled) {
   try {
     const data = await apiPost("meme/toggle", { id: entry.entry_id, enabled });
     if (!data.ok) {
-      toast(data.reason || "改不动这条收藏");
+      toast(data.reason || "操作失败");
       return;
     }
-    toast(enabled ? "已经启用" : "已经停用（聊天里不会再发这一张）");
+    toast(enabled ? "已启用" : "已停用（对话中将不再发送此表情）");
     await loadMemes();
     await loadMemeDetail(entry.entry_id);
   } catch (error) {
-    toast(error.message || "改不动这条收藏");
+    toast(error.message || "操作失败");
   }
 }
 
 async function memeDelete(entry) {
-  // 裸 confirm 在插件的 sandbox iframe 里会被拦掉（没有 allow-modals），
-  // 点了像"没反应"；统一走 confirmDialog。
   const ok = await confirmDialog({
     title: "删除这条收藏？",
     message:
-      `删除 ${memeShortId(entry.entry_id)}：收藏记录、来源与用法记录一起删掉，` +
-      "图片文件也会从本机删掉，不能恢复。「只是不想让她用」请点停用。",
+      `将删除 ${memeShortId(entry.entry_id)} 的收藏记录及来源/用法明细，并在后台清理未被引用的图片文件，删除后无法恢复。若仅需停用请点「停用」。`,
     confirmText: "删除",
     danger: true,
   });
@@ -1147,12 +1241,10 @@ async function memeDelete(entry) {
   try {
     const data = await apiPost("meme/delete", body);
     if (!data.ok) {
-      toast(data.reason || "删不掉这条收藏");
+      toast(data.reason || "删除失败");
       return;
     }
-    toast(data.note || "已经删掉");
-    // 删掉的这条必须同时离开多选集合。留着它，「导出选中（2）」会一直显示 2，
-    // 点下去后端按 id 过滤后一条都不剩——真机就是这么报「图都不在本机了」的。
+    toast(data.note || "已删除");
     if (ui.meme.checked) ui.meme.checked.delete(entry.entry_id);
     ui.meme.selected = "";
     ui.meme.detail = null;
@@ -1160,80 +1252,39 @@ async function memeDelete(entry) {
     await loadMemes();
     renderMemeDetail();
   } catch (error) {
-    toast(error.message || "删不掉这条收藏");
+    toast(error.message || "删除失败");
   }
 }
 
-/** 顶部总开关：读写的是世界配置，跟别的设置一样"保存后生效"。 */
-function memeMasterField() {
-  const box = $("meme-master-field");
-  if (!box) return;
-  box.innerHTML = "";
-  const world = (ui.config && ui.config.world) || {};
-  const meme = world.meme || {};
-  const on = meme.enabled !== false;
-  const field = checkboxField(
-    "打开表情包动作",
-    on,
-    (value) => {
-      if (!ui.config.world) ui.config.world = {};
-      if (!ui.config.world.meme) ui.config.world.meme = {};
-      ui.config.world.meme.enabled = value;
-      ui.settingsTab = "world";  // 表情包那一节在「世界与事件」里
-      markDirty();
-      memeMasterBox();
-      memeSummaryBox();
-    },
-    { hint: "关掉之后聊天里不会出现表情包动作；已收的图与记录都不会被删除。" },
-  );
-  box.appendChild(field);
-  // 这里以前每次渲染都往「收图与评审」里追加一个「自动收图」开关（绑的字段前端
-  // 根本不读），切几次标签就叠出两三个一模一样的开关（用户 2026-10-29 的截图）。
-  // 那个字段与这段追加都删了：收图只有「攒进池子 → 拼图评审 → 通过才收藏」一条路。
-}
-
+/** 同步总开关状态徽标（正式书面状态文案，不显示冗余提示句）。 */
 function memeMasterBox() {
   const badge = $("meme-state-badge");
-  const note = $("meme-master-note");
-  const hint = $("meme-master-hint");
   const world = (ui.config && ui.config.world) || {};
   const meme = world.meme || {};
   const on = meme.enabled !== false;
   const live = ui.meme.enabled;
   if (badge) {
-    badge.textContent = on ? "开着" : "关着";
+    let text = "已启用";
+    if (!on) text = "已禁用";
+    else if (live === false) text = "待保存生效";
+    badge.textContent = text;
     badge.classList.toggle("off", !on);
   }
-  if (note) {
-    if (!on) {
-      note.textContent =
-        "表情包总开关关着，聊天里不会出现表情包动作。这一页照常能看、能改、能清理，" +
-        "已收的图与记录都不会被删除。";
-    } else if (live === false) {
-      note.textContent = "配置里已经打开；保存并生效之后聊天里才会有表情包动作。";
-    } else {
-      note.textContent = ui.meme.reason || "表情包总开关开着，表情包动作可用。";
-    }
-  }
-  if (hint) {
-    hint.textContent = "当前生效状态：" + (live === false ? "关着" : "开着") + "。";
+  if (ui.materialPane === "meme-rules" && $("materials-head-summary")) {
+    $("materials-head-summary").textContent = on ? "表情包规则 · 已启用" : "表情包规则 · 已禁用";
   }
 }
 
-/**
- * 「发图额度」：三档上限直接在这页改（用户口径：能点的就别去手改 world.json）。
- *
- * 这里只放**发图相关**的三档——其余二十来个媒体预算属于"调参"，留在世界配置里；
- * 少一个输入框就少一次误改。写完 markDirty，跟别的设置一样"保存后生效"。
- */
+function memeMasterField() {
+  if ($("meme-rules-bento")) renderMemeRulesPane();
+}
+
 function memeQuotaFields() {
   const box = $("meme-quota-fields");
   if (!box) return;
   box.innerHTML = "";
   const world = (ui.config && ui.config.world) || {};
   const meme = world.meme || {};
-  // 世界配置里**没有**这个键时不能显示 0：那样看起来像"一张都不发"，而实际生效值
-  // 是后端的默认（1/20/100）。所以回退顺序是：配置里的值 → 后端报的生效值 → 内置默认。
   const effective = ((ui.meme.summary || {}).budget) || {};
   const fallback = { max_send_per_reply: 1, send_meme_per_hour: 20, max_send_per_day: 100 };
   const shown = (key) => {
@@ -1248,18 +1299,16 @@ function memeQuotaFields() {
     if (!ui.config.world) ui.config.world = {};
     if (!ui.config.world.meme) ui.config.world.meme = {};
     ui.config.world.meme[key] = value;
-    ui.settingsTab = "world";  // 表情包那一节在「世界与事件」里
     markDirty();
     memeSummaryBox();
   };
   const limits = [
-    ["max_send_per_reply", "一次回复最多发几张", "0 = 这一轮不发；实际上限还会被「一轮最多附几张图」压住。", 0, 3],
-    ["send_meme_per_hour", "每小时最多发几张", "跨会话一起算：一小时内所有群发出的表情加起来不超过它。", 0, 200],
-    ["max_send_per_day", "每天最多发几张", "0 = 不发；跨会话一起算，第二天零点重新计。", 0, 1000],
+    ["max_send_per_reply", "单轮回复发送上限", "0 表示单轮不自动发送表情；同时受媒体附图上限约束。", 0, 3],
+    ["send_meme_per_hour", "每小时发送上限", "全局跨会话累计，每小时发出总数不超过该值。", 0, 200],
+    ["max_send_per_day", "每日发送上限", "0 表示关闭发送；全局跨会话累计，次日零点重置。", 0, 1000],
   ];
   limits.forEach(([key, label, hint, low, high]) => {
     box.appendChild(
-      // 数字输入用 inputField 的 number 形态（编辑器里没有单独的 numberField）
       inputField(
         label,
         String(shown(key)),
@@ -1270,13 +1319,6 @@ function memeQuotaFields() {
   });
 }
 
-/**
- * 发送前缩图：长边 320、动图保真（用户要求“发出去省流量，但动图不能变静态”）。
- *
- * 三个控件都读写 `ui.config.world.meme_send_scale`（后端 `MemeSendScaleConfig`），
- * 走的是和小节里其它控件同一条 `saveAll` 通道，不新增 API。缺键时回退到后端默认，
- * 不能显示成 0——那看起来像"关掉了缩图"。
- */
 function memeScaleFields() {
   const box = $("meme-scale-fields");
   if (!box) return;
@@ -1292,94 +1334,68 @@ function memeScaleFields() {
     if (!ui.config.world) ui.config.world = {};
     if (!ui.config.world.meme_send_scale) ui.config.world.meme_send_scale = {};
     ui.config.world.meme_send_scale[key] = value;
-    ui.settingsTab = "world"; // 表情包那一节在「世界与事件」里
     markDirty();
-    ui.memeScalePending = true; // 保存成功后提示「下一张生效」
+    ui.memeScalePending = true;
   };
   const enabled = !!shown("enabled");
-  box.appendChild(
-    checkboxField(
-      "发表情包前先缩图",
-      enabled,
-      (value) => {
-        write("enabled", !!value);
-        memeScaleFields(); // 关掉时下面两项要一起变灰，立刻重画一次
-      },
+
+  const paramsGrid = el("div", "contact-rule-params");
+  paramsGrid.appendChild(
+    inputField(
+      "缩图长边（像素）",
+      String(Math.round(num(shown("max_side"), fallback.max_side))),
+      (value) => write("max_side", Math.max(240, Math.min(1024, Math.round(num(value, 320))))),
       {
-        hint: "只改发出去的那一份：原图和收藏都不动，管理页里看到的还是原图。",
+        type: "number",
+        min: 240,
+        max: 1024,
+        step: 40,
+        hint: "默认 320 px（与列表缩略图一致）；仅影响出站传输，图库保留原图。",
       },
     ),
   );
-  const gifField = checkboxField(
-    "发出去的表情转成 GIF",
-    !!shown("gif"),
-    (value) => write("gif", !!value),
-    {
-      hint: "QQ 里 GIF 的显示尺寸比同尺寸 PNG 更舒服；本身就是动图的不转（会掉帧）。",
-    },
+  paramsGrid.appendChild(
+    selectField(
+      "动图处理方式",
+      String(shown("animated") || "keep"),
+      [
+        ["keep", "保持动图（逐帧缩放至长边）"],
+        ["first", "转为静态（仅首帧）"],
+        ["skip", "原样发送（跳过缩放）"],
+      ],
+      (value) => write("animated", value),
+      {
+        hint: "超过 120 帧或处理耗时超过 3 秒时将自动回退原图。",
+      },
+    ),
   );
-  box.appendChild(gifField);
-  const gifInput = gifField.querySelector("input");
-  if (gifInput) gifInput.disabled = !enabled;
-  if (!enabled) gifField.classList.add("field-disabled");
-  const maxSideField = inputField(
-    "缩图长边（像素）",
-    String(Math.round(num(shown("max_side"), fallback.max_side))),
-    (value) => write("max_side", Math.max(240, Math.min(1024, Math.round(num(value, 320))))),
-    {
-      type: "number",
-      min: 240,
-      max: 1024,
-      step: 40,
-    },
+  box.appendChild(paramsGrid);
+
+  const subRow = el("div", "contact-rule-subtoggle");
+  const subInfo = el("div", "contact-rule-subtoggle-info");
+  subInfo.appendChild(el("strong", "", "静态图转 GIF 发送"));
+  subInfo.appendChild(
+    el("span", "muted", "以 GIF 格式发出可优化客户端气泡显示比例；原动图保持帧动画不变。"),
   );
-  // 缩图总开关关着时，长边与动图两个控件没有意义：置灰并禁用，避免改了却没效果
-  const maxSideInput = maxSideField.querySelector("input");
-  if (maxSideInput) maxSideInput.disabled = !enabled;
-  if (!enabled) maxSideField.classList.add("field-disabled");
-  box.appendChild(maxSideField);
-  box.appendChild(
-    el("p", "field-note", "320 与管理页卡片缩略图同尺度；改小更省流量，改大更清楚。"),
+  subRow.appendChild(subInfo);
+  subRow.appendChild(
+    uiSwitchControl(!!shown("gif"), (val) => write("gif", !!val), { disabled: !enabled }),
   );
-  const animatedField = selectField(
-    "动图处理方式",
-    String(shown("animated") || "keep"),
-    [
-      ["keep", "保持动图（逐帧缩放到长边 320）"],
-      ["first", "转静态（只发第一帧）"],
-      ["skip", "原样发送（不缩放）"],
-    ],
-    (value) => write("animated", value),
-    {
-      hint: "保持动图是最费 CPU 的一档：超过 120 帧、或算得超过 3 秒，会自动退回原图。",
-    },
-  );
-  const animatedSelect = animatedField.querySelector("select");
-  if (animatedSelect) animatedSelect.disabled = !enabled;
-  if (!enabled) animatedField.classList.add("field-disabled");
-  box.appendChild(animatedField);
-  // 小图时 keep 与 skip 结果完全一样，只有 first 会改内容：常驻说明，别只放在 title 里
+  box.appendChild(subRow);
   box.appendChild(
     el(
       "p",
       "field-note",
-      "长边已不超过 320 时，保持动图与原样发送的结果相同；只有转静态会改变内容。",
+      "原图长边不超过目标像素时，保持动图与原样发送效果一致；仅「转为静态」会抽帧。",
     ),
   );
 }
 
-/** 攒图收藏：她平时把看到过的图按概率攒着，够一批了再拼图评审（用户 2026-10-24）。
- *
- * 八个控件读写 `ui.config.world.meme_collect`（后端 `MemeCollectConfig`），和本节
- * 其它控件走同一条 `saveAll` 通道，不新增 API。缺键回退后端默认，不能显示成 0。
- * `enabled` 关掉 = 整个收图机制关闭（连聊天里的即时 `collect_meme` 也不出现）。
- */
 function memeCollectFields() {
   const box = $("meme-collect-fields");
+  const cleanupBox = $("meme-cleanup-fields");
   if (!box) return;
   box.innerHTML = "";
-  // 「候选保留几天」跟清理按钮同属「清理与存储」组，单独挂到那个容器
-  const cleanupBox = $("meme-cleanup-fields");
   if (cleanupBox) cleanupBox.innerHTML = "";
   const world = (ui.config && ui.config.world) || {};
   const section = world.meme_collect || {};
@@ -1401,140 +1417,188 @@ function memeCollectFields() {
     if (!ui.config.world) ui.config.world = {};
     if (!ui.config.world.meme_collect) ui.config.world.meme_collect = {};
     ui.config.world.meme_collect[key] = value;
-    ui.settingsTab = "world";
     markDirty();
   };
-  box.appendChild(
-    checkboxField(
-      "开启攒图收藏（她看到的图攒够一批再问要不要收）",
-      !!shown("enabled"),
-      (value) => write("enabled", !!value),
-      {
-        hint: "关掉后连聊天里的即时收图也一起停；已收藏的表情包照常能发、能搜。",
-      },
-    ),
-  );
-  const numbers = [
-    [
-      "batch_probability",
-      "每张图入池概率",
-      0,
-      1,
-      0.05,
-      "0 = 只在聊天里被明确要求时收（不自动攒）；1 = 看到就攒。",
-      null,
-    ],
-    ["min_batch", "攒够几张才评审", 1, 18, 1, "低于这个数不动，免得为一张图单独调模型。", "round"],
-    ["max_batch", "一次评审最多几张", 1, 18, 1, "超过就截断，分到下一次。", "round"],
-    [
-      "review_interval_hours",
-      "两次评审的间隔（小时）",
-      1,
-      72,
-      1,
-      "两次之间不再打扰她；攒着的图不会过期（见下面的保留天数）。",
-      "round",
-    ],
-    [
-      "max_reviews_per_day",
-      "一天最多评审几次",
-      0,
-      12,
-      1,
-      "0 = 不自动评（仍可手动触发）；跨会话一起算。",
-      "round",
-    ],
-    ["sheet_size", "每张拼图放几格", 1, 9, 1, "默认 3×3=9；两张拼图最多覆盖 18 张。", "round"],
-    [
-      "candidate_ttl_days",
-      "候选保留几天",
-      1,
-      60,
-      1,
-      "攒着一直没轮到的候选到期清掉，不再出现在拼图里。",
-      "round",
-    ],
+
+  const grid = el("div", "contact-rule-params");
+  const collectNumbers = [
+    ["batch_probability", "候选入池概率", 0, 1, 0.05, "0 表示仅明确指令时收录；1 表示全部入池。", null],
+    ["min_batch", "触发评审最少张数", 1, 18, 1, "达到该数量后才启动批量拼图评审。", "round"],
+    ["max_batch", "单批评审最大张数", 1, 18, 1, "超出部分延后至下一轮评审。", "round"],
+    ["review_interval_hours", "评审冷却间隔（小时）", 1, 72, 1, "两次评审之间的最小间隔时长。", "round"],
+    ["max_reviews_per_day", "每日最大评审次数", 0, 12, 1, "0 表示不自动评审（仍可手动触发）。", "round"],
+    ["sheet_size", "单张拼图容量（格）", 1, 9, 1, "默认 3×3（9 格），单批最多生成 2 张拼图。", "round"],
   ];
-  numbers.forEach(([key, label, low, high, step, hint, kind]) => {
+  collectNumbers.forEach(([key, label, low, high, step, hint, kind]) => {
     const scale = key === "batch_probability" ? 100 : 1;
     const current = num(shown(key), fallback[key]);
-    const target = key === "candidate_ttl_days" && cleanupBox ? cleanupBox : box;
-    target.appendChild(
+    grid.appendChild(
       inputField(
         label,
         String(kind === "round" ? Math.round(current) : Math.round(current * scale) / scale),
         (value) => {
           const raw = num(value, fallback[key]);
-          const next =
-            kind === "round" ? Math.round(raw) : Math.round(raw * scale) / scale;
+          const next = kind === "round" ? Math.round(raw) : Math.round(raw * scale) / scale;
           write(key, Math.max(low, Math.min(high, next)));
         },
-        {
-          type: "number",
-          min: low,
-          max: high,
-          step,
-          hint,
-        },
+        { type: "number", min: low, max: high, step, hint },
       ),
     );
   });
+  box.appendChild(grid);
+
+  if (cleanupBox) {
+    const ttlCurrent = num(shown("candidate_ttl_days"), fallback.candidate_ttl_days);
+    cleanupBox.appendChild(
+      inputField(
+        "候选图片保留天数",
+        String(Math.round(ttlCurrent)),
+        (value) => {
+          const raw = Math.round(num(value, fallback.candidate_ttl_days));
+          write("candidate_ttl_days", Math.max(1, Math.min(60, raw)));
+        },
+        {
+          type: "number",
+          min: 1,
+          max: 60,
+          step: 1,
+          hint: "未触发评审的候选图超过该天数后自动清理。",
+        },
+      ),
+    );
+  }
 }
 
-/** 计数、配额与"本轮最多几张"的只读说明。 */
+/** 渲染「表情包规则」Bento 布局：Row 1 通栏配额 + Row 2 双列平衡 + Row 3 通栏维护。 */
+function renderMemeRulesPane() {
+  const host = $("meme-rules-bento");
+  if (!host) return;
+  host.innerHTML = "";
+
+  const world = (ui.config && ui.config.world) || {};
+  if (!world.meme) world.meme = {};
+  if (!world.meme_collect) world.meme_collect = {};
+  if (!world.meme_send_scale) world.meme_send_scale = {};
+
+  const memeEnabled = world.meme.enabled !== false;
+  const collectEnabled = world.meme_collect.enabled !== false;
+  const scaleEnabled = world.meme_send_scale.enabled !== false;
+
+  // Row 1 (全宽)：发送开关与配额
+  const sendCard = buildContactRuleCard({
+    icon: "sparkles",
+    title: "发送开关与配额",
+    desc: "控制对话中表情包发送能力及单轮/每小时/每日配额上限；关闭后已收藏图片与记录均保留。",
+    fullWidth: true,
+    enabled: memeEnabled,
+    onToggle: (val) => {
+      world.meme.enabled = !!val;
+      markDirty();
+      memeMasterBox();
+      memeSummaryBox();
+    },
+  });
+  const sendBadge = el("span", "pane-badge", "");
+  sendBadge.id = "meme-state-badge";
+  const sendTitleRow = sendCard.querySelector(".contact-rule-card-title");
+  if (sendTitleRow) sendTitleRow.appendChild(sendBadge);
+
+  const quotaBox = el("div", "meme-quota-grid");
+  quotaBox.id = "meme-quota-fields";
+  sendCard._body.appendChild(quotaBox);
+  host.appendChild(sendCard);
+
+  // Row 2 左卡：自动收录与拼图评审
+  const collectCard = buildContactRuleCard({
+    icon: "package",
+    title: "自动收录与拼图评审",
+    desc: "设置图片入池概率、拼图评审周期与单批容量，达到条件后自动拼图评审入库。",
+    enabled: collectEnabled,
+    onToggle: (val) => {
+      world.meme_collect.enabled = !!val;
+      markDirty();
+    },
+  });
+  const collectBox = el("div", "");
+  collectBox.id = "meme-collect-fields";
+  collectCard._body.appendChild(collectBox);
+  host.appendChild(collectCard);
+
+  // Row 2 右卡：发送缩放与动图策略
+  const scaleCard = buildContactRuleCard({
+    icon: "sliders",
+    title: "发送缩放与动图策略",
+    desc: "控制出站发送时的缩图尺寸、GIF 转换与动图处理方式，不影响图库原图。",
+    enabled: scaleEnabled,
+    onToggle: (val) => {
+      world.meme_send_scale.enabled = !!val;
+      markDirty();
+      memeScaleFields();
+    },
+  });
+  const scaleBox = el("div", "");
+  scaleBox.id = "meme-scale-fields";
+  scaleCard._body.appendChild(scaleBox);
+  host.appendChild(scaleCard);
+
+  // Row 3 (全宽)：存储维护与展示记录清理
+  const cleanCard = buildContactRuleCard({
+    icon: "history",
+    title: "存储维护与展示记录清理",
+    desc: "设置候选保留周期并清理过期展示记录与无引用资产元数据（不删除本地图片文件）。",
+    fullWidth: true,
+  });
+  const cleanRow = el("div", "meme-cleanup-row");
+  const cleanFields = el("div", "meme-cleanup-field-wrap");
+  cleanFields.id = "meme-cleanup-fields";
+  const summaryBox = el("div", "meme-summary-inline");
+  summaryBox.id = "meme-summary";
+  const cleanBtn = el("button", "ghost small meme-cleanup-button", "清理过期展示记录");
+  cleanBtn.id = "meme-cleanup";
+  cleanBtn.type = "button";
+  cleanBtn.addEventListener("click", () => memeCleanup());
+
+  cleanRow.appendChild(cleanFields);
+  cleanRow.appendChild(summaryBox);
+  cleanRow.appendChild(cleanBtn);
+  cleanCard._body.appendChild(cleanRow);
+  host.appendChild(cleanCard);
+
+  memeMasterBox();
+  memeQuotaFields();
+  memeCollectFields();
+  memeScaleFields();
+  memeSummaryBox();
+}
+
+/** 内联收藏总览胶囊（替代嵌套卡片与冗余长段说明）。 */
 function memeSummaryBox() {
   const box = $("meme-summary");
   if (!box) return;
   box.innerHTML = "";
   const summary = ui.meme.summary;
-  if (!summary) return;
+  if (!summary) {
+    box.appendChild(el("span", "muted", "统计数据将在加载表情库后更新。"));
+    return;
+  }
   const counts = summary.counts || {};
-  // 用前端自己那份短文案：后端那份带「（底层文件还在）」这种长尾，而且还有已经取消的
-  // 「范围不可用」那一态（用户 m20 去掉会话限制）
-  const labels = MEME_STATE_LABELS;
-  const card = el("div", "card");
-  card.appendChild(el("h2", "", "收藏总览"));
-  const line = el("p", "muted");
-  line.textContent = Object.keys(labels)
-    .map((key) => `${labels[key]} ${num(counts[key], 0)}`)
-    .join("　");
-  card.appendChild(line);
+  const enabledCount = num(counts.enabled, 0);
+  const disabledCount = num(counts.disabled, 0);
+  const usedBytes = formatBytes(num(summary.used_bytes, 0));
   const quota = num(summary.quota_bytes, 0);
-  card.appendChild(
-    el(
-      "p",
-      "muted",
-      quota
-        ? `收藏占用约 ${formatBytes(num(summary.used_bytes, 0))}，上限 ${formatBytes(quota)}。`
-        : `收藏占用约 ${formatBytes(num(summary.used_bytes, 0))}。`,
-    ),
-  );
-  const budget = summary.budget || {};
-  card.appendChild(
-    el(
-      "p",
-      "muted",
-      "单轮上限：表情包补附 " +
-        `${num(budget.meme_image_max, 0)} 张、候选预览 ${num(
-          budget.max_candidate_images_per_prompt,
-          0,
-        )} 张、实际发出 ${num(budget.max_send_per_reply, 0)} 张；` +
-        `每小时最多发出 ${num(budget.send_meme_per_hour, 0)} 张，` +
-        `单次请求最多带 ${num(budget.max_prompt_images, 0)} 张图。`,
-    ),
-  );
   const exposures = summary.exposures || {};
-  card.appendChild(
+
+  box.appendChild(el("span", "pill", `可用 ${enabledCount} · 禁用 ${disabledCount}`));
+  box.appendChild(
+    el("span", "pill", quota ? `占用 ${usedBytes} / ${formatBytes(quota)}` : `占用 ${usedBytes}`),
+  );
+  box.appendChild(
     el(
-      "p",
-      "muted",
-      "展示记录：" +
-        `待补 ${num(exposures.pending, 0)}、认领中 ${num(exposures.claimed, 0)}、` +
-        `已展示 ${num(exposures.delivered, 0)}、失败 ${num(exposures.failed, 0)}；` +
-        `保留 ${num(budget.exposure_keep_days, 30)} 天（只有"已展示"会封住那次出现）。`,
+      "span",
+      "pill",
+      `展示记录：已展示 ${num(exposures.delivered, 0)} · 待补 ${num(exposures.pending, 0)} · 失败 ${num(exposures.failed, 0)}`,
     ),
   );
-  box.appendChild(card);
 }
 
 async function memeCleanup() {
@@ -1574,7 +1638,7 @@ function memeReadFile(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error("读不到这个文件"));
+    reader.onerror = () => reject(new Error("读取文件失败"));
     reader.readAsDataURL(file);
   });
 }
@@ -1604,11 +1668,11 @@ async function memeUploadFile(file) {
     };
     const result = await apiPost("meme/upload", body);
     if (!result || result.ok === false) {
-      return { ok: false, reason: (result && result.reason) || "传不上去" };
+      return { ok: false, reason: (result && result.reason) || "上传失败" };
     }
     return { ok: true, id: String(result.id || ""), created: result.created !== false };
   } catch (error) {
-    return { ok: false, reason: error && error.message ? error.message : "传不上去" };
+    return { ok: false, reason: error && error.message ? error.message : "上传失败" };
   }
 }
 
@@ -1664,69 +1728,7 @@ async function memeUploadFiles(files) {
   }
 }
 
-/** 「查一遍本机文件」：把列表里那些图各取一次，取不到的就标成文件缺失。 */
-async function memeScanFiles() {
-  const rows = ui.meme.items || [];
-  const keys = [];
-  rows.forEach((entry) => {
-    const mediaId = memeMediaOf(entry);
-    if (mediaId && keys.indexOf(mediaId) < 0) keys.push(mediaId);
-  });
-  if (!keys.length) {
-    toast("还没有可以检查的图片");
-    return;
-  }
-  for (const key of keys) {
-    if (Object.prototype.hasOwnProperty.call(ui.meme.previews, key)) continue;
-    await memePreview(key);
-  }
-  renderMemeList();
-  toast(`已检查 ${keys.length} 张图片`);
-}
-
-/**
- * 「补齐图片信息」（M5）：把已收图的宽高与帧数补上。
- *
- * 两步走：先预览（一个字节都不写），确认之后再点一次才落盘——避免用户手一抖就把
- * 几百张图重读一遍。探不出来的（坏图/超大/没装 Pillow）如实报数，不编尺寸。
- */
-async function memeBackfillFacts() {
-  try {
-    const dry = await apiPost("meme/backfill", {});
-    if (!dry.ok) {
-      toast(dry.reason || "补齐失败");
-      return;
-    }
-    const plan = `${num(dry.scanned, 0)} 张待看：可补 ${num(dry.filled, 0) + num(dry.created, 0)} 张` +
-      `、已经有了 ${num(dry.unchanged, 0) + num(dry.skipped, 0)} 张` +
-      (num(dry.failed, 0) ? `、${num(dry.failed, 0)} 张读不出来` : "");
-    if (!num(dry.filled, 0) && !num(dry.created, 0)) {
-      toast(`没有要补的：${plan}`);
-      return;
-    }
-    if (
-      !(await confirmDialog({
-        title: "现在补齐图片信息？",
-        message: `${plan}。写完就存进本机清单，随时能再点一次（只会补空的）。`,
-        confirmText: "补齐",
-      }))
-    ) {
-      return;
-    }
-    const done = await apiPost("meme/backfill", { confirm: true });
-    if (!done.ok) {
-      toast(done.reason || "补齐失败");
-      return;
-    }
-    toast(`已补 ${num(done.filled, 0) + num(done.created, 0)} 张` +
-      (num(done.failed, 0) ? `，${num(done.failed, 0)} 张读不出来` : ""));
-    await loadMemes();
-  } catch (error) {
-    toast(error.message || "补齐失败");
-  }
-}
-
-/** 宽高与帧数的一句话（没有就不显示，不硬编"未知"）。 */
+/** 宽高与帧数的一句话（没有就不显示，不硬编“未知”）。 */
 function memePixelText(entry) {
   const width = num(entry && entry.asset_width, 0);
   const height = num(entry && entry.asset_height, 0);
@@ -1737,29 +1739,22 @@ function memePixelText(entry) {
   return parts.join(" · ");
 }
 
-/**
- * 「给没描述的补一句」（S7）：上传只写了文件名，而她检索靠 `meaning` 这几个字段。
- *
- * 两步走：先要一份清单（不调模型），确认之后才真看。数量多时不再一次 12 张地挤
- * （用户 m18541）：后端起一个后台任务并发看图，页面只轮询进度，随时能停。
- */
+/** AI 补全描述：后台并发为无描述（或勾选重写的）图片补齐含义与使用场景。 */
 async function memeDescribeMissing() {
-  // 正在跑：这一次点击就是「停」。
   if (ui.meme.describeTimer) {
     try {
       const stopped = await apiPost("meme/describe", { stop: true });
       const job = (stopped && stopped.job) || {};
       const note = $("meme-note");
       if (note) {
-        note.textContent = `正在停…（已完成 ${num(job.done, 0)}/${num(job.total, 0)}）`;
+        note.textContent = `正在停止…（已完成 ${num(job.done, 0)}/${num(job.total, 0)}）`;
       }
     } catch (error) {
-      toast(error.message || "停不下来");
+      toast(error.message || "停止失败");
     }
     return;
   }
   try {
-    // 刷新过页面也能接上正在跑的那一轮（后端只允许一个任务）。
     const current = await apiPost("meme/describe", { status: true });
     const running = (current && current.job) || {};
     if (
@@ -1770,39 +1765,44 @@ async function memeDescribeMissing() {
       memeDescribePoll();
       return;
     }
-    // 勾了几张就只重写这几张（哪怕它们已经有描述）；没勾就从"没写含义的"里挑。
-    const checked = Array.from(ui.meme.checked || []);
+    const checked = memeCheckedIds();
     const body = checked.length ? { ids: checked, force: true } : {};
     const dry = await apiPost("meme/describe", body);
     if (!dry.ok) {
-      toast(dry.reason || "读不出要补的");
+      toast(dry.reason || "获取待补全列表失败");
       return;
     }
-    // 后端会带"扫了多少条 / 其中多少条含义是空的"（用户 m18371 要能核对）。
     const total = num(dry.blank, 0) || num(dry.total, 0);
     if (!total) {
-      toast(dry.reason || "都有描述了");
+      toast(dry.reason || "所有图片均已包含描述");
       return;
     }
     const scanned = num(dry.scanned, 0);
     const workers = Math.max(1, Math.min(4, Math.ceil(total / 8)));
     const minutes = Math.max(1, Math.round((total * 6) / (workers * 60)));
+    const isReadableMemeName = (raw) => {
+      const text = String(raw || "").trim();
+      if (!text) return false;
+      if (/^[0-9a-f]{16,}$/i.test(text)) return false;
+      if (/^meme_\d+$/i.test(text)) return false;
+      if (/^[a-z0-9_-]{24,}$/i.test(text) && !/[\u4e00-\u9fff\s]/.test(text)) return false;
+      return true;
+    };
     const names = (dry.targets || [])
-      .map((item) => String(item.name || item.id || ""))
-      .filter(Boolean)
-      .slice(0, 5)
+      .map((item) => String(item.name || "").trim())
+      .filter(isReadableMemeName)
+      .slice(0, 4)
       .join("、");
     if (
       !(await confirmDialog({
-        title: checked.length ? "重写这些的描述？" : "把这些的描述补上？",
+        title: checked.length ? "重写所选图片描述？" : "AI 补全缺失描述？",
         message:
-          (checked.length ? `选中的 ${total} 张` : `有 ${total} 张还没写含义或用法`) +
-          (scanned ? `（这一页共 ${scanned} 条）` : "") +
-          `。每张会写「含义 / 什么时候用 / 什么时候不用」三栏。` +
-          `开始后会并发 ${workers} 个请求在后台一张张看，估计 ${minutes} 分钟，` +
-          "期间可以再点这个按钮停下。" +
-          (names ? `先从：${names} 这几张开始。` : ""),
-        confirmText: "开始补",
+          (checked.length ? `已选中 ${total} 张` : `共检测到 ${total} 张缺失含义或适用场景`) +
+          (scanned ? `（已扫描 ${scanned} 条）` : "") +
+          `。将自动补全「含义 / 适用场景 / 禁用场景」。` +
+          `并发 ${workers} 路后台处理，预计约 ${minutes} 分钟，可随时再次点击按钮中止` +
+          (names ? `（含：${names}）。` : "。"),
+        confirmText: "开始处理",
       }))
     ) {
       return;
@@ -1814,34 +1814,33 @@ async function memeDescribeMissing() {
       workers,
     });
     if (!started.ok) {
-      toast(started.reason || "起不来批量任务");
+      toast(started.reason || "启动批量补全任务失败");
       return;
     }
     const job = started.job || {};
     if (!job.id) {
-      toast("后端没有交出任务编号");
+      toast("后端未返回任务编号");
       return;
     }
     ui.meme.describeJob = job;
     memeDescribePoll();
   } catch (error) {
-    toast(error.message || "补描述失败");
+    toast(error.message || "补全描述失败");
   }
 }
 
-/** 轮询批量任务的进度；跑完（或出错）就停表，并把结果说清楚。 */
+/** 轮询批量补全任务进度。 */
 function memeDescribePoll() {
   const note = $("meme-note");
   const button = $("meme-describe");
   const paint = (job) => {
-    if (button) button.textContent = job && job.total ? "停止补描述" : "给没描述的补一句";
+    if (button) button.textContent = job && job.total ? "停止补全" : "AI 补全描述";
     if (!job || !job.total) return;
-    const where = job.status === "cancelling" ? "正在停" : "补描述中";
+    const where = job.status === "cancelling" ? "正在停止" : "补全中";
     const line =
-      `${where} ${num(job.done, 0)}/${num(job.total, 0)}，写好 ${num(job.updated, 0)} 张` +
-      (num(job.failed, 0) ? `，${num(job.failed, 0)} 张没成` : "");
+      `${where} ${num(job.done, 0)}/${num(job.total, 0)}，完成 ${num(job.updated, 0)} 张` +
+      (num(job.failed, 0) ? `，失败 ${num(job.failed, 0)} 张` : "");
     if (note) note.textContent = line;
-    // 同一条进度条（用户 m18755）：补描述也走它
     memeProgress(line, num(job.done, 0), num(job.total, 0));
   };
   paint(ui.meme.describeJob);
@@ -1856,10 +1855,10 @@ function memeDescribePoll() {
       if (status === "running" || status === "cancelling") return;
       window.clearInterval(ui.meme.describeTimer);
       ui.meme.describeTimer = 0;
-      if (button) button.textContent = "给没描述的补一句";
+      if (button) memeSyncCheckedButtons();
       if (note) note.textContent = "";
       if (status === "error") {
-        memeProgress(`补描述出错了：${job.error || "未知原因"}`, num(job.done, 0), num(job.total, 0), {
+        memeProgress(`补全出错：${job.error || "未知原因"}`, num(job.done, 0), num(job.total, 0), {
           error: true,
         });
       } else {
@@ -1867,13 +1866,13 @@ function memeDescribePoll() {
       }
       const failed = num(job.failed, 0);
       if (status === "error") {
-        toast(job.error || "批量补描述出错了");
+        toast(job.error || "批量补全出错");
       } else {
         toast(
-          `${status === "cancelled" ? "停下了" : "补完了"}：写好 ${num(job.updated, 0)} 张` +
-            (failed ? `，${failed} 张没成` : "") +
+          `${status === "cancelled" ? "已中止" : "补全完成"}：成功 ${num(job.updated, 0)} 张` +
+            (failed ? `，失败 ${failed} 张` : "") +
             (failed && (job.failures || []).length
-              ? `（例如 ${(job.failures || [])
+              ? `（${(job.failures || [])
                   .slice(0, 2)
                   .map((item) => String(item.reason || ""))
                   .filter(Boolean)
@@ -1883,14 +1882,13 @@ function memeDescribePoll() {
       }
       await loadMemes();
     } catch (error) {
-      // 一两次网络抖动不该把整轮停掉：等下一拍；连续失败由用户点停。
-      if (note) note.textContent = `查进度失败：${error.message || error}`;
+      if (note) note.textContent = `查询进度失败：${error.message || error}`;
     }
   };
   ui.meme.describeTimer = window.setInterval(tick, 1500);
 }
 
-/** 表情包页的进度条（用户 m18755）：导入与补描述共用同一条。 */
+/** 表情包页统一进度条（导入与 AI 补全共用）。 */
 function memeProgress(label, done, total, options) {
   const box = $("meme-progress");
   const text = $("meme-progress-text");
@@ -1918,43 +1916,55 @@ function memeProgressHide() {
   if (fill) fill.style.width = "0";
 }
 
-/** 「从文件夹导入」的后台任务（用户 m18755）：起任务 → 轮询进度 → 报数。 */
+/** 从文件夹导入后台任务轮询：实际拉取后端最新进度并妥善清理定时器。 */
 async function memeImportPoll() {
+  if (ui.meme.importPolling) return;
+  ui.meme.importPolling = true;
   const button = $("meme-import-go");
   const note = $("meme-import-note");
-  const job = ui.meme.importJob || {};
-  const status = String(job.status || "");
-  const total = num(job.total, 0);
-  const done = num(job.done, 0);
-  memeProgress(
-    status === "cancelling"
-      ? `正在停…（${done}/${total}）`
-      : `导入中 ${done}/${total}（新增 ${num(job.created, 0)} 张）`,
-    done,
-    total
-  );
-  if (button) button.textContent = total ? "停止导入" : "开始导入";
-  if (["running", "cancelling"].includes(status)) return;
-  ui.meme.importTimer = 0;
-  ui.meme.importJob = null;
-  if (button) button.textContent = "开始导入";
-  const bits = [];
-  if (num(job.created, 0) > 0) bits.push(`收下 ${num(job.created, 0)} 张`);
-  if (num(job.existed, 0) > 0) bits.push(`${num(job.existed, 0)} 张以前就有`);
-  if (num(job.failed, 0) > 0) bits.push(`${num(job.failed, 0)} 张没成`);
-  if (job.total > job.done) bits.push(`只跑了 ${done}/${total}，剩下的是你停掉的`);
-  const reasons = (job.reasons || []).slice(0, 3);
-  if (status === "error") {
-    memeProgress(`导到一半出错了：${job.error || "未知原因"}`, done, total, {
-      error: true,
-    });
-    toast(job.error || "导入失败");
-  } else {
-    memeProgressHide();
-    toast(bits.length ? bits.join("，") : "没有可导入的图片");
+  try {
+    const res = await apiPost("meme/import", { status: true });
+    const job = (res && res.job) || ui.meme.importJob || {};
+    ui.meme.importJob = job;
+    const status = String(job.status || "");
+    const total = num(job.total, 0);
+    const done = num(job.done, 0);
+    memeProgress(
+      status === "cancelling"
+        ? `正在停止…（${done}/${total}）`
+        : `导入中 ${done}/${total}（新增 ${num(job.created, 0)} 张）`,
+      done,
+      total,
+    );
+    if (button) button.textContent = ["running", "cancelling"].includes(status) ? "停止导入" : "开始导入";
+    if (["running", "cancelling"].includes(status)) return;
+
+    if (ui.meme.importTimer) window.clearInterval(ui.meme.importTimer);
+    ui.meme.importTimer = 0;
+    ui.meme.importJob = null;
+    if (button) button.textContent = "开始导入";
+    const bits = [];
+    if (num(job.created, 0) > 0) bits.push(`新增 ${num(job.created, 0)} 张`);
+    if (num(job.existed, 0) > 0) bits.push(`${num(job.existed, 0)} 张已存在`);
+    if (num(job.failed, 0) > 0) bits.push(`${num(job.failed, 0)} 张失败`);
+    if (total > done) bits.push(`已运行 ${done}/${total}（已中止）`);
+    const reasons = (job.reasons || []).slice(0, 3);
+    if (status === "error") {
+      memeProgress(`导入出错：${job.error || "未知原因"}`, done, total, {
+        error: true,
+      });
+      toast(job.error || "导入失败");
+    } else {
+      memeProgressHide();
+      toast(bits.length ? bits.join("，") : "目录内没有可导入的图片");
+    }
+    if (note) note.textContent = reasons.length ? reasons.join("；") : "";
+    await loadMemes();
+  } catch (error) {
+    if (note) note.textContent = `查询导入进度失败：${error.message || error}`;
+  } finally {
+    ui.meme.importPolling = false;
   }
-  if (note) note.textContent = reasons.length ? reasons.join("；") : "";
-  await loadMemes();
 }
 
 async function memeImportFolder() {
@@ -1962,17 +1972,17 @@ async function memeImportFolder() {
   if (ui.meme.importTimer) {
     const stopped = await apiPost("meme/import", { stop: true });
     if (stopped && stopped.job) ui.meme.importJob = stopped.job;
-    if (button) button.textContent = "正在停…";
+    if (button) button.textContent = "正在停止…";
     return false;
   }
   const path = String(($("meme-import-path") || {}).value || "").trim();
   if (!path) {
-    toast("先写一个目录（服务器上存图的那个文件夹）");
+    toast("请填写运行 AstrBot 主机上的图片目录路径");
     return false;
   }
   const recursive = ($("meme-import-recursive") || {}).checked !== false;
   const note = $("meme-import-note");
-  if (note) note.textContent = "正在扫描…";
+  if (note) note.textContent = "正在扫描目录…";
   try {
     const started = await apiPost("meme/import", { path, recursive, all: true });
     if (!started || !started.ok) {
@@ -1982,7 +1992,7 @@ async function memeImportFolder() {
     }
     const job = started.job || {};
     if (!job.id) {
-      toast("后端没有交出任务编号");
+      toast("后端未返回导入任务编号");
       if (note) note.textContent = "";
       return false;
     }
@@ -1990,12 +2000,14 @@ async function memeImportFolder() {
     ui.meme.importJob = job;
     if (num(job.total, 0) > num(started.picked, 0)) {
       toast(
-        `这个文件夹里共 ${num(job.total, 0)} 张，这次先导 ${num(started.picked, 0)} 张（再点一次接着导）`
+        `目录共 ${num(job.total, 0)} 张，本批先导入 ${num(started.picked, 0)} 张（完成后可再次点击续传）`
       );
     }
     memeProgress(`导入中 0/${num(job.total, 0)}`, 0, num(job.total, 0));
     if (Number(ui.meme.importTimer || 0) === 0) {
-      ui.meme.importTimer = window.setInterval(memeImportPoll, 1000);
+      ui.meme.importTimer = window.setInterval(() => {
+        void memeImportPoll();
+      }, 1000);
     }
     return true;
   } catch (error) {
@@ -2020,21 +2032,12 @@ function bindMemes() {
   if ($("meme-refresh")) {
     $("meme-refresh").addEventListener("click", () => loadMemes());
   }
-  if ($("meme-scan")) {
-    $("meme-scan").addEventListener("click", () => memeScanFiles());
-  }
-  if ($("meme-facts")) {
-    $("meme-facts").addEventListener("click", () => memeBackfillFacts());
-  }
   if ($("meme-describe")) {
     $("meme-describe").addEventListener("click", () => memeDescribeMissing());
   }
-  if ($("meme-import")) {
-    $("meme-import").addEventListener("click", () => {
-      const bar = $("meme-import-bar");
-      if (bar) bar.classList.toggle("hidden");
-      const input = $("meme-import-path");
-      if (bar && !bar.classList.contains("hidden") && input) input.focus();
+  if ($("meme-io-toggle")) {
+    $("meme-io-toggle").addEventListener("click", () => {
+      void memeToggleIoPanel();
     });
   }
   if ($("meme-select-all")) {
@@ -2047,15 +2050,10 @@ function bindMemes() {
     $("meme-delete-checked").addEventListener("click", () => memeDeleteChecked());
   }
   if ($("meme-export-checked")) {
-    // 发出去的 ids 与按钮上的 N 同一来源（交集），不可能"显示 2 却导不出"
     $("meme-export-checked").addEventListener("click", () => memeExport(memeCheckedIds()));
   }
   if ($("meme-export-all")) {
-    // null 才是"全部"；空数组现在表示"勾选里一条都不剩"，不会再误当成全部
     $("meme-export-all").addEventListener("click", () => memeExport(null));
-  }
-  if ($("meme-import-pack")) {
-    $("meme-import-pack").addEventListener("click", () => memeTogglePackBar());
   }
   if ($("meme-pack-go")) {
     $("meme-pack-go").addEventListener("click", () => memeImportPackFromDir());
@@ -2093,16 +2091,14 @@ function bindMemes() {
   if ($("meme-filter-state")) {
     $("meme-filter-state").addEventListener("change", () => {
       ui.meme.state = $("meme-filter-state").value;
-      // 换了筛选条件就从第一页重新铺（用户 m18846）
       ui.meme.shown = MEME_PAGE_SIZE;
-      renderMemeList();
-      memeLoadThumbnails();
+      void loadMemes();
     });
   }
   if ($("meme-sort")) {
     $("meme-sort").addEventListener("change", () => {
       ui.meme.order = $("meme-sort").value === "used" ? "used" : "collected";
-      // 排序变了要重排：从库里重新取第一页（本地顺序已经不对了）
+      ui.meme.shown = MEME_PAGE_SIZE;
       void loadMemes();
     });
   }
@@ -2112,6 +2108,7 @@ function bindMemes() {
       if ($("meme-sort-dir")) {
         $("meme-sort-dir").textContent = ui.meme.desc ? "倒序 ↓" : "正序 ↑";
       }
+      ui.meme.shown = MEME_PAGE_SIZE;
       void loadMemes();
     });
   }
@@ -2123,11 +2120,8 @@ function bindMemes() {
       memeLoadThumbnails();
     });
   }
-  memeMasterField();
-  memeQuotaFields();
-  memeScaleFields();
-  memeCollectFields();
-  memeMasterBox();
+  renderMemeRulesPane();
+  renderMemeKpi();
   renderMemeList();
   renderMemeDetail();
 }

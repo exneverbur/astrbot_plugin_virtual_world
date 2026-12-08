@@ -319,6 +319,11 @@ function renderEverything() {
   renderMemoryFilters();
   renderSettings();
   renderToolWarnings();
+  if (typeof renderTopicRulesPane === "function") renderTopicRulesPane();
+  if (typeof syncLockscreenConfigFromWorld === "function") syncLockscreenConfigFromWorld();
+  if (typeof applyDashboardTheme === "function" && typeof readDashboardTheme === "function") {
+    applyDashboardTheme(readDashboardTheme(), false);
+  }
   refreshStatus();
   loadTools();
   loadOverview();
@@ -340,6 +345,7 @@ function bindTabs() {
  * 只改坐标、不改缩放，所以拖拽的手感不变；也只在点按钮时跑一次，不会在拖动过程中抖。
  */
 function fitMapToCanvas() {
+  if (typeof fitMapViewport === "function") return fitMapViewport();
   const canvas = $("canvas");
   if (!canvas) return;
   const level = ui.mapLevel === "zone" ? "zone" : "world";
@@ -421,94 +427,158 @@ function showTab(name, button) {
   if (name === "materials") showMaterialPane(ui.materialPane || "topics");
   else if (typeof closeMemeDrawer === "function") closeMemeDrawer();
   if (name === "contacts") loadContacts();
-  if (name === "memories") loadMemories();
-  if (name === "logs") loadLogs();
+  if (name === "memories") {
+    if (typeof showMemoryPane === "function") showMemoryPane(ui.memoryPane || "list", true);
+    else loadMemories();
+  }
+  if (name === "logs") {
+    if (typeof showLogPane === "function") showLogPane(ui.logPane || "timeline");
+    loadLogs();
+  }
   // 临时会话（用户 m00001）：进会话页先取一次，切到那一栏再取一次
   if (name === "sessions") loadTempSessions();
   if (name === "map") loadOverview();
-  if (name === "debug") loadTools();
+  if (name === "debug") {
+    if (typeof refreshDebugPage === "function") refreshDebugPage();
+    else loadTools();
+  }
   if (name === "presets") loadPresets();
 }
 
 function bindButtons() {
   $("save").addEventListener("click", saveAll);
-  bindFilterToggle("memory-filter-toggle", "#tab-memories");
-
-  // 用户 m11096 第 12 条：会话摘要可查、可改（传空就是删掉这一份）。
-  $("memory-summaries").addEventListener("click", async () => {
-    const session = $("memory-session").value || ui.session || "";
-    if (!session) {
-      toast("先选一个会话", "warn");
-      return;
-    }
-    try {
-      const data = await apiGet("state", { session });
-      const rows = Array.isArray(data.chat_summaries) ? data.chat_summaries : [];
-      if (!rows.length) {
-        toast("还没有会话摘要（聊得多、攒得够长才会压成摘要）", "warn");
+  // 记忆库：顶部工具与子页签事件
+  if ($("memory-seg")) {
+    $("memory-seg").addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-seg]");
+      if (btn && typeof showMemoryPane === "function") showMemoryPane(btn.dataset.seg);
+    });
+  }
+  if ($("memory-refresh")) {
+    $("memory-refresh").addEventListener("click", () => {
+      if (typeof refreshMemoriesPage === "function") refreshMemoriesPage();
+      else loadMemories();
+    });
+  }
+  if ($("memory-session")) {
+    $("memory-session").addEventListener("change", () => {
+      if (typeof refreshMemoriesPage === "function") refreshMemoriesPage();
+      else loadMemories();
+    });
+  }
+  if ($("memory-tidy")) {
+    $("memory-tidy").addEventListener("click", async () => {
+      const button = $("memory-tidy");
+      const session = $("memory-session") ? $("memory-session").value || ui.session || "" : ui.session || "";
+      if (!session) {
+        toast("请先选择会话", "warn");
         return;
       }
-      const fields = rows.map((row, index) => ({
-        key: String(row.session || index),
-        label: `${row.label || row.session || "这一份"}摘要`,
-        hint: row.session || "",
-        type: "textarea",
-        rows: 5,
-        value: row.text || "",
-      }));
-      const values = {};
-      const ok = await new Promise((resolve) => {
-        openFormDialog({
-          title: "会话摘要",
-          hint: "这些都是她自己压出来的「更早聊过的」。改完保存，下一轮就按新内容说；清空等于删掉这一段。",
-          fields,
-          values,
-          confirmText: "保存全部",
-          wide: true,
-          onSubmit: async (next) => {
-            for (const field of fields) {
-              const text = String(next[field.key] ?? "").trim();
-              if (text === String(field.value || "").trim()) continue;
-              await apiPost("summaries/save", { session, target: field.key, text });
-            }
-            toast("改好了", "ok");
-            resolve(true);
-            return true;
-          },
-          onDismiss: () => resolve(false),
-        });
-      });
-      if (ok) loadMemories();
-    } catch (error) {
-      toast(`读取摘要失败：${error.message || error}`, "danger");
-    }
-  });
-
-  // 用户 m11096 第 16 条：记忆库里同一句话常被记好几遍，给一个手动整理按钮。
-  $("memory-tidy").addEventListener("click", async () => {
-    const button = $("memory-tidy");
-    const session = $("memory-session").value || ui.session || "";
-    if (!session) {
-      toast("先选一个会话", "warn");
-      return;
-    }
-    button.disabled = true;
-    try {
-      const data = await apiPost("memories/tidy", { session });
-      toast(data.message || "整理好了", "ok");
-      ui.saveState = "clean";
+      button.disabled = true;
+      try {
+        const data = await apiPost("memories/tidy", { session });
+        toast(data.message || "重复整理已完成", "ok");
+        ui.saveState = "clean";
+        loadMemories();
+      } catch (error) {
+        toast(`整理失败：${error.message || error}`, "danger");
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+  if ($("memory-type-pills")) {
+    $("memory-type-pills").addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-mem-type]");
+      if (!btn) return;
+      if ($("memory-type")) $("memory-type").value = btn.dataset.memType || "";
+      $("memory-type-pills")
+        .querySelectorAll("button[data-mem-type]")
+        .forEach((b) => b.classList.toggle("active", b === btn));
       loadMemories();
-    } catch (error) {
-      toast(`整理失败：${error.message || error}`, "danger");
-    } finally {
-      button.disabled = false;
-    }
-  });
-  bindFilterToggle("log-filter-toggle", "#tab-logs");
+    });
+  }
+  if ($("memory-tier-pills")) {
+    $("memory-tier-pills").addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-mem-tier]");
+      if (!btn) return;
+      ui.memoryTierFilter = btn.dataset.memTier || "all";
+      $("memory-tier-pills")
+        .querySelectorAll("button[data-mem-tier]")
+        .forEach((b) => b.classList.toggle("active", b === btn));
+      ui.memoryShown = 30;
+      if (typeof renderMemoryList === "function") renderMemoryList();
+    });
+  }
+  if ($("memory-keyword")) {
+    let memSearchTimer = 0;
+    $("memory-keyword").addEventListener("input", () => {
+      clearTimeout(memSearchTimer);
+      memSearchTimer = setTimeout(() => {
+        const kw = ($("memory-keyword") && $("memory-keyword").value.trim()) || "";
+        ui.memoryShown = 30;
+        if (!kw && ui.memoryServerQuery) {
+          loadMemories();
+          return;
+        }
+        if (typeof renderMemoryList === "function") renderMemoryList();
+      }, 180);
+    });
+    $("memory-keyword").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        clearTimeout(memSearchTimer);
+        loadMemories();
+      }
+    });
+  }
+  if ($("memory-node")) $("memory-node").addEventListener("change", loadMemories);
+  if ($("memory-scope")) $("memory-scope").addEventListener("change", loadMemories);
+  if ($("memory-sort")) {
+    $("memory-sort").addEventListener("change", () => {
+      ui.memorySort = $("memory-sort").value || "recent";
+      ui.memoryShown = 30;
+      if (typeof renderMemoryList === "function") renderMemoryList();
+    });
+  }
+  // 日志页：子页签与分类筛选事件
+  if ($("log-seg")) {
+    $("log-seg").addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-seg]");
+      if (btn && typeof showLogPane === "function") showLogPane(btn.dataset.seg);
+    });
+  }
+  if ($("log-cat-pills")) {
+    $("log-cat-pills").addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-log-cat]");
+      if (!btn) return;
+      ui.logCategory = btn.dataset.logCat || "all";
+      $("log-cat-pills")
+        .querySelectorAll("button[data-log-cat]")
+        .forEach((b) => b.classList.toggle("active", b === btn));
+      if (typeof renderLogList === "function") renderLogList();
+    });
+  }
+  if ($("log-detail-copy")) {
+    $("log-detail-copy").addEventListener("click", () => {
+      if (!ui.logSelectedRaw) {
+        toast("请先在左侧选择一条日志");
+        return;
+      }
+      copyText(ui.logSelectedRaw);
+    });
+  }
+  if ($("log-stream-copy")) {
+    $("log-stream-copy").addEventListener("click", () => {
+      const text = $("status-logs") ? $("status-logs").textContent || "" : "";
+      if (!text.trim()) {
+        toast("当前暂无实时事件流内容");
+        return;
+      }
+      copyText(text);
+    });
+  }
   bindSegmented("session-seg", {
     sessions: "session-pane",
-    groups: "group-pane",
-    // 临时会话（用户 m00001 需求 12）：她私聊出去的陌生人，单独的第三栏
     temp: "temp-pane",
   });
   if ($("theme-toggle")) {
@@ -527,6 +597,40 @@ function bindButtons() {
       if (button && button.dataset.seg === "temp") loadTempSessions();
     });
   }
+  if ($("debug-seg")) {
+    $("debug-seg").addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-seg]");
+      if (button && typeof showDebugPane === "function") showDebugPane(button.dataset.seg);
+    });
+  }
+  if ($("debug-mode-compare")) {
+    $("debug-mode-compare").addEventListener("click", (event) => {
+      const opt = event.target.closest(".debug-mode-option[data-mode]");
+      if (opt) loadPrompt(opt.dataset.mode);
+    });
+    $("debug-mode-compare").addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      const opt = event.target.closest(".debug-mode-option[data-mode]");
+      if (!opt) return;
+      event.preventDefault();
+      loadPrompt(opt.dataset.mode);
+    });
+  }
+  if ($("debug-session")) {
+    $("debug-session").addEventListener("change", () => {
+      if ($("tab-debug").classList.contains("active")) {
+        loadPrompt(ui.debugMode || "takeover", { silentNoSession: true });
+      }
+    });
+  }
+  if ($("debug-tools-search")) {
+    $("debug-tools-search").addEventListener("input", () => {
+      if (typeof renderDebugTools === "function") renderDebugTools();
+    });
+  }
+  if ($("debug-tools-refresh")) {
+    $("debug-tools-refresh").addEventListener("click", loadTools);
+  }
   if ($("debug-expand")) {
     $("debug-expand").addEventListener("click", () => {
       const sections = Array.from(document.querySelectorAll("#debug-output .debug-section"));
@@ -542,7 +646,7 @@ function bindButtons() {
     $("debug-copy").addEventListener("click", () => {
       const text = String(ui.debugPrompt || "");
       if (!text) {
-        toast("先点一次「预览接管请求」或「预览自主提示词」");
+        toast("请先加载接管请求或自主提示词");
         return;
       }
       copyText(text);
@@ -589,34 +693,43 @@ function bindButtons() {
     $("contacts-consolidate").addEventListener("click", async () => {
       const session = $("contacts-session") ? $("contacts-session").value : "";
       if (!session) return;
-      toast("正在整理…（会调用「睡眠整理模型」）");
+      toast("正在执行睡眠整理，将调用睡眠整理模型…");
       try {
         const result = await apiPost("profile/consolidate", { session });
-        toast(result.note || result.summary || "整理完了");
+        toast(result.note || result.summary || "整理已完成");
         loadContacts();
       } catch (error) {
         toast(error.message || "整理失败");
       }
     });
   }
-  if ($("contacts-preview")) {
-    $("contacts-preview").addEventListener("click", async () => {
-      const session = $("contacts-session") ? $("contacts-session").value : "";
-      if (!session) return;
-      toast("正在跑一遍整理（只看结果，不写库）…");
-      try {
-        const result = await apiPost("profile/consolidate", {
-          session,
-          dry_run: true,
-        });
-        renderConsolidatePreview(result);
-      } catch (error) {
-        toast(error.message || "预览失败");
+  if ($("contacts-seg")) {
+    $("contacts-seg").addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-seg]");
+      if (button && typeof showContactsPane === "function") {
+        showContactsPane(button.dataset.seg);
       }
     });
   }
   if ($("contacts-search")) {
     $("contacts-search").addEventListener("input", renderContactsList);
+  }
+  if ($("contacts-sort")) {
+    $("contacts-sort").addEventListener("change", () => {
+      ui.contactsSort = $("contacts-sort").value || "recent";
+      renderContactsList();
+    });
+  }
+  if ($("contacts-filter-pills")) {
+    $("contacts-filter-pills").addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-filter]");
+      if (!button) return;
+      ui.contactsFilter = button.dataset.filter || "all";
+      $("contacts-filter-pills")
+        .querySelectorAll("button[data-filter]")
+        .forEach((btn) => btn.classList.toggle("active", btn === button));
+      renderContactsList();
+    });
   }
   if ($("contacts-clear")) {
     $("contacts-clear").addEventListener("click", async () => {
@@ -626,9 +739,9 @@ function bindButtons() {
       const sure = await confirmDialog({
         title: "清空通讯录",
         message:
-          `这个会话组里她认识的人（现在 ${count} 个）会全部被忘掉：` +
-          "画像、事实、关系、好感记录一起删，没法撤回；关系档位、会话白名单、聊天记录都不动。",
-        confirmText: count ? `忘掉这 ${count} 个人` : "清空",
+          `将清空当前会话组内全部 ${count} 位联系人的画像、事实记录、关系与好感日志，且不可撤销。` +
+          "关系档位配置、会话白名单与历史聊天记录不受影响。",
+        confirmText: count ? `清空全部 ${count} 人` : "确认清空",
       });
       if (!sure) return;
       try {
@@ -636,8 +749,8 @@ function bindButtons() {
         ui.contactUser = "";
         toast(
           result.people
-            ? `清空好了：忘掉 ${result.people} 个人`
-            : "本来就没人，通讯录已经是空的",
+            ? `已清空 ${result.people} 位联系人档案`
+            : "当前通讯录已为空",
         );
         await loadContacts();
       } catch (error) {
@@ -651,12 +764,6 @@ function bindButtons() {
       loadContacts();
     });
   }
-  if ($("contacts-goto-sessions")) {
-    $("contacts-goto-sessions").addEventListener("click", () => {
-      const button = document.querySelector('#tabs button[data-tab="sessions"]');
-      if (button) button.click();
-    });
-  }
   if ($("contacts-list")) {
     $("contacts-list").addEventListener("click", (event) => {
       const row = event.target.closest(".contact-row");
@@ -667,13 +774,72 @@ function bindButtons() {
   }
   if ($("contacts-detail")) {
     $("contacts-detail").addEventListener("click", (event) => {
+      const detailTab = event.target.closest("[data-detail-tab]");
+      if (detailTab) {
+        ui.contactDetailTab = detailTab.dataset.detailTab || "facts";
+        if (ui.contactDetail) renderContactDetail(ui.contactDetail);
+        return;
+      }
+      const factFilter = event.target.closest("[data-fact-filter]");
+      if (factFilter) {
+        ui.contactFactFilter = factFilter.dataset.factFilter || "all";
+        if (ui.contactDetail) renderContactDetail(ui.contactDetail);
+        return;
+      }
       const node = event.target.closest("[data-act]");
       if (!node) return;
+      if (node.tagName === "INPUT" || node.tagName === "SELECT" || node.tagName === "TEXTAREA") {
+        return;
+      }
       contactAction(node);
+    });
+    $("contacts-detail").addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      const target = event.target;
+      if (!target || !target.dataset) return;
+      if (target.dataset.act === "fact-input") {
+        event.preventDefault();
+        const form = target.closest(".contact-inline-form");
+        const btn = form && form.querySelector('[data-act="fact-add"]');
+        if (btn) contactAction(btn);
+      } else if (target.dataset.act === "grudge-text") {
+        event.preventDefault();
+        const form = target.closest(".contact-inline-form");
+        const btn = form && form.querySelector('[data-act="grudge-add"]');
+        if (btn) contactAction(btn);
+      }
+    });
+  }
+  if ($("event-seg")) {
+    $("event-seg").addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-seg]");
+      if (button) showEventPane(button.dataset.seg);
+    });
+  }
+  if ($("event-goto-archive")) {
+    $("event-goto-archive").addEventListener("click", () => showEventPane("archive"));
+  }
+  if ($("event-seed-chips")) {
+    $("event-seed-chips").addEventListener("click", (event) => {
+      const chip = event.target.closest("button[data-seed]");
+      if (!chip) return;
+      const box = $("event-seed");
+      if (box) {
+        box.value = chip.dataset.seed || "";
+        box.focus();
+      }
+    });
+  }
+  if ($("event-seed")) {
+    $("event-seed").addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && $("event-submit")) {
+        event.preventDefault();
+        $("event-submit").click();
+      }
     });
   }
   if ($("event-history")) {
-    $("event-history").addEventListener("click", () => openEventModal());
+    $("event-history").addEventListener("click", () => showEventPane("archive"));
   }
   if ($("event-modal-close")) {
     $("event-modal-close").addEventListener("click", closeEventModal);
@@ -692,53 +858,78 @@ function bindButtons() {
       const box = $("event-seed");
       const text = box ? box.value.trim() : "";
       if (!text) {
-        toast("先写一件要发生的事，例如：出门忘了带伞");
+        toast("请先输入要投递的事件内容，例如：出门忘了带伞");
         return;
       }
+      const btn = $("event-submit");
+      const statusBar = $("event-submit-status");
+      const chipsBox = $("event-seed-chips");
+      const doneBusy = typeof busyButton === "function" ? busyButton(btn, "编排中…") : () => {};
+      if (box) box.disabled = true;
+      if (chipsBox) chipsBox.classList.add("is-disabled");
+      const startedAt = Date.now();
+      const paintProgress = () => {
+        if (!statusBar) return;
+        const sec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+        statusBar.innerHTML = "";
+        statusBar.appendChild(el("span", "event-submit-dot"));
+        statusBar.appendChild(
+          el(
+            "span",
+            "",
+            `正在投递事件并等待导演模型编排与角色首轮决策（通常需 15–45 秒）… 已等待 ${sec}s`,
+          ),
+        );
+        statusBar.classList.remove("hidden");
+      };
+      paintProgress();
+      const progressTimer = setInterval(paintProgress, 1000);
       try {
-        const data = await apiPost("state/action", { action: "event", text, session: $("status-session").value });
-        toast((data && data.note) || "这件事发生了，看她怎么处理");
-        if (box) box.value = "";
+        const data = await apiPost("state/action", {
+          action: "event",
+          text,
+          session: $("status-session") ? $("status-session").value : "",
+        });
+        const note = (data && data.note) || "";
+        const blocked =
+          note &&
+          (note.includes("没安排上") || note.includes("等它收尾") || note.includes("关着"));
+        toast(note || "事件已触发，可在下方查看当前动态", blocked ? "warn" : "ok");
+        if (!blocked && box) box.value = "";
         ui.events = (data && data.events) || ui.events;
         renderEventsPanel();
         refreshStatus();
       } catch (error) {
-        toast(`投递失败：${error.message || error}`);
+        toast(`投递失败：${error.message || error}`, "danger");
+      } finally {
+        clearInterval(progressTimer);
+        if (statusBar) {
+          statusBar.classList.add("hidden");
+          statusBar.innerHTML = "";
+        }
+        if (box) box.disabled = false;
+        if (chipsBox) chipsBox.classList.remove("is-disabled");
+        doneBusy();
       }
     });
   }
 
   $("status-refresh").addEventListener("click", refreshStatus);
-  if ($("agent-refresh")) $("agent-refresh").addEventListener("click", refreshAgentPage);
-  if ($("agent-export")) $("agent-export").addEventListener("click", exportAgentBundle);
-
-async function exportAgentBundle() {
-  // 用户 m11096：一键导出「现状 / 最近对话 / 计划 / 记忆」，整份拿走看
-  const button = $("agent-export");
-  const old = button.textContent;
-  button.disabled = true;
-  button.textContent = "导出中…";
-  try {
-    const data = await apiGet("export", { session: ui.session || "", limit: 120 });
-    const text = String((data && data.text) || "");
-    if (!text) throw new Error("没有内容");
-    const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.download = `virtual-world-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.md`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 2000);
-  } catch (error) {
-    toast(`导出失败：${error.message || error}`, "error");
-  } finally {
-    button.disabled = false;
-    button.textContent = old;
-  }
-}
   if ($("agent-seg")) {
     $("agent-seg").addEventListener("click", (event) => {
       const button = event.target.closest("button[data-seg]");
       if (button) showAgentPane(button.dataset.seg, true);
+    });
+  }
+  if ($("agent-runs-refresh")) {
+    $("agent-runs-refresh").addEventListener("click", () => {
+      loadAgentRuns();
+    });
+  }
+  if ($("agent-runs-search")) {
+    $("agent-runs-search").addEventListener("input", () => {
+      ui.agent.searchQuery = $("agent-runs-search").value;
+      renderAgentRuns();
     });
   }
   if ($("agent-runs-failed")) {
@@ -773,7 +964,9 @@ async function exportAgentBundle() {
     topicSyncFlag();
     const materialsActive =
       $("tab-materials") && $("tab-materials").classList.contains("active");
-    if (materialsActive && ui.materialPane === "topics") {
+    if (materialsActive && typeof refreshMaterialsPage === "function") {
+      refreshMaterialsPage();
+    } else if (materialsActive && ui.materialPane === "topics") {
       loadTopics();
       loadTopicRecall();
     } else {
@@ -821,6 +1014,7 @@ async function exportAgentBundle() {
   $("portal-add").addEventListener("click", addPortal);
   $("map-session").addEventListener("change", renderMap);
   $("map-show-all").addEventListener("change", renderMap);
+  if (typeof bindMapInteractiveControls === "function") bindMapInteractiveControls();
   $("action-add").addEventListener("click", addAction);
   $("action-search").addEventListener("input", renderActionGrid);
   $("action-json").addEventListener("click", editActionsJson);
@@ -836,38 +1030,67 @@ async function exportAgentBundle() {
   $("schedule-session").addEventListener("change", () => renderScheduleForm());
   $("session-add").addEventListener("click", addSession);
   $("group-add").addEventListener("click", addGroup);
-  $("memory-search").addEventListener("click", loadMemories);
-  $("memory-add").addEventListener("click", addMemory);
-  $("memory-select-all").addEventListener("click", () =>
-    toggleSelectAll("memory-list", "memorySelection"),
-  );
-  $("memory-delete-selected").addEventListener("click", () =>
-    deleteSelected("memory"),
-  );
-  $("memory-clear").addEventListener("click", () => clearAll("memory"));
+  if (typeof bindScheduleAndSessionControls === "function") {
+    bindScheduleAndSessionControls();
+  }
+  if ($("memory-add")) $("memory-add").addEventListener("click", addMemory);
+  if ($("memory-select-all")) {
+    $("memory-select-all").addEventListener("click", () =>
+      toggleSelectAll("memory-list", "memorySelection"),
+    );
+  }
+  if ($("memory-delete-selected")) {
+    $("memory-delete-selected").addEventListener("click", () => deleteSelected("memory"));
+  }
+  if ($("memory-clear")) {
+    $("memory-clear").addEventListener("click", () => clearAll("memory"));
+  }
 
-  $("log-refresh").addEventListener("click", loadLogs);
-  $("log-select-all").addEventListener("click", () =>
-    toggleSelectAll("log-list", "logSelection"),
-  );
-  $("log-delete-selected").addEventListener("click", () => deleteSelected("log"));
-  $("log-clear").addEventListener("click", () => clearAll("log"));
-  $("log-session").addEventListener("change", loadLogs);
-  $("log-type").addEventListener("change", loadLogs);
-  $("log-limit").addEventListener("change", loadLogs);
-  $("log-keyword").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") loadLogs();
-  });
-  $("log-export").addEventListener("click", async () => {
-    const session = $("log-session").value;
-    if (!session) return;
-    try {
-      await bridge.download("logs/export", { session }, "virtual-world-logs.json");
-      toast("已开始下载日志");
-    } catch (error) {
-      toast(error.message || "导出失败");
-    }
-  });
+  if ($("log-refresh")) $("log-refresh").addEventListener("click", () => loadLogs());
+  if ($("log-select-all")) {
+    $("log-select-all").addEventListener("click", () =>
+      toggleSelectAll("log-list", "logSelection"),
+    );
+  }
+  if ($("log-delete-selected")) {
+    $("log-delete-selected").addEventListener("click", () => deleteSelected("log"));
+  }
+  if ($("log-clear")) $("log-clear").addEventListener("click", () => clearAll("log"));
+  if ($("log-session")) $("log-session").addEventListener("change", () => loadLogs());
+  if ($("log-type")) $("log-type").addEventListener("change", () => loadLogs());
+  if ($("log-limit")) $("log-limit").addEventListener("change", () => loadLogs());
+  if ($("log-keyword")) {
+    let logSearchTimer = 0;
+    $("log-keyword").addEventListener("input", () => {
+      clearTimeout(logSearchTimer);
+      logSearchTimer = setTimeout(() => {
+        const kw = ($("log-keyword") && $("log-keyword").value.trim()) || "";
+        if (!kw && ui.logServerQuery) {
+          loadLogs();
+          return;
+        }
+        if (typeof renderLogList === "function") renderLogList();
+      }, 180);
+    });
+    $("log-keyword").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        clearTimeout(logSearchTimer);
+        loadLogs();
+      }
+    });
+  }
+  if ($("log-export")) {
+    $("log-export").addEventListener("click", async () => {
+      const session = $("log-session") ? $("log-session").value : "";
+      if (!session) return;
+      try {
+        await bridge.download("logs/export", { session }, "virtual-world-logs.json");
+        toast("已开始导出日志");
+      } catch (error) {
+        toast(error.message || "导出失败");
+      }
+    });
+  }
   $("memory-export").addEventListener("click", () => {
     const session = $("memory-session").value;
     bridge
@@ -884,19 +1107,33 @@ async function exportAgentBundle() {
   $("preset-refresh").addEventListener("click", loadPresets);
   $("debug-auto").addEventListener("click", () => loadPrompt("autonomous"));
   $("debug-backup").addEventListener("click", async () => {
+    const btn = $("debug-backup");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "正在备份…";
+    }
     try {
       const result = await apiPost("backup", {});
-      toast(`已备份：${result.file}`);
+      toast(`配置已备份：${result.file}`);
     } catch (error) {
       toast(error.message || "备份失败");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "备份配置";
+      }
     }
   });
 
   ui.statusTimer = window.setInterval(() => {
-    if ($("tab-status").classList.contains("active")) refreshStatus();
+    const lockVisible =
+      $("vw-lockscreen") && !$("vw-lockscreen").classList.contains("hidden");
+    if ($("tab-status").classList.contains("active") || lockVisible) refreshStatus();
   }, 10000);
   ui.logTimer = window.setInterval(() => {
-    if ($("log-auto").checked && $("tab-logs").classList.contains("active")) loadLogs();
+    if ($("log-auto") && $("log-auto").checked && $("tab-logs").classList.contains("active")) {
+      loadLogs({ silent: true });
+    }
   }, 5000);
   ui.mapTimer = window.setInterval(() => {
     if ($("tab-map").classList.contains("active")) loadOverview();

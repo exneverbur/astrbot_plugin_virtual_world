@@ -3564,35 +3564,89 @@ class ActionAgentSubsystem(EngineComponent):
         agent = getattr(self.world, "agent", None)
         return bool(getattr(agent, "research_enabled", True))
 
+    def agent_tool_overrides(self) -> dict[str, bool]:
+        """按单个工具名读取显式开关覆盖表（`world.agent.tool_overrides`）。"""
+
+        agent = self.agent_config()
+        raw = getattr(agent, "tool_overrides", None) if agent is not None else None
+        if not isinstance(raw, Mapping):
+            return {}
+        return {
+            str(key).strip(): raw_val
+            for key, raw_val in raw.items()
+            if str(key or "").strip() and isinstance(raw_val, bool)
+        }
+
+    def agent_external_tools_enabled(self) -> bool:
+        """外部插件 / MCP / 联网与知识库工具总开关（默认开启）。"""
+
+        agent = self.agent_config()
+        if agent is None:
+            return True
+        return getattr(agent, "external_tools_enabled", True) is not False
+
+    def _raw_tool_descriptions(self) -> dict[str, str]:
+        """提取宿主工具原始简介（不含参数明细，供前端卡片展示）。"""
+
+        tools_port = getattr(self, "tools", None)
+        if tools_port is not None and hasattr(tools_port, "list_tools"):
+            try:
+                return {
+                    str(info.name).strip(): str(getattr(info, "description", "") or "").strip()
+                    for info in (tools_port.list_tools() or ())
+                    if str(getattr(info, "name", "") or "").strip()
+                }
+            except Exception:
+                pass
+        try:
+            return {
+                str(name).strip(): str(desc or "").strip()
+                for name, desc in (self.available_tools() or {}).items()
+                if str(name or "").strip()
+            }
+        except Exception:
+            return {}
+
     def agent_allowed_tools(self) -> dict[str, str]:
         """当前**允许她调用**的工具（名字 → 档位）；总开关关着一律空表。
 
         上界是宿主里真的注册了的那批（`available_tools()`），分档与子开关判断全在
-        `core/agent_tools.py`（纯策略，可单测）：认不出档位的一律不许。
+        `core/agent_tools.py`（纯策略，可单测）：认不出档位的一律不许；也支持
+        ``tool_overrides`` 单工具显式放行或屏蔽。
 
-        外加**插件自己提供的**那几个（B2 的聊天记录查询 `vw_history_lookup`）：
+        外加**插件自己提供的**那几个（如 ``vw_history_lookup``）：
         宿主里没有它们，所以单独按同一套开关口径加进来——两边都不许绕过总闸。
         """
 
         master = self.agent_action_enabled()
         switches = self.agent_switches()
+        overrides = self.agent_tool_overrides()
+        external_enabled = self.agent_external_tools_enabled()
         allowed = agent_policy.allowed_tools(
             self.available_tools(),
             switches=switches,
             master=master,
             declared=self._declared_tools(),
+            overrides=overrides,
+            external_enabled=external_enabled,
         )
         # 工坊那两个开关不在四档里（四档只管宿主工具的风险等级），但
         # `internal_tools` 要按它们放行 `vw_plugin_draft` / `vw_plugin_install`；
         # 2026-10-19 真机验收逮到过：漏了这两键，她明明"被允许写插件"却拿不到工具。
+        agent = self.agent_config()
         forge = {
             "plugin_forge_enabled": self.plugin_forge_enabled(),
             "plugin_forge_auto_install": self.plugin_forge_auto_install(),
+            "plugin_forge_risk_accepted": bool(
+                getattr(agent, "plugin_forge_risk_accepted", False) if agent is not None else False
+            ),
             "world_edit_enabled": self.world_edit_enabled(),
         }
         allowed.update(
             agent_policy.internal_tools(
-                switches={**switches, **forge}, master=master
+                switches={**switches, **forge},
+                master=master,
+                overrides=overrides,
             )
         )
         return allowed
@@ -12123,6 +12177,23 @@ class ActionAgentSubsystem(EngineComponent):
                 for name in (getattr(world, "global_allowed_tools", None) or [])
                 if str(name).strip()
             }
+            overrides = self.agent_tool_overrides()
+            external_enabled = self.agent_external_tools_enabled()
+            forge_switches = {
+                "plugin_forge_enabled": self.plugin_forge_enabled(),
+                "plugin_forge_auto_install": self.plugin_forge_auto_install(),
+                "plugin_forge_risk_accepted": bool(pick(agent_cfg, "plugin_forge_risk_accepted", False)),
+                "world_edit_enabled": bool(pick(agent_cfg, "world_edit_enabled", True) is not False),
+            }
+            catalog = agent_policy.build_tool_catalog(
+                self._raw_tool_descriptions(),
+                sources=sources,
+                switches=self.agent_switches(),
+                forge_switches=forge_switches,
+                declared=self._declared_tools(),
+                overrides=overrides,
+                external_enabled=external_enabled,
+            )
             section["tools"] = {
                 "allowed_count": len(allowed),
                 "allowed": allowed,
@@ -12132,6 +12203,8 @@ class ActionAgentSubsystem(EngineComponent):
                 "global_allowed": [name for name in available if name in legacy_set],
                 # P0-6：旧「通用工具名单」的对账（谁还靠它撑着 / 谁已有动作认领）
                 "legacy": self.legacy_tool_report(),
+                "catalog": catalog,
+                "external_tools_enabled": external_enabled,
             }
             section["isolation"] = {
                 "memory_scope_mode": str(

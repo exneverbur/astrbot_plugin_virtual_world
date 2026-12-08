@@ -1,11 +1,26 @@
 /* ================================================================== */
-/* 7. 地图页                                                            */
+/* 7. 地图页（方案 B：卡片层级 + 贝塞尔流光连线 + 转场 + 天气微氛围）     */
 /* ================================================================== */
+
+.map-head-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.map-crumbs-group {
+  min-width: 0;
+  flex: 1 1 320px;
+}
 
 .crumbs {
   align-items: center;
   gap: 10px;
-  margin-bottom: 14px;
+  margin-bottom: 0;
+  flex-wrap: wrap;
 }
 
 .crumbs button,
@@ -14,129 +29,137 @@
 }
 
 .crumb-text {
-  font-size: 13px;
-  font-weight: 650;
-  color: var(--text-2);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
 }
 
-/* 「← 世界地图」跟着地图走：浮在画布左上角，不用把视线拉回页头 */
-#map-back {
-  position: absolute;
-  top: 12px;
-  left: 12px;
-  z-index: 6;
-  background: var(--topbar);
-  border-color: var(--line-strong);
-  box-shadow: var(--shadow-2);
-  backdrop-filter: blur(8px) saturate(1.4);
-  -webkit-backdrop-filter: blur(8px) saturate(1.4);
+.crumb-text.is-clickable {
+  cursor: pointer;
+  color: var(--accent-ink);
 }
 
-#map-back:hover:not(:disabled) {
-  border-color: var(--accent);
-  background: var(--panel);
-  color: var(--accent);
+.crumb-text.is-clickable:hover {
+  text-decoration: underline;
 }
 
-.map-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 348px;
-  gap: 16px;
-  align-items: stretch;
-}
-
-.map-layout > .card {
-  margin-bottom: 0;
-}
-
-/* 宽屏下：画布吃掉这一页剩下的高度，右侧属性面板同高、自己滚动 */
-@media (min-width: 1281px) {
-  .map-layout {
-    height: calc(100vh - 172px);
-    min-height: 560px;
-  }
-
-  .map-layout > .card {
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-  }
-
-  .map-layout > .card > .canvas {
-    flex: 1 1 auto;
-    height: auto;
-    min-height: 300px;
-    /* 内容可以比画布宽，但画布本身不许撑破这一列 */
-    min-width: 0;
-    width: 100%;
-  }
-
-  .map-layout > .card.side {
-    height: 100%;
-    overflow: auto;
-  }
-}
-
-/* 地图两列都不许被内容顶宽（节点拉远时最容易踩到） */
-.map-layout > .card {
-  min-width: 0;
-  overflow: hidden;
-}
-
-/* 地图画布：点阵底，节点拖动时才出现的网格感 */
-.canvas {
-  position: relative;
-  height: 440px;
-  margin-top: 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-md);
-  overflow: auto;
-  background-color: var(--panel-2);
-  background-image: radial-gradient(var(--line-strong) 1px, transparent 1px);
-  background-size: 22px 22px;
-  background-position: -1px -1px;
-  transition: border-color var(--dur-1) var(--ease);
-}
-
-.canvas:hover {
-  border-color: var(--line-strong);
-}
-
-.canvas svg {
-  position: absolute;
-  /* 尺寸由 JS 按内容给（width/height 属性），跟着内容一起滚动 */
-  top: 0;
-  left: 0;
-  pointer-events: none;
-}
-
-/* 内容层：定宽定高，节点以它为定位基准，比画布宽时由画布滚动 */
-#canvas-nodes {
-  position: relative;
-}
-
-.edge-ticks {
-  font-size: 10px;
-  fill: var(--muted);
-  user-select: none;
-  font-variant-numeric: tabular-nums;
-}
-
-/* 天气条：地图卡里的一条信息栏，不再压在画布上挡节点 */
-.map-weather {
+.map-toolbar-bar {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
-  margin-bottom: 12px;
-  padding: 9px 12px;
-  border: 1px solid var(--line);
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.map-shared-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.map-search-wrap {
+  position: relative;
+}
+
+#map-search {
+  width: 190px;
+  height: 30px;
+  font-size: 12px;
+}
+
+.map-search-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 30;
+  width: min(300px, 84vw);
+  max-height: 280px;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--line-strong);
   border-radius: var(--r-md);
-  background: var(--bg-inset);
+  background: var(--panel);
+  box-shadow: var(--shadow-2);
+}
+
+.map-search-item {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  height: auto;
+  white-space: normal;
+}
+
+.map-search-menu .map-search-item:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+
+.map-search-item strong {
   font-size: 12.5px;
+  font-weight: 650;
+}
+
+.map-search-item .muted {
+  font-size: 11px;
+}
+
+.map-search-empty {
+  padding: 10px 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.map-session-field {
+  flex-direction: row !important;
+  align-items: center;
+  gap: 6px;
+}
+
+.map-session-field > span {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+#map-session {
+  max-width: 180px;
+  height: 30px;
+  font-size: 12px;
+}
+
+.map-show-all-label {
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+/* 天气条：位于地图页右上角信息胶囊 */
+.map-weather {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--panel);
+  box-shadow: var(--shadow-1);
+  font-size: 12px;
 }
 
 .map-weather .weather-icon {
-  font-size: 16px;
+  font-size: 15px;
   line-height: 1;
 }
 
@@ -146,84 +169,646 @@
 }
 
 .map-weather .weather-age {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 4px;
   min-width: 0;
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 11px;
 }
 
 .map-weather .weather-line {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 46vw;
+  max-width: 24vw;
 }
 
 .map-weather button {
-  margin-left: auto;
   flex: 0 0 auto;
 }
 
-/* ---- 节点 ---- */
+/* 地图主双栏布局 */
+.map-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 372px;
+  gap: 16px;
+  align-items: stretch;
+}
+
+.map-layout > .card {
+  margin-bottom: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+@media (min-width: 1281px) {
+  .map-layout {
+    height: calc(100vh - 178px);
+    min-height: 580px;
+  }
+
+  .map-layout > .card {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .map-stage-card .map-canvas-shell {
+    flex: 1 1 auto;
+    min-height: 360px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .map-stage-card .canvas {
+    flex: 1 1 auto;
+    height: auto;
+  }
+
+  .map-layout > .card.side {
+    height: 100%;
+    overflow: hidden;
+  }
+}
+
+/* 画布外壳、清晰主题配色与高性能天气微氛围层 */
+.map-canvas-shell {
+  --map-canvas-bg: #101622;
+  --map-grid-dot: #263348;
+  --map-edge-stroke: #5f7494;
+  --map-label-bg: #161f2e;
+  --map-label-border: #33445e;
+  --map-label-text: #d6e2f5;
+  position: relative;
+  margin-top: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--map-canvas-bg);
+  overflow: hidden;
+  transition: border-color var(--dur-1) var(--ease);
+}
+
+[data-theme="light"] .map-canvas-shell {
+  --map-canvas-bg: #f6f9fe;
+  --map-grid-dot: #d6e0ee;
+  --map-edge-stroke: #7a8fad;
+  --map-label-bg: #ffffff;
+  --map-label-border: #c8d4e6;
+  --map-label-text: #334155;
+}
+
+.map-canvas-shell:hover {
+  border-color: var(--line-strong);
+}
+
+.canvas {
+  position: relative;
+  height: 460px;
+  width: 100%;
+  overflow: auto;
+  cursor: grab;
+  background-color: transparent;
+  background-image: radial-gradient(var(--map-grid-dot) 1.15px, transparent 1.15px);
+  background-size: 22px 22px;
+  background-position: -1px -1px;
+  z-index: 2;
+}
+
+.canvas.is-panning {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.canvas-stage {
+  position: relative;
+  transform-origin: 0 0;
+}
+
+.canvas svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+#canvas-nodes {
+  position: relative;
+}
+
+/* 世界 ↔ 区域空间转场动画 */
+@keyframes mapStageEnter {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes mapStageExit {
+  from {
+    opacity: 0;
+    transform: scale(1.03);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.canvas-stage.map-anim-enter {
+  animation: mapStageEnter 0.2s var(--ease-out) both;
+}
+
+.canvas-stage.map-anim-exit {
+  animation: mapStageExit 0.2s var(--ease-out) both;
+}
+
+/* 浮动 HUD 控件：移除高开销毛玻璃滤镜，保证流畅滚动与拖拽 */
+#map-back {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 8;
+  background: var(--panel);
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-1);
+}
+
+#map-back:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--panel);
+  color: var(--accent-ink);
+}
+
+.map-ambient-badge {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 8;
+  padding: 4px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  background: var(--panel);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  pointer-events: none;
+  box-shadow: var(--shadow-1);
+}
+
+.map-hud-legend {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 8;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 11px;
+  pointer-events: none;
+  box-shadow: var(--shadow-1);
+}
+
+.map-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.legend-line {
+  display: inline-block;
+  width: 16px;
+  height: 2px;
+  background: var(--map-edge-stroke);
+  border-radius: 2px;
+}
+
+.legend-line.dashed {
+  background: repeating-linear-gradient(90deg, var(--map-edge-stroke) 0 4px, transparent 4px 7px);
+}
+
+.legend-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-soft);
+}
+
+.map-hud-controls {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 8;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  background: var(--panel);
+  box-shadow: var(--shadow-1);
+}
+
+.map-hud-controls button.tiny {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--r-pill);
+  font-size: 11.5px;
+}
+
+.map-hud-controls button.on,
+.map-hud-controls button.on:hover:not(:disabled) {
+  border-color: rgba(76, 141, 255, 0.36);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 650;
+}
+
+.map-zoom-readout {
+  min-width: 44px;
+  font-variant-numeric: tabular-nums;
+}
+
+.map-hud-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--line-strong);
+  margin: 0 2px;
+}
+
+/* ---- 方案 B：明暗区分的高性能天气与昼夜微氛围层 ---- */
+
+.map-ambient-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  overflow: hidden;
+  transition: opacity var(--dur-2) var(--ease);
+}
+
+.map-canvas-shell[data-ambient="off"] .map-ambient-layer {
+  opacity: 0;
+}
+
+/* 拖拽节点期间暂停所有装饰性无限动画，确保零掉帧 */
+.map-canvas-shell.is-dragging .map-ambient-layer::before,
+.map-canvas-shell.is-dragging .map-ambient-layer::after,
+.map-canvas-shell.is-dragging .node.here::after {
+  animation-play-state: paused !important;
+}
+
+/* 深色模式昼夜底色 */
+.map-canvas-shell[data-time="day"] .map-ambient-layer {
+  background: radial-gradient(circle at 86% 10%, rgba(255, 214, 128, 0.12), transparent 46%);
+}
+
+.map-canvas-shell[data-time="dusk"] .map-ambient-layer {
+  background: radial-gradient(circle at 84% 12%, rgba(246, 148, 108, 0.14), transparent 48%);
+}
+
+.map-canvas-shell[data-time="night"] .map-ambient-layer {
+  background: radial-gradient(circle at 86% 10%, rgba(102, 152, 255, 0.14), transparent 48%);
+}
+
+/* 浅色模式专用清透昼夜底色（绝不加暗灰色遮罩） */
+[data-theme="light"] .map-canvas-shell[data-time="day"] .map-ambient-layer {
+  background: radial-gradient(circle at 88% 8%, rgba(255, 200, 92, 0.16), transparent 44%);
+}
+
+[data-theme="light"] .map-canvas-shell[data-time="dusk"] .map-ambient-layer {
+  background: radial-gradient(circle at 86% 10%, rgba(255, 160, 118, 0.15), transparent 46%);
+}
+
+[data-theme="light"] .map-canvas-shell[data-time="night"] .map-ambient-layer {
+  background:
+    radial-gradient(circle at 88% 8%, rgba(79, 130, 255, 0.13), transparent 44%),
+    radial-gradient(circle at 12% 92%, rgba(124, 156, 255, 0.08), transparent 42%);
+}
+
+/* 晴朗：右上角柔和日光呼吸（纯 GPU transform + opacity） */
+@keyframes mapSunBreathe {
+  0%, 100% {
+    opacity: 0.7;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1.06);
+  }
+}
+
+.map-canvas-shell[data-weather="clear"][data-time="day"] .map-ambient-layer::before {
+  content: "";
+  position: absolute;
+  top: -70px;
+  right: -70px;
+  width: 260px;
+  height: 260px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(255, 206, 102, 0.22), transparent 68%);
+  animation: mapSunBreathe 8s ease-in-out infinite;
+}
+
+/* 多云 / 薄雾：缓慢平流云影（仅 GPU translate3d） */
+@keyframes mapFogDrift {
+  0%, 100% {
+    transform: translate3d(-3%, 0, 0);
+  }
+  50% {
+    transform: translate3d(3%, 0, 0);
+  }
+}
+
+.map-canvas-shell[data-weather="cloudy"] .map-ambient-layer::before,
+.map-canvas-shell[data-weather="fog"] .map-ambient-layer::before {
+  content: "";
+  position: absolute;
+  inset: -8% -8%;
+  background:
+    radial-gradient(ellipse at 26% 24%, rgba(154, 178, 214, 0.12), transparent 46%),
+    radial-gradient(ellipse at 74% 68%, rgba(140, 166, 204, 0.1), transparent 48%);
+  animation: mapFogDrift 16s ease-in-out infinite;
+}
+
+/* 雨 / 雷雨：清透斜雨丝（预放大画布 + GPU translate3d 循环，零 background-position 重绘） */
+@keyframes mapRainFall {
+  from {
+    transform: translate3d(0, -180px, 0);
+  }
+  to {
+    transform: translate3d(-44px, 0, 0);
+  }
+}
+
+.map-canvas-shell[data-weather="rain"] .map-ambient-layer,
+.map-canvas-shell[data-weather="storm"] .map-ambient-layer {
+  background: radial-gradient(circle at 18% 0%, rgba(76, 141, 255, 0.11), transparent 54%);
+}
+
+.map-canvas-shell[data-weather="rain"] .map-ambient-layer::after,
+.map-canvas-shell[data-weather="storm"] .map-ambient-layer::after {
+  content: "";
+  position: absolute;
+  inset: -180px -60px 0 -60px;
+  opacity: 0.26;
+  background-image:
+    repeating-linear-gradient(104deg, rgba(132, 184, 255, 0.42) 0 1px, transparent 1px 48px),
+    repeating-linear-gradient(104deg, rgba(132, 184, 255, 0.2) 0 1px, transparent 1px 72px);
+  background-size: 96px 180px, 144px 180px;
+  animation: mapRainFall 1.15s linear infinite;
+}
+
+.map-canvas-shell[data-weather="storm"] .map-ambient-layer::after {
+  opacity: 0.38;
+  animation-duration: 0.8s;
+}
+
+/* 飘雪：清透雪点（GPU translate3d） */
+@keyframes mapSnowDrift {
+  from {
+    transform: translate3d(0, -180px, 0);
+  }
+  to {
+    transform: translate3d(32px, 0, 0);
+  }
+}
+
+.map-canvas-shell[data-weather="snow"] .map-ambient-layer::after {
+  content: "";
+  position: absolute;
+  inset: -180px -40px 0 -40px;
+  opacity: 0.42;
+  background-image:
+    radial-gradient(circle, rgba(190, 220, 255, 0.72) 1.4px, transparent 2px),
+    radial-gradient(circle, rgba(164, 200, 248, 0.52) 1px, transparent 1.6px);
+  background-size: 96px 90px, 132px 90px;
+  animation: mapSnowDrift 6.5s linear infinite;
+}
+
+/* ---- 双层 SVG 连线与顶层白底胶囊标签 ---- */
+
+.map-edge {
+  fill: none;
+  stroke: var(--map-edge-stroke);
+  stroke-width: 2;
+  stroke-linecap: round;
+  transition: stroke var(--dur-1) var(--ease), opacity var(--dur-1) var(--ease), stroke-width var(--dur-1) var(--ease);
+}
+
+.map-edge.is-oneway {
+  stroke-dasharray: 6 4;
+}
+
+.map-edge.is-portal {
+  stroke-width: 2.1;
+}
+
+.map-edge.is-active {
+  stroke: var(--accent);
+  stroke-width: 2.8;
+}
+
+.map-edge.is-dim {
+  opacity: 0.56;
+}
+
+.map-arrow-head {
+  fill: var(--map-edge-stroke);
+  transition: fill var(--dur-1) var(--ease);
+}
+
+.map-arrow-head.is-active {
+  fill: var(--accent);
+}
+
+.edge-label-group {
+  transition: opacity var(--dur-1) var(--ease);
+}
+
+.edge-label-group.is-dim {
+  opacity: 0.62;
+}
+
+.edge-label-bg {
+  fill: var(--map-label-bg);
+  stroke: var(--map-label-border);
+  stroke-width: 1.25;
+}
+
+.edge-label-group.is-active .edge-label-bg {
+  stroke: var(--accent);
+  stroke-width: 1.5;
+}
+
+.edge-ticks {
+  font-size: 10.5px;
+  font-weight: 650;
+  fill: var(--map-label-text);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.edge-label-group.is-active .edge-ticks {
+  fill: var(--accent-ink);
+}
+
+.portal-leader {
+  fill: none;
+  stroke: var(--map-edge-stroke);
+  stroke-width: 1.5;
+  stroke-dasharray: 3 3;
+}
+
+/* ---- 节点卡片（区域 vs 地点） ---- */
 
 .node {
   position: absolute;
-  width: 104px;
-  padding: 9px 8px;
   border: 1px solid var(--line-strong);
+  border-left: 4px solid var(--node-color, var(--accent));
   border-radius: var(--r-md);
   background: var(--panel);
   box-shadow: var(--shadow-1);
-  text-align: center;
-  font-size: 12px;
   cursor: grab;
   user-select: none;
-  transition: box-shadow var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease),
-    transform var(--dur-1) var(--ease);
+  transition:
+    box-shadow var(--dur-1) var(--ease),
+    border-color var(--dur-1) var(--ease),
+    background-color var(--dur-1) var(--ease);
+}
+
+.node.is-zone {
+  width: 152px;
+  min-height: 74px;
+  padding: 10px 10px 9px;
+}
+
+.node.is-place {
+  width: 132px;
+  min-height: 62px;
+  padding: 9px 10px 8px;
 }
 
 .node:hover {
   border-color: var(--accent);
   box-shadow: var(--shadow-2);
-  transform: translateY(-1px);
+  z-index: 4;
 }
 
-.node:active {
+.node.dragging {
   cursor: grabbing;
+  will-change: transform;
+  box-shadow: var(--shadow-3);
+  border-color: var(--accent);
+  z-index: 12;
+  transition: none;
+}
+
+.node-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.node-icon {
+  font-size: 14px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+
+.node-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--node-color, var(--accent));
+  flex: 0 0 auto;
 }
 
 .node .node-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
   font-weight: 650;
   color: var(--text);
-}
-
-.node .node-id {
-  margin-top: 1px;
-  color: var(--muted);
-  font-family: var(--mono);
-  font-size: 10.5px;
-}
-
-/* 名字 / id 再长也只占一行，超出显示省略号：节点尺寸对所有节点必须一致 */
-.node .node-name,
-.node .node-id {
-  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.node-home-tag {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1.55;
+}
+
+.node-meta {
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .node.selected {
   border-color: var(--accent);
   background: var(--accent-soft);
   box-shadow: 0 0 0 3px var(--accent-ring), var(--shadow-2);
-  transform: translateY(-1px);
+  z-index: 5;
+}
+
+.node.just-exited {
+  box-shadow: 0 0 0 4px var(--accent-ring), var(--shadow-2);
+}
+
+/* 当前所在呼吸脉冲信标 */
+@keyframes mapHerePulse {
+  0% {
+    opacity: 0.65;
+    transform: scale(0.99);
+  }
+  70% {
+    opacity: 0;
+    transform: scale(1.08, 1.16);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.08, 1.16);
+  }
 }
 
 .node.here {
-  box-shadow: 0 0 0 3px var(--ok-soft), var(--shadow-2);
+  box-shadow: 0 0 0 2.5px var(--ok-soft), var(--shadow-2);
+}
+
+.node.here::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border: 1.5px solid var(--ok);
+  border-radius: calc(var(--r-md) + 4px);
+  pointer-events: none;
+  animation: mapHerePulse 2.8s var(--ease-out) infinite;
 }
 
 .node.selected.here {
@@ -232,58 +817,157 @@
 
 .node .node-here {
   position: absolute;
-  top: -10px;
+  top: -13px;
   left: 50%;
   transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   padding: 1px 8px;
+  border: 1.5px solid var(--panel);
   border-radius: var(--r-pill);
-  background: var(--accent);
+  background: var(--ok);
   color: #fff;
   font-size: 10px;
   font-weight: 600;
   white-space: nowrap;
-  box-shadow: 0 4px 10px -4px rgba(79, 107, 245, 1);
+  box-shadow: 0 2px 8px -2px rgba(18, 160, 107, 0.55);
+}
+
+.here-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #fff;
 }
 
 .node.other {
-  border-style: dashed;
-  border-color: var(--line);
-  box-shadow: none;
-  opacity: 0.9;
+  opacity: 0.96;
+}
+
+.node.other::after {
+  animation: none;
+  opacity: 0.3;
 }
 
 .node.other .node-here {
-  background: var(--line);
-  color: var(--muted);
-  box-shadow: none;
-  max-width: 150px;
+  background: var(--text-2);
+  color: var(--panel);
+  box-shadow: var(--shadow-1);
+  max-width: 156px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-#map-session {
-  max-width: 240px;
-}
-
 .portal-chip {
   position: absolute;
-  max-width: 260px;
-  padding: 3px 9px;
-  border: 1px dashed var(--line-strong);
+  max-width: 240px;
+  height: auto;
+  padding: 3px 10px;
+  border: 1px dashed var(--map-edge-stroke);
   border-radius: var(--r-pill);
   background: var(--panel);
-  color: var(--muted);
+  color: var(--text-2);
   font-size: 11px;
   cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  box-shadow: var(--shadow-1);
   transition: border-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
 }
 
-.portal-chip:hover {
+#canvas-nodes .portal-chip:hover:not(:disabled) {
   border-color: var(--accent);
+  background: var(--panel);
   color: var(--accent-ink);
+}
+
+/* ---- 右侧属性检查器 ---- */
+
+.map-inspector-card {
+  display: flex;
+  flex-direction: column;
+  padding: 14px 16px;
+}
+
+.map-inspector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.map-inspector-head h2 {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.map-inspector-seg {
+  width: 100%;
+  margin-bottom: 12px;
+}
+
+.map-inspector-seg .seg-item {
+  flex: 1 1 0;
+  justify-content: center;
+}
+
+.map-inspector-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding-right: 2px;
+  animation: mapPanelFade 0.16s var(--ease) both;
+}
+
+@keyframes mapPanelFade {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.map-slider-field .map-slider-val {
+  height: 19px;
+  padding: 0 7px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.map-slider-field input[type="range"] {
+  accent-color: var(--accent);
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0%,
+    var(--accent) var(--pct, 50%),
+    var(--line-strong) var(--pct, 50%),
+    var(--line-strong) 100%
+  );
+  height: 5px;
+  border-radius: var(--r-pill);
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+.map-slider-field input[type="range"]::-webkit-slider-thumb {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid var(--accent);
+  box-shadow: var(--shadow-1);
+  cursor: pointer;
 }
 
 .edge-editor {
@@ -307,7 +991,6 @@
   flex: 0 0 64px;
 }
 
-/* 「走过去 N tick」这一小段整体不能被压扁 */
 .edge-editor .row-item {
   flex: 0 0 auto;
   gap: 5px;
@@ -324,14 +1007,100 @@
   background: var(--bg-inset);
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .canvas-stage.map-anim-enter,
+  .canvas-stage.map-anim-exit,
+  .map-inspector-body,
+  .node.here::after,
+  .map-canvas-shell[data-weather] .map-ambient-layer::before,
+  .map-canvas-shell[data-weather] .map-ambient-layer::after {
+    animation: none !important;
+  }
+}
+
 /* ================================================================== */
-/* 8. 动作库 + 编辑抽屉                                                  */
+/* 8. 动作库 + 分段编辑抽屉                                             */
 /* ================================================================== */
 
-/* 左边一组一组的筛选菜单；右边还是卡片墙 */
+.action-head-bar {
+  margin-bottom: 10px;
+}
+
+.action-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--panel);
+}
+
+.action-filter-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 紧凑型动作简述整理状态条 */
+.action-discovery-strip {
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+
+.action-discovery-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.action-discovery-meta {
+  flex: 1 1 360px;
+  min-width: 0;
+}
+
+.action-discovery-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.action-discovery-summary {
+  margin: 4px 0 0;
+  font-size: 12px;
+}
+
+.action-discovery-actions {
+  flex: 0 0 auto;
+  gap: 6px;
+}
+
+.action-discovery-explain,
+.action-discovery-detail {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+  font-size: 12px;
+}
+
+.action-discovery-explain > summary,
+.action-discovery-detail > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 550;
+  user-select: none;
+}
+
 .action-layout {
   display: grid;
-  grid-template-columns: minmax(180px, 220px) 1fr;
+  grid-template-columns: minmax(192px, 224px) 1fr;
   gap: 12px;
   align-items: start;
 }
@@ -353,9 +1122,10 @@
 }
 
 .action-menu-list .menu-title {
-  padding: 8px 4px 2px;
+  padding: 8px 6px 3px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 11.5px;
+  font-weight: 600;
 }
 
 .action-menu-item {
@@ -363,29 +1133,49 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 6px 8px;
+  height: auto;
+  padding: 7px 9px;
   border: 1px solid transparent;
   border-radius: var(--r-sm);
   background: transparent;
-  color: inherit;
+  color: var(--text-2);
   font: inherit;
+  font-size: 12.5px;
   text-align: left;
   cursor: pointer;
+  white-space: normal;
 }
 
-.action-menu-item:hover {
+.action-menu-item:hover:not(:disabled) {
   background: var(--bg-inset);
+  color: var(--text);
 }
 
-.action-menu-item.active {
-  border-color: rgba(79, 107, 245, 0.38);
+.action-menu-item.active,
+.action-menu-item.active:hover:not(:disabled) {
+  border-color: rgba(76, 141, 255, 0.36);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 650;
+}
+
+.action-menu-count {
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
   background: var(--bg-inset);
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.action-menu-item.active .action-menu-count {
+  background: var(--panel);
   color: var(--accent-ink);
 }
 
 .action-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
   gap: 12px;
 }
 
@@ -393,25 +1183,23 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 13px 14px 11px;
+  gap: 8px;
+  padding: 13px 14px 10px;
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   background: var(--panel);
   box-shadow: var(--shadow-1);
   cursor: pointer;
-  transition: border-color var(--dur-1) var(--ease), box-shadow var(--dur-2) var(--ease),
-    transform var(--dur-2) var(--ease-out);
+  transition: border-color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease);
 }
 
 .action-card:hover {
-  border-color: rgba(79, 107, 245, 0.38);
+  border-color: rgba(76, 141, 255, 0.42);
   box-shadow: var(--shadow-2);
-  transform: translateY(-2px);
 }
 
 .action-card.off {
-  opacity: 0.55;
+  opacity: 0.6;
 }
 
 .action-card .card-head {
@@ -426,23 +1214,14 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 650;
 }
 
-.action-card .card-meta {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--muted);
-}
-
 .action-card .card-desc {
-  min-height: 34px;
+  min-height: 36px;
   font-size: 12px;
-  line-height: 1.65;
+  line-height: 1.55;
   color: var(--muted);
   overflow: hidden;
   display: -webkit-box;
@@ -450,33 +1229,53 @@
   -webkit-box-orient: vertical;
 }
 
-.action-card .card-actions {
+.action-card .card-foot {
   display: flex;
-  justify-content: flex-end;
-  gap: 4px;
-  margin-top: 2px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding-top: 8px;
   border-top: 1px dashed var(--line);
-  opacity: 0.9;
-  transition: opacity var(--dur-1) var(--ease);
 }
 
-.action-card:hover .card-actions {
-  opacity: 1;
+.action-card .card-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-/* 动作开 / 停用：方框勾选在这里读不出"开还是关"，换成开关 */
-.action-card .card-head input[type="checkbox"] {
+.action-card .card-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* 卡片与表格共用的拨动开关 */
+.action-card .card-head input[type="checkbox"],
+input[type="checkbox"].action-table-toggle {
   appearance: none;
   position: relative;
+  display: inline-block;
+  vertical-align: middle;
   width: 30px;
   height: 17px;
+  margin: 0;
+  padding: 0;
+  border: 0;
   border-radius: var(--r-pill);
   background: var(--line-strong);
-  transition: background var(--dur-2) var(--ease);
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background var(--dur-1) var(--ease);
 }
 
-.action-card .card-head input[type="checkbox"]::after {
+.action-card .card-head input[type="checkbox"]::after,
+input[type="checkbox"].action-table-toggle::after {
   content: "";
   position: absolute;
   top: 2px;
@@ -486,15 +1285,22 @@
   border-radius: 50%;
   background: #fff;
   box-shadow: 0 1px 2px rgba(16, 24, 40, 0.3);
-  transition: transform var(--dur-2) var(--ease-out);
+  transition: transform var(--dur-1) var(--ease-out);
 }
 
-.action-card .card-head input[type="checkbox"]:checked {
+.action-card .card-head input[type="checkbox"]:checked,
+input[type="checkbox"].action-table-toggle:checked {
   background: var(--accent);
 }
 
-.action-card .card-head input[type="checkbox"]:checked::after {
+.action-card .card-head input[type="checkbox"]:checked::after,
+input[type="checkbox"].action-table-toggle:checked::after {
   transform: translateX(13px);
+}
+
+input[type="checkbox"].action-table-toggle:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .action-pick {
@@ -504,16 +1310,14 @@
   white-space: nowrap;
 }
 
-/* ---- 抽屉 ---- */
+/* ---- 编辑抽屉与分段页签 ---- */
 
 .drawer-backdrop {
   position: fixed;
   inset: 0;
   z-index: 40;
   background: var(--scrim);
-  backdrop-filter: blur(2px);
-  -webkit-backdrop-filter: blur(2px);
-  animation: fade-in var(--dur-2) var(--ease);
+  animation: fade-in var(--dur-1) var(--ease);
 }
 
 .drawer {
@@ -524,11 +1328,11 @@
   z-index: 41;
   display: flex;
   flex-direction: column;
-  width: min(560px, 94vw);
+  width: min(620px, 94vw);
   background: var(--bg);
   border-left: 1px solid var(--line);
   box-shadow: var(--shadow-3);
-  animation: drawer-in var(--dur-3) var(--ease-out);
+  animation: drawer-in var(--dur-2) var(--ease-out);
 }
 
 .drawer-head {
@@ -541,16 +1345,68 @@
   background: var(--panel);
 }
 
+.drawer-head-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .drawer-head h2 {
   margin: 0;
-  font-size: 14px;
+  font-size: 14.5px;
   font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.action-drawer-seg {
+  margin: 10px 18px 0;
+  width: calc(100% - 36px);
+}
+
+.action-drawer-seg .seg-item {
+  flex: 1 1 0;
+  justify-content: center;
+}
+
+.seg-dot-warn {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
 }
 
 .drawer-body {
   flex: 1;
   overflow: auto;
-  padding: 16px 18px 24px;
+  padding: 14px 18px 24px;
+}
+
+.action-ext-notice {
+  margin-bottom: 12px;
+  padding: 9px 12px;
+  border: 1px solid rgba(76, 141, 255, 0.28);
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.action-empty-panel {
+  padding: 14px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--panel);
+}
+
+.action-quota-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 8px;
 }
 
 .drawer-foot {

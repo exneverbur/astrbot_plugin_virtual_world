@@ -456,19 +456,18 @@ main {
   transition: border-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
 }
 
-.tip:hover {
+.tip:hover,
+.tip:focus-visible {
   border-color: var(--accent);
   color: var(--accent);
+  outline: none;
 }
 
-.tip:hover::after {
-  content: attr(data-tip);
-  position: absolute;
-  left: 50%;
-  bottom: 150%;
-  transform: translateX(-50%);
-  width: max-content;
-  max-width: 320px;
+.floating-tip {
+  position: fixed;
+  z-index: 260;
+  pointer-events: none;
+  max-width: min(320px, calc(100vw - 20px));
   white-space: pre-wrap;
   text-align: left;
   font-size: 12px;
@@ -481,7 +480,6 @@ main {
   border-radius: var(--r-md);
   padding: 9px 11px;
   box-shadow: var(--shadow-2);
-  z-index: 60;
   animation: pop-in var(--dur-2) var(--ease-out);
 }
 

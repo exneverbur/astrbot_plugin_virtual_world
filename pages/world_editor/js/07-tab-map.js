@@ -1,43 +1,200 @@
 /* ================================================================== */
-/* 地图                                                                */
+/* 地图（高性能 GPU 拖拽 + 双层防遮挡 SVG + 避让弧线 + 天气微氛围）        */
 /* ================================================================== */
 
-function renderMap() {
-  updateMapToolbar();
-  renderWeatherBanner();
-  return ui.mapLevel === "world" ? renderWorldMap() : renderZoneMap();
+const MAP_GRID_SIZE = 22;
+const ZONE_CARD_W = 152;
+const ZONE_CARD_H = 74;
+const NODE_CARD_W = 132;
+const NODE_CARD_H = 62;
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+const ZONE_ICON_MAP = {
+  home: "🏡",
+  house: "🏠",
+  room: "🛋️",
+  bedroom: "🛏️",
+  shop: "🛍️",
+  store: "🏪",
+  mall: "🏬",
+  market: "🛒",
+  street: "🛣️",
+  school: "🏫",
+  campus: "🎓",
+  class: "📖",
+  library: "📚",
+  book: "📚",
+  tree: "🌳",
+  park: "🌳",
+  garden: "🌿",
+  forest: "🌲",
+  flower: "🌸",
+  wave: "🌊",
+  beach: "🏖️",
+  sea: "🌊",
+  ocean: "🌊",
+  river: "🏞️",
+  lake: "🏞️",
+  cafe: "☕",
+  coffee: "☕",
+  tea: "🍵",
+  food: "🍜",
+  restaurant: "🍽️",
+  bar: "🍸",
+  office: "🏢",
+  work: "💼",
+  company: "🏢",
+  station: "🚉",
+  subway: "🚇",
+  train: "🚆",
+  hospital: "🏥",
+  clinic: "🏥",
+  cinema: "🎬",
+  movie: "🎬",
+  game: "🎮",
+  gym: "🏋️",
+  mountain: "⛰️",
+  hill: "⛰️",
+  temple: "⛩️",
+  church: "⛪",
+  night: "🌙",
+  star: "⭐",
+};
+
+let mapDragEndedAt = 0;
+let mapControlsBound = false;
+let mapEdgeRecords = [];
+let mapPortalRecords = [];
+let mapCurrentItemsById = {};
+let mapActiveCardW = ZONE_CARD_W;
+let mapActiveCardH = ZONE_CARD_H;
+
+/** 将配置里的英文关键词（如 home/wave）规范映射为 Emoji，避免直接把英文标识拼在名称前。 */
+function resolveZoneIcon(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "🗺️";
+  const lower = text.toLowerCase();
+  if (ZONE_ICON_MAP[lower]) return ZONE_ICON_MAP[lower];
+  // 未收录的纯 ASCII 标识符（字母/数字/下划线/短横线）统一兜底为地图图标
+  if (/^[a-z0-9_-]+$/i.test(text)) return "🗺️";
+  return text;
 }
 
-/** 天气图标：按描述里的关键词猜一个，猜不到就用通用的。 */
+/** 当前地图缩放倍数（0.5 ~ 1.5）。 */
+function mapZoom() {
+  const z = Number(ui.mapZoom);
+  return Number.isFinite(z) && z >= 0.5 && z <= 1.5 ? z : 1;
+}
+
+/** 根据天气描述推断微氛围类型。 */
+function resolveWeatherKey(desc) {
+  const text = String(desc || "");
+  if (/雷/.test(text)) return "storm";
+  if (/雪|冰/.test(text)) return "snow";
+  if (/雨/.test(text)) return "rain";
+  if (/雾|霾/.test(text)) return "fog";
+  if (/阴|云/.test(text)) return "cloudy";
+  if (/晴/.test(text)) return "clear";
+  return "default";
+}
+
+/** 结合当前小时推断昼夜时段。 */
+function resolveDayPhase() {
+  const hour = new Date().getHours();
+  if (hour >= 6 && hour < 17) return "day";
+  if (hour >= 17 && hour < 20) return "dusk";
+  return "night";
+}
+
+const AMBIENT_WEATHER_LABELS = {
+  clear: "晴朗",
+  cloudy: "多云",
+  rain: "微雨",
+  storm: "雷雨",
+  snow: "飘雪",
+  fog: "薄雾",
+  default: "常景",
+};
+
+const AMBIENT_TIME_LABELS = {
+  day: "昼",
+  dusk: "暮",
+  night: "夜",
+};
+
+/** 更新画布的天气与昼夜微氛围层（可由右下角「氛围」按钮即时开关）。 */
+function applyMapAmbient() {
+  const shell = $("map-canvas-shell");
+  const badge = $("map-ambient-badge");
+  const toggleBtn = $("map-ambient-toggle");
+  const enabled = ui.mapAmbient !== false;
+  const weather = (ui.config && ui.config.weather) || {};
+  const wKey = resolveWeatherKey(weather.desc || weather.text || "");
+  const tKey = resolveDayPhase();
+
+  if (shell) {
+    shell.dataset.weather = wKey;
+    shell.dataset.time = tKey;
+    shell.dataset.ambient = enabled ? "on" : "off";
+  }
+  if (toggleBtn) {
+    toggleBtn.classList.toggle("on", enabled);
+    toggleBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
+  }
+  if (badge) {
+    badge.classList.toggle("hidden", !enabled);
+    if (enabled) {
+      const icon = weatherIcon(weather.desc || weather.text || "");
+      const wName = AMBIENT_WEATHER_LABELS[wKey] || "常景";
+      const tName = AMBIENT_TIME_LABELS[tKey] || "昼";
+      badge.textContent = `${icon} ${wName} · ${tName}`;
+    }
+  }
+}
+
+/** 渲染整张地图（含工具条、天气栏、微氛围与画布节点/连线）。 */
+function renderMap() {
+  if (typeof bindMapInteractiveControls === "function") {
+    bindMapInteractiveControls();
+  }
+  updateMapToolbar();
+  renderWeatherBanner();
+  applyMapAmbient();
+  if (ui.mapLevel === "world") {
+    renderWorldMap();
+  } else {
+    renderZoneMap();
+  }
+  applyCanvasScaleAndTransition();
+}
+
+/** 天气图标：根据天气关键词匹配图标。 */
 function weatherIcon(desc) {
   const text = String(desc || "");
   if (/雷/.test(text)) return "⛈";
   if (/雪|冰/.test(text)) return "❄️";
   if (/雨/.test(text)) return "🌧";
   if (/雾|霾/.test(text)) return "🌫";
-  if (/阴/.test(text)) return "☁️";
-  if (/云/.test(text)) return "⛅";
+  if (/阴|云/.test(text)) return "☁️";
   if (/晴/.test(text)) return "☀️";
   return "🌤";
 }
 
-/** "多久之前"由前端算：她那边是按自然日算的（今天说小时、昨天前天直说）。 */
+/** 将时间戳格式化为书面化的更新时间说明。 */
 function weatherAge(at) {
   const stamp = Number(at);
   if (!Number.isFinite(stamp) || stamp <= 0) return "";
   const now = new Date();
   const then = new Date(stamp * 1000);
   const hours = (now.getTime() - then.getTime()) / 3600000;
-  if (hours < 1) return "刚刚查的";
+  if (hours < 1) return "刚刚更新";
   const startOfDay = (date) => new Date(date.getFullYear(), date.getMonth(), date.getDate());
   const days = Math.round((startOfDay(now) - startOfDay(then)) / 86400000);
-  if (days <= 0) return `${Math.floor(hours)} 小时前查的`;
-  if (days === 1) return "昨天查的";
-  if (days === 2) return "前天查的";
-  return `${days} 天前查的`;
+  if (days <= 0) return `${Math.floor(hours)} 小时前更新`;
+  return `${days} 天前更新`;
 }
 
-/** 地图页顶部的天气条：数据来自 /config 的 weather 字段。 */
+/** 地图顶部实时天气栏：数据来自 /config 的 weather 字段。 */
 function renderWeatherBanner() {
   const box = $("map-weather");
   if (!box) return;
@@ -47,26 +204,35 @@ function renderWeatherBanner() {
   const age = $("map-weather-age");
   if (!text) {
     box.classList.remove("hidden");
-    $("map-weather-icon").textContent = "🌤";
-    main.textContent = "还没有天气记录";
-    main.className = "weather-main muted";
-    age.textContent = "";
+    if ($("map-weather-icon")) $("map-weather-icon").textContent = "🌤";
+    if (main) {
+      main.textContent = "暂无天气记录";
+      main.className = "weather-main muted";
+    }
+    if (age) age.textContent = "";
+    applyMapAmbient();
     return;
   }
   box.classList.remove("hidden");
   box.setAttribute("title", text);
-  $("map-weather-icon").textContent = weatherIcon(weather.desc);
-  main.className = "weather-main";
-  const head = [weather.city, weather.desc, weather.temp].filter(Boolean).join(" ");
-  main.textContent = head || text;
-  const rest = head && text !== head ? text : "";
-  age.innerHTML = "";
-  if (rest) {
-    age.appendChild(el("span", "weather-line", rest));
-    age.appendChild(el("span", "", " · "));
+  if ($("map-weather-icon")) {
+    $("map-weather-icon").textContent = weatherIcon(weather.desc || text);
   }
-  age.appendChild(el("span", "", weatherAge(weather.at)));
-  if (!head) main.textContent = text;
+  const head = [weather.city, weather.desc, weather.temp].filter(Boolean).join(" ");
+  if (main) {
+    main.className = "weather-main";
+    main.textContent = head || text;
+  }
+  const rest = head && text !== head ? text : "";
+  if (age) {
+    age.innerHTML = "";
+    if (rest) {
+      age.appendChild(el("span", "weather-line", rest));
+      age.appendChild(el("span", "", " · "));
+    }
+    age.appendChild(el("span", "", weatherAge(weather.at)));
+  }
+  applyMapAmbient();
 }
 
 async function refreshWeatherNow() {
@@ -75,7 +241,6 @@ async function refreshWeatherNow() {
   button.disabled = true;
   button.textContent = "查询中…";
   try {
-    // 天气是全局的（后端不要求 session），但顺手把当前选中的会话带上，便于排查
     const session =
       ($("map-session") && $("map-session").value) ||
       ($("status-session") && $("status-session").value) ||
@@ -88,171 +253,619 @@ async function refreshWeatherNow() {
       ui.config.weather = data.weather;
     }
     renderWeatherBanner();
-    // 插件页在 sandbox iframe 里，window.alert 会被拦掉；统一用页面内的 toast
-    if (data && data.note) {
-      toast(data.note);
-    } else {
-      toast("天气已更新");
-    }
+    toast((data && data.note) || "天气已更新");
   } catch (error) {
-    toast(`查天气失败：${error.message || error}`);
+    toast(`查询天气失败：${error.message || error}`);
   } finally {
     button.disabled = false;
     button.textContent = "刷新";
   }
 }
 
-/** 世界地图：只画区域节点和区域之间的连线。 */
+/** 创建 SVG defs 中的路线箭头标记。 */
+function appendSvgDefs(svg) {
+  const defs = document.createElementNS(SVG_NS, "defs");
+
+  const makeMarker = (id, className) => {
+    const marker = document.createElementNS(SVG_NS, "marker");
+    marker.setAttribute("id", id);
+    marker.setAttribute("viewBox", "0 0 10 10");
+    marker.setAttribute("refX", "8");
+    marker.setAttribute("refY", "5");
+    marker.setAttribute("markerWidth", "6");
+    marker.setAttribute("markerHeight", "6");
+    marker.setAttribute("orient", "auto-start-reverse");
+    const poly = document.createElementNS(SVG_NS, "path");
+    poly.setAttribute("d", "M 1 1.5 L 8.5 5 L 1 8.5 z");
+    poly.setAttribute("class", className);
+    marker.appendChild(poly);
+    return marker;
+  };
+
+  defs.appendChild(makeMarker("map-arrow", "map-arrow-head"));
+  defs.appendChild(makeMarker("map-arrow-active", "map-arrow-head is-active"));
+  svg.appendChild(defs);
+}
+
+/**
+ * 计算二次贝塞尔曲线路径与标签中心坐标。
+ * 若线段中段穿过第三方节点卡片附近，则自动增大法向弓起弧度，绕开中间卡片及直连边的 tick 标签。
+ */
+function buildCurvedEdgeGeometry(x1, y1, x2, y2, pairIndex, pairTotal, obstacles) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const dist = Math.hypot(dx, dy) || 1;
+  // 统一法向量朝向（优先向上弓起），保证同向/反向视觉稳定
+  let nx = -dy / dist;
+  let ny = dx / dist;
+  if (ny > 0.1 || (Math.abs(ny) <= 0.1 && nx < 0)) {
+    nx = -nx;
+    ny = -ny;
+  }
+
+  let curve = 0;
+  if (pairTotal > 1) {
+    const step = 30;
+    const centered = pairIndex - (pairTotal - 1) / 2;
+    curve = centered * step;
+  } else {
+    curve = Math.min(14, Math.max(6, dist * 0.04));
+  }
+
+  // 检查同层中是否有第三张卡片挡在线段中间区域
+  if (Array.isArray(obstacles) && obstacles.length) {
+    const ux = dx / dist;
+    const uy = dy / dist;
+    let blocked = false;
+    for (let i = 0; i < obstacles.length; i += 1) {
+      const obs = obstacles[i];
+      const ox = obs.cx - x1;
+      const oy = obs.cy - y1;
+      const proj = ox * ux + oy * uy;
+      if (proj > dist * 0.14 && proj < dist * 0.86) {
+        const perp = Math.abs(ox * nx + oy * ny);
+        if (perp < 54) {
+          blocked = true;
+          break;
+        }
+      }
+    }
+    if (blocked) {
+      const baseAvoid = 76 + pairIndex * 24;
+      curve = curve < 0 ? -Math.max(Math.abs(curve), baseAvoid) : Math.max(curve, baseAvoid);
+    }
+  }
+
+  const mx = (x1 + x2) / 2;
+  const my = (y1 + y2) / 2;
+  const cx = mx + nx * curve;
+  const cy = my + ny * curve;
+
+  // 二次贝塞尔 t=0.5 处的真实中点：(P0 + 2*C + P1) / 4
+  const lx = (x1 + 2 * cx + x2) / 4;
+  const ly = (y1 + 2 * cy + y2) / 4;
+
+  // 箭头略微退让卡片中心区域
+  const shorten = Math.min(28, dist * 0.16);
+  const sx = x1 + (dx / dist) * shorten;
+  const sy = y1 + (dy / dist) * shorten;
+  const ex = x2 - (dx / dist) * shorten;
+  const ey = y2 - (dy / dist) * shorten;
+
+  return {
+    d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
+    lx,
+    ly,
+  };
+}
+
+/** 收集与当前边无关的其他卡片中心点，供连线自动绕开中间节点。 */
+function obstaclesForEdge(fromId, toId) {
+  const list = [];
+  const halfW = mapActiveCardW / 2;
+  const halfH = mapActiveCardH / 2;
+  Object.keys(mapCurrentItemsById).forEach((id) => {
+    if (id === fromId || id === toId) return;
+    const item = mapCurrentItemsById[id];
+    list.push({ cx: num(item.x) + halfW, cy: num(item.y) + halfH });
+  });
+  return list;
+}
+
+/** 根据当前模型坐标就地计算某条边记录的最新几何与更新 DOM。 */
+function syncEdgeRecordGeometry(rec) {
+  const from = mapCurrentItemsById[rec.fromId];
+  const to = mapCurrentItemsById[rec.toId];
+  if (!from || !to) return;
+  const halfW = mapActiveCardW / 2;
+  const halfH = mapActiveCardH / 2;
+  const geom = buildCurvedEdgeGeometry(
+    num(from.x) + halfW,
+    num(from.y) + halfH,
+    num(to.x) + halfW,
+    num(to.y) + halfH,
+    rec.pairIndex,
+    rec.pairTotal,
+    obstaclesForEdge(rec.fromId, rec.toId),
+  );
+  rec.pathEl.setAttribute("d", geom.d);
+  if (rec.rectEl && rec.textEl) {
+    rec.rectEl.setAttribute("x", (geom.lx - rec.estWidth / 2).toFixed(1));
+    rec.rectEl.setAttribute("y", (geom.ly - 10).toFixed(1));
+    rec.textEl.setAttribute("x", geom.lx.toFixed(1));
+    rec.textEl.setAttribute("y", (geom.ly + 3).toFixed(1));
+  }
+}
+
+/** 在严格双层（#map-edges-layer 底线层 + #map-labels-layer 顶层标签层）中绘制单条路线。 */
+function drawSvgEdge(edgesLayer, labelsLayer, spec) {
+  const { fromId, toId, pairIndex, pairTotal, bidirectional, labelText, tooltip, isPortal } = spec;
+
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute(
+    "class",
+    `map-edge${bidirectional ? "" : " is-oneway"}${isPortal ? " is-portal" : ""}`,
+  );
+  path.dataset.from = String(fromId || "");
+  path.dataset.to = String(toId || "");
+  if (!bidirectional) {
+    path.setAttribute("marker-end", "url(#map-arrow)");
+  }
+  if (tooltip) {
+    const title = document.createElementNS(SVG_NS, "title");
+    title.textContent = tooltip;
+    path.appendChild(title);
+  }
+  edgesLayer.appendChild(path);
+
+  let labelGroup = null;
+  let rect = null;
+  let text = null;
+  let estWidth = 0;
+
+  if (labelText) {
+    labelGroup = document.createElementNS(SVG_NS, "g");
+    labelGroup.setAttribute("class", "edge-label-group");
+    labelGroup.dataset.from = String(fromId || "");
+    labelGroup.dataset.to = String(toId || "");
+    estWidth = Math.max(40, labelText.length * 6.8 + 16);
+
+    rect = document.createElementNS(SVG_NS, "rect");
+    rect.setAttribute("width", estWidth.toFixed(1));
+    rect.setAttribute("height", "20");
+    rect.setAttribute("rx", "10");
+    rect.setAttribute("class", "edge-label-bg");
+    labelGroup.appendChild(rect);
+
+    text = document.createElementNS(SVG_NS, "text");
+    text.setAttribute("text-anchor", "middle");
+    text.setAttribute("class", "edge-ticks");
+    text.textContent = labelText;
+    labelGroup.appendChild(text);
+
+    // 永远加入顶层标签组，绝不被后续连线路径覆盖
+    labelsLayer.appendChild(labelGroup);
+  }
+
+  const record = {
+    fromId,
+    toId,
+    pairIndex,
+    pairTotal,
+    pathEl: path,
+    labelGroupEl: labelGroup,
+    rectEl: rect,
+    textEl: text,
+    estWidth,
+  };
+  syncEdgeRecordGeometry(record);
+  mapEdgeRecords.push(record);
+}
+
+/** 高亮选中/悬停节点的直连边；非悬停静息态不暗化未选中路线，确保全图路线始终清晰可见。 */
+function updateMapEdgeHighlights() {
+  const selectedId = (ui.mapLevel === "world" ? ui.selectedZone : ui.selectedNode) || "";
+  const hoverId = ui.mapHoverId || "";
+  const focusId = hoverId || selectedId;
+  const shouldDimOthers = Boolean(hoverId);
+
+  mapEdgeRecords.forEach((rec) => {
+    const matchFocus = Boolean(focusId) && (rec.fromId === focusId || rec.toId === focusId);
+    rec.pathEl.classList.toggle("is-active", matchFocus);
+    rec.pathEl.classList.toggle("is-dim", shouldDimOthers && !matchFocus);
+    if (rec.pathEl.classList.contains("is-oneway")) {
+      rec.pathEl.setAttribute(
+        "marker-end",
+        matchFocus ? "url(#map-arrow-active)" : "url(#map-arrow)",
+      );
+    }
+    if (rec.labelGroupEl) {
+      rec.labelGroupEl.classList.toggle("is-active", matchFocus);
+      rec.labelGroupEl.classList.toggle("is-dim", shouldDimOthers && !matchFocus);
+    }
+  });
+}
+
+/** 仅重建 SVG 双层结构（底线层 + 顶层标签层）并同步跨区引线。 */
+function redrawMapEdgesOnly() {
+  const svg = $("canvas-edges");
+  const container = $("canvas-nodes");
+  if (!svg || !container) return;
+  svg.innerHTML = "";
+  mapEdgeRecords = [];
+  mapPortalRecords = [];
+  appendSvgDefs(svg);
+
+  const edgesLayer = document.createElementNS(SVG_NS, "g");
+  edgesLayer.setAttribute("id", "map-edges-layer");
+  const labelsLayer = document.createElementNS(SVG_NS, "g");
+  labelsLayer.setAttribute("id", "map-labels-layer");
+  svg.appendChild(edgesLayer);
+  svg.appendChild(labelsLayer);
+
+  if (ui.mapLevel === "world") {
+    mapActiveCardW = ZONE_CARD_W;
+    mapActiveCardH = ZONE_CARD_H;
+    const byId = {};
+    zones().forEach((z) => {
+      byId[z.id] = z;
+    });
+    mapCurrentItemsById = byId;
+
+    const pairTotals = {};
+    zoneEdges().forEach((edge) => {
+      if (!byId[edge.from_zone] || !byId[edge.to_zone]) return;
+      const key = [edge.from_zone, edge.to_zone].sort().join("|");
+      pairTotals[key] = (pairTotals[key] || 0) + 1;
+    });
+    const pairIdx = {};
+    zoneEdges().forEach((edge) => {
+      if (!byId[edge.from_zone] || !byId[edge.to_zone]) return;
+      const key = [edge.from_zone, edge.to_zone].sort().join("|");
+      const idx = pairIdx[key] || 0;
+      pairIdx[key] = idx + 1;
+      const bidi = edge.bidirectional !== false;
+      drawSvgEdge(edgesLayer, labelsLayer, {
+        fromId: edge.from_zone,
+        toId: edge.to_zone,
+        pairIndex: idx,
+        pairTotal: pairTotals[key] || 1,
+        bidirectional: bidi,
+        labelText: `${num(edge.ticks, 1)} tick`,
+        tooltip: `${nodeLabel(edge.from_node)} ${bidi ? "↔" : "→"} ${nodeLabel(edge.to_node)}（耗时 ${num(edge.ticks, 1)} tick）`,
+        isPortal: true,
+      });
+    });
+  } else {
+    mapActiveCardW = NODE_CARD_W;
+    mapActiveCardH = NODE_CARD_H;
+    const zoneId = ui.selectedZone;
+    const inside = nodesInZone(zoneId);
+    const byId = {};
+    inside.forEach((n) => {
+      byId[n.id] = n;
+    });
+    mapCurrentItemsById = byId;
+
+    const pairTotals = {};
+    edges().forEach((edge) => {
+      if (!byId[edge.from] || !byId[edge.to]) return;
+      const key = [edge.from, edge.to].sort().join("|");
+      pairTotals[key] = (pairTotals[key] || 0) + 1;
+    });
+    const pairIdx = {};
+    edges().forEach((edge) => {
+      if (!byId[edge.from] || !byId[edge.to]) return;
+      const key = [edge.from, edge.to].sort().join("|");
+      const idx = pairIdx[key] || 0;
+      pairIdx[key] = idx + 1;
+      const bidi = edge.bidirectional !== false;
+      drawSvgEdge(edgesLayer, labelsLayer, {
+        fromId: edge.from,
+        toId: edge.to,
+        pairIndex: idx,
+        pairTotal: pairTotals[key] || 1,
+        bidirectional: bidi,
+        labelText: `${num(edge.ticks, 1)} tick`,
+        tooltip: `${nodeLabel(edge.from)} ${bidi ? "↔" : "→"} ${nodeLabel(edge.to)}（耗时 ${num(edge.ticks, 1)} tick）`,
+        isPortal: false,
+      });
+    });
+
+    const anchorCounts = {};
+    document.querySelectorAll("#canvas-nodes .portal-chip").forEach((chip) => {
+      const here = chip.dataset.here || "";
+      const anchor = byId[here];
+      if (!anchor) return;
+      const nth = anchorCounts[here] || 0;
+      anchorCounts[here] = nth + 1;
+      const cx = num(anchor.x) + 12;
+      const cy = num(anchor.y) + NODE_CARD_H + 16 + nth * 28;
+      chip.style.left = `${cx}px`;
+      chip.style.top = `${cy}px`;
+      chip.style.transform = "";
+
+      const leader = document.createElementNS(SVG_NS, "path");
+      const ax = num(anchor.x) + 22;
+      const ay = num(anchor.y) + NODE_CARD_H;
+      leader.setAttribute("d", `M ${ax} ${ay} Q ${ax} ${cy + 10} ${cx} ${cy + 11}`);
+      leader.setAttribute("class", "portal-leader");
+      edgesLayer.appendChild(leader);
+      mapPortalRecords.push({ here, nth, chipEl: chip, leaderEl: leader });
+    });
+  }
+  updateMapEdgeHighlights();
+}
+
+/** 拖拽过程中就地更新相连的边与跨区引线，零 DOM 销毁与重建，保持 60fps 顺滑。 */
+function updateConnectedEdgesInPlace(movedId, dxFromOrigin, dyFromOrigin) {
+  mapEdgeRecords.forEach((rec) => {
+    // 若附近节点也经过该边中间，统一在 rAF 内就地刷新曲线路径与胶囊坐标（成本极低）
+    syncEdgeRecordGeometry(rec);
+  });
+  mapPortalRecords.forEach((p) => {
+    if (p.here !== movedId) return;
+    const anchor = mapCurrentItemsById[p.here];
+    if (!anchor) return;
+    const cx = num(anchor.x) + 12;
+    const cy = num(anchor.y) + NODE_CARD_H + 16 + p.nth * 28;
+    const ax = num(anchor.x) + 22;
+    const ay = num(anchor.y) + NODE_CARD_H;
+    p.chipEl.style.transform = `translate3d(${dxFromOrigin}px, ${dyFromOrigin}px, 0)`;
+    p.leaderEl.setAttribute("d", `M ${ax} ${ay} Q ${ax} ${cy + 10} ${cx} ${cy + 11}`);
+  });
+}
+
+/** 同步舞台缩放尺寸与一次性进入/退出动画类。 */
+function applyCanvasScaleAndTransition() {
+  const stage = $("canvas-stage");
+  const container = $("canvas-nodes");
+  const svg = $("canvas-edges");
+  const canvas = $("canvas");
+  if (!stage || !container || !svg) return;
+
+  const zoom = mapZoom();
+  const baseW = Number(container.dataset.baseWidth) || 760;
+  const baseH = Number(container.dataset.baseHeight) || 440;
+  stage.style.width = `${Math.round(baseW * zoom)}px`;
+  stage.style.height = `${Math.round(baseH * zoom)}px`;
+  container.style.transform = `scale(${zoom})`;
+  container.style.transformOrigin = "0 0";
+  svg.style.transform = `scale(${zoom})`;
+  svg.style.transformOrigin = "0 0";
+
+  if (canvas) {
+    const grid = (MAP_GRID_SIZE * zoom).toFixed(2);
+    canvas.style.backgroundSize = `${grid}px ${grid}px`;
+  }
+  const readout = $("map-zoom-reset");
+  if (readout) {
+    readout.textContent = `${Math.round(zoom * 100)}%`;
+  }
+  const snapBtn = $("map-snap-toggle");
+  if (snapBtn) {
+    const on = Boolean(ui.mapSnapGrid);
+    snapBtn.classList.toggle("on", on);
+    snapBtn.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+
+  if (ui.mapTransition === "enter" || ui.mapTransition === "exit") {
+    const cls = ui.mapTransition === "enter" ? "map-anim-enter" : "map-anim-exit";
+    ui.mapTransition = "";
+    stage.classList.remove("map-anim-enter", "map-anim-exit");
+    void stage.offsetWidth;
+    stage.classList.add(cls);
+    stage.addEventListener(
+      "animationend",
+      () => {
+        stage.classList.remove("map-anim-enter", "map-anim-exit");
+      },
+      { once: true },
+    );
+  }
+}
+
+/**
+ * 按「独立角色（会话组 / 未分组会话）」归并当前在线位置：
+ * 同一个会话组下若有多个群或私聊，均代表同一个人格，只计算一次位置。
+ * 默认仅返回当前所选会话/组的位置；勾选「显示其他角色」时一并展示其他独立角色。
+ */
+function mapPersonaPositions() {
+  const focusSession = $("map-session") ? String($("map-session").value || "") : "";
+  const showAll = $("map-show-all") ? Boolean($("map-show-all").checked) : false;
+  const focusGroup = typeof groupOwning === "function" ? groupOwning(focusSession) : null;
+  const focusKey = focusGroup
+    ? `group:${focusGroup.id}`
+    : focusSession
+      ? `session:${focusSession}`
+      : "";
+
+  const byPersona = new Map();
+  (ui.overview || []).forEach((item) => {
+    if (!item || !item.node_id) return;
+    const ownerGroup =
+      typeof groupOwning === "function" ? groupOwning(item.session_id) : null;
+    const personaKey = ownerGroup
+      ? `group:${ownerGroup.id}`
+      : `session:${item.session_id}`;
+    const personaLabel = ownerGroup
+      ? String(ownerGroup.name || ownerGroup.id || "")
+      : sessionShortName(item.session_id);
+    const isFocused = Boolean(focusKey) && personaKey === focusKey;
+
+    const existing = byPersona.get(personaKey);
+    const preferThis =
+      !existing ||
+      item.session_id === focusSession ||
+      (ownerGroup && item.session_id === String(ownerGroup.main_session || ""));
+    if (preferThis) {
+      byPersona.set(personaKey, {
+        ...item,
+        personaKey,
+        personaLabel,
+        isFocused,
+      });
+    }
+  });
+
+  const list = Array.from(byPersona.values());
+  if (showAll || !focusKey) return list;
+  return list.filter((item) => item.isFocused);
+}
+
+/** 世界地图：渲染各区域卡片及跨区连接路线。 */
 function renderWorldMap() {
   const container = $("canvas-nodes");
   const svg = $("canvas-edges");
+  if (!container || !svg) return;
   container.innerHTML = "";
   svg.innerHTML = "";
 
-  const focusSession = $("map-session") ? $("map-session").value : "";
-  const showAll = $("map-show-all") ? $("map-show-all").checked : false;
-  const positions = (ui.overview || []).filter(
-    (item) => item.node_id && (showAll || item.session_id === focusSession),
-  );
+  const positions = mapPersonaPositions();
   const zoneOfSession = (item) => {
     const node = nodes().find((row) => row.id === item.node_id);
     return node ? zoneOfNode(node) : "";
   };
 
-  const canvas = $("canvas");
   const maxX = zones().reduce((acc, zone) => Math.max(acc, num(zone.x)), 0);
   const maxY = zones().reduce((acc, zone) => Math.max(acc, num(zone.y)), 0);
-  // 尺寸给"里面的内容层"，不给画布本身：
-  // 给画布设 min-width 会让它撑破栅格列、盖住右侧属性面板（节点拉远时必现）。
-  const mapWidth = Math.max(720, maxX + 200);
-  const mapHeight = Math.max(380, maxY + 120);
+  const mapWidth = Math.max(760, maxX + ZONE_CARD_W + 120);
+  const mapHeight = Math.max(420, maxY + ZONE_CARD_H + 100);
+  container.dataset.baseWidth = String(mapWidth);
+  container.dataset.baseHeight = String(mapHeight);
   container.style.width = `${mapWidth}px`;
   container.style.height = `${mapHeight}px`;
   svg.setAttribute("width", String(mapWidth));
   svg.setAttribute("height", String(mapHeight));
 
-  const byId = {};
-  zones().forEach((zone) => {
-    byId[zone.id] = zone;
-  });
-
-  const seen = {};
-  zoneEdges().forEach((edge) => {
-    const from = byId[edge.from_zone];
-    const to = byId[edge.to_zone];
-    if (!from || !to) return;
-    // 连线跟着主题的灰阶走，别写死颜色
-    const linkColor = getComputedStyle(document.body).getPropertyValue("--muted").trim() || "#7f8ea8";
-    const key = [edge.from_zone, edge.to_zone].sort().join("|");
-    seen[key] = (seen[key] || 0) + 1;
-    const offset = (seen[key] - 1) * 12;
-    const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
-    line.setAttribute("x1", num(from.x) + 48);
-    line.setAttribute("y1", num(from.y) + 20);
-    line.setAttribute("x2", num(to.x) + 48);
-    line.setAttribute("y2", num(to.y) + 20);
-    line.setAttribute("stroke", linkColor);
-    line.setAttribute("stroke-width", "2");
-    if (!edge.bidirectional) line.setAttribute("stroke-dasharray", "6 4");
-    svg.appendChild(line);
-    const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
-    title.textContent =
-      `${nodeLabel(edge.from_node)} ↔ ${nodeLabel(edge.to_node)}（${num(edge.ticks, 1)} tick）`;
-    line.appendChild(title);
-    const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
-    label.setAttribute("x", (num(from.x) + num(to.x)) / 2 + 48 + offset);
-    label.setAttribute("y", (num(from.y) + num(to.y)) / 2 + 16 + offset);
-    label.setAttribute("text-anchor", "middle");
-    label.setAttribute("class", "edge-ticks");
-    label.textContent = `${nodeLabel(edge.from_node)} ↔ ${nodeLabel(edge.to_node)}`;
-    svg.appendChild(label);
-  });
+  const exitedZone = ui.mapLastExitedZone || "";
+  if (exitedZone) ui.mapLastExitedZone = "";
 
   zones().forEach((zone) => {
-    const box = el("div", "node");
+    const box = el("div", "node is-zone");
     if (zone.id === ui.selectedZone) box.classList.add("selected");
+    if (zone.id === exitedZone) {
+      box.classList.add("just-exited");
+      setTimeout(() => box.classList.remove("just-exited"), 1100);
+    }
+
     const inside = nodesInZone(zone.id);
+    const portalCount = zoneEdges().filter(
+      (edge) => edge.from_zone === zone.id || edge.to_zone === zone.id,
+    ).length;
     const markers = positions.filter((item) => zoneOfSession(item) === zone.id);
     if (markers.length) {
       box.classList.add("here");
-      const focused = markers.some((item) => item.session_id === focusSession);
-      const label = focused
-        ? markers.length > 1
-          ? `她在这个区域（共 ${markers.length} 个会话）`
-          : "她在这个区域"
-        : `${markers.length} 个会话在这个区域`;
-      if (!focused) box.classList.add("other");
-      const badge = el("div", "node-here", label);
+      const focused = markers.some((item) => item.isFocused);
+      let labelText = "";
+      if (focused) {
+        labelText = markers.length > 1 ? `当前位于此区（共 ${markers.length} 位）` : "当前位于此区";
+      } else if (markers.length === 1) {
+        labelText = markers[0].personaLabel;
+        box.classList.add("other");
+      } else {
+        labelText = `${markers.length} 位角色位于此区`;
+        box.classList.add("other");
+      }
+      const badge = el("div", "node-here");
+      badge.appendChild(el("span", "here-dot"));
+      badge.appendChild(el("span", "", labelText));
       badge.setAttribute(
         "title",
         markers
-          .map(
-            (item) =>
-              `${sessionShortName(item.session_id)}：${nodeLabel(item.node_id)}`,
-          )
+          .map((item) => `${item.personaLabel}：${nodeLabel(item.node_id)}`)
           .join("\n"),
       );
       box.appendChild(badge);
     }
+
     box.style.left = `${num(zone.x)}px`;
     box.style.top = `${num(zone.y)}px`;
-    box.style.borderColor = zone.color || "";
+    if (zone.color) box.style.setProperty("--node-color", zone.color);
     box.dataset.id = zone.id;
     box.dataset.kind = "zone";
-    box.appendChild(el("div", "node-name", zone.name || zone.id));
-    box.appendChild(el("div", "node-id", `${zone.id}｜${inside.length} 个地点`));
-    box.addEventListener("mousedown", (event) => startDrag(event, zone));
-    // 单击只切选中态（重建 DOM 会让双击永远打不到同一个元素）
-    box.addEventListener("click", () => selectZone(zone.id));
+
+    const head = el("div", "node-head");
+    head.appendChild(el("span", "node-icon", resolveZoneIcon(zone.icon)));
+    head.appendChild(el("span", "node-name", zone.name || zone.id));
+    if (zone.is_home) {
+      head.appendChild(el("span", "node-home-tag", "住所"));
+    }
+    box.appendChild(head);
+    box.appendChild(
+      el("div", "node-meta", `${inside.length} 处地点 · ${portalCount} 条跨区通道`),
+    );
+
+    box.addEventListener("mousedown", (event) => startDrag(event, zone, box, "zone"));
+    box.addEventListener("mouseenter", () => {
+      ui.mapHoverId = zone.id;
+      updateMapEdgeHighlights();
+    });
+    box.addEventListener("mouseleave", () => {
+      if (ui.mapHoverId === zone.id) {
+        ui.mapHoverId = "";
+        updateMapEdgeHighlights();
+      }
+    });
+    box.addEventListener("click", (event) => {
+      if (Date.now() - mapDragEndedAt < 180) return;
+      event.stopPropagation();
+      selectZone(zone.id);
+    });
     box.addEventListener("dblclick", (event) => {
       event.preventDefault();
       enterZone(zone.id);
     });
     container.appendChild(box);
   });
+
+  redrawMapEdgesOnly();
 }
 
-/** 选中一个区域：只更新高亮和右侧表单，不重画地图。 */
+/** 选中区域（仅同步高亮和右侧检查器，不重建画布节点）。 */
 function selectZone(zoneId) {
   ui.selectedZone = zoneId;
   document.querySelectorAll("#canvas-nodes .node[data-kind='zone']").forEach((item) => {
     item.classList.toggle("selected", item.dataset.id === zoneId);
   });
+  updateMapEdgeHighlights();
   renderNodeForm();
 }
 
-/** 选中一个地点（区域地图里用）。 */
+/** 选中区域内的地点。 */
 function selectNode(nodeId) {
   ui.selectedNode = nodeId;
   document.querySelectorAll("#canvas-nodes .node[data-kind='node']").forEach((item) => {
     item.classList.toggle("selected", item.dataset.id === nodeId);
   });
+  updateMapEdgeHighlights();
   renderNodeForm();
 }
 
-/** 区域地图：只画这个区域里的地点、区域内的连线，以及通往其他区域的「出口」。 */
+/** 区域地图：绘制本区域下属地点、区域内路线与跨区出口徽章。 */
 function renderZoneMap() {
   const container = $("canvas-nodes");
   const svg = $("canvas-edges");
+  if (!container || !svg) return;
   container.innerHTML = "";
   svg.innerHTML = "";
+
   const zoneId = ui.selectedZone;
   const inside = nodesInZone(zoneId);
   const insideIds = new Set(inside.map((node) => node.id));
 
-  const focusSession = $("map-session") ? $("map-session").value : "";
-  const showAll = $("map-show-all") ? $("map-show-all").checked : false;
-  const positions = (ui.overview || []).filter(
-    (item) =>
-      insideIds.has(item.node_id) && (showAll || item.session_id === focusSession),
-  );
+  const positions = mapPersonaPositions().filter((item) => insideIds.has(item.node_id));
   const hereMarkers = (nodeId) => positions.filter((item) => item.node_id === nodeId);
 
-  const canvas = $("canvas");
+  const exits = zoneEdges().filter(
+    (edge) => edge.from_zone === zoneId || edge.to_zone === zoneId,
+  );
   const maxX = inside.reduce((acc, node) => Math.max(acc, num(node.x)), 0);
   const maxY = inside.reduce((acc, node) => Math.max(acc, num(node.y)), 0);
-  const mapWidth = Math.max(720, maxX + 240);
-  const mapHeight = Math.max(380, maxY + 160);
+  const mapWidth = Math.max(760, maxX + NODE_CARD_W + 180);
+  const mapHeight = Math.max(420, maxY + NODE_CARD_H + 140 + Math.min(exits.length, 4) * 28);
+  container.dataset.baseWidth = String(mapWidth);
+  container.dataset.baseHeight = String(mapHeight);
   container.style.width = `${mapWidth}px`;
   container.style.height = `${mapHeight}px`;
   svg.setAttribute("width", String(mapWidth));
@@ -263,70 +876,72 @@ function renderZoneMap() {
     byId[node.id] = node;
   });
 
-  edges().forEach((edge) => {
-    const from = byId[edge.from];
-    const to = byId[edge.to];
-    if (!from || !to) return;
-    const linkColor = getComputedStyle(document.body).getPropertyValue("--muted").trim() || "#9aa7bd";
-    const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
-    line.setAttribute("x1", num(from.x) + 48);
-    line.setAttribute("y1", num(from.y) + 20);
-    line.setAttribute("x2", num(to.x) + 48);
-    line.setAttribute("y2", num(to.y) + 20);
-    line.setAttribute("stroke", linkColor);
-    line.setAttribute("stroke-width", "2");
-    if (!edge.bidirectional) line.setAttribute("stroke-dasharray", "6 4");
-    svg.appendChild(line);
-    const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
-    label.setAttribute("x", (num(from.x) + num(to.x)) / 2 + 48);
-    label.setAttribute("y", (num(from.y) + num(to.y)) / 2 + 16);
-    label.setAttribute("text-anchor", "middle");
-    label.setAttribute("class", "edge-ticks");
-    label.textContent = `${num(edge.ticks, 1)} tick`;
-    svg.appendChild(label);
-  });
+  const scopedActions = actions().filter((item) => (item.scope || "global") === "node");
 
   inside.forEach((node) => {
-    const box = el("div", "node");
+    const box = el("div", "node is-place");
     if (node.id === ui.selectedNode) box.classList.add("selected");
     const markers = hereMarkers(node.id);
     if (markers.length) {
       box.classList.add("here");
-      const focused = markers.some((item) => item.session_id === focusSession);
-      let label = "";
+      const focused = markers.some((item) => item.isFocused);
+      let labelText = "";
       if (focused) {
-        label = markers.length > 1 ? `她在这里（共 ${markers.length} 个会话）` : "她在这里";
+        labelText = markers.length > 1 ? `当前位于此（共 ${markers.length} 位）` : "当前位于此";
       } else if (markers.length === 1) {
-        label = sessionShortName(markers[0].session_id);
+        labelText = markers[0].personaLabel;
         box.classList.add("other");
       } else {
-        label = `${markers.length} 个会话在这里`;
+        labelText = `${markers.length} 位角色位于此`;
         box.classList.add("other");
       }
-      const badge = el("div", "node-here", label);
+      const badge = el("div", "node-here");
+      badge.appendChild(el("span", "here-dot"));
+      badge.appendChild(el("span", "", labelText));
       badge.setAttribute(
         "title",
-        markers.map((item) => sessionShortName(item.session_id)).join("\n"),
+        markers.map((item) => item.personaLabel).join("\n"),
       );
       box.appendChild(badge);
     }
+
     box.style.left = `${num(node.x)}px`;
     box.style.top = `${num(node.y)}px`;
-    box.style.borderColor = node.color || "";
+    if (node.color) box.style.setProperty("--node-color", node.color);
     box.dataset.id = node.id;
     box.dataset.kind = "node";
-    box.appendChild(el("div", "node-name", node.name || node.id));
-    box.appendChild(el("div", "node-id", node.id));
-    box.addEventListener("mousedown", (event) => startDrag(event, node));
-    box.addEventListener("click", () => selectNode(node.id));
+
+    const head = el("div", "node-head");
+    head.appendChild(el("span", "node-dot"));
+    head.appendChild(el("span", "node-name", node.name || node.id));
+    box.appendChild(head);
+
+    const actionCount = scopedActions.filter((a) => (a.allowed_nodes || []).includes(node.id)).length;
+    const edgeCount = edges().filter((e) => e.from === node.id || e.to === node.id).length;
+    box.appendChild(
+      el("div", "node-meta", `${actionCount} 动作 · ${edgeCount} 路线`),
+    );
+
+    box.addEventListener("mousedown", (event) => startDrag(event, node, box, "node"));
+    box.addEventListener("mouseenter", () => {
+      ui.mapHoverId = node.id;
+      updateMapEdgeHighlights();
+    });
+    box.addEventListener("mouseleave", () => {
+      if (ui.mapHoverId === node.id) {
+        ui.mapHoverId = "";
+        updateMapEdgeHighlights();
+      }
+    });
+    box.addEventListener("click", (event) => {
+      if (Date.now() - mapDragEndedAt < 180) return;
+      event.stopPropagation();
+      selectNode(node.id);
+    });
     container.appendChild(box);
   });
 
-  // 通往其他区域的出口：标在那一端地点旁边，点一下跳到对面区域
-  const exits = zoneEdges().filter(
-    (edge) => edge.from_zone === zoneId || edge.to_zone === zoneId,
-  );
-  exits.forEach((edge, index) => {
+  exits.forEach((edge) => {
     const here = edge.from_zone === zoneId ? edge.from_node : edge.to_node;
     const thereZone = edge.from_zone === zoneId ? edge.to_zone : edge.from_zone;
     const thereNode = edge.from_zone === zoneId ? edge.to_node : edge.from_node;
@@ -334,31 +949,47 @@ function renderZoneMap() {
     if (!anchor) return;
     const zone = zones().find((item) => item.id === thereZone);
     const chip = el(
-      "div",
+      "button",
       "portal-chip",
-      `→ ${zone ? zone.name || zone.id : thereZone}·${nodeLabel(thereNode)}（${num(edge.ticks, 1)} tick）`,
+      `↗ 通往 ${zone ? zone.name || zone.id : thereZone} · ${nodeLabel(thereNode)}（${num(edge.ticks, 1)} tick）`,
     );
-    chip.style.left = `${num(anchor.x) + 8}px`;
-    chip.style.top = `${num(anchor.y) + 62 + index * 22}px`;
-    chip.title = "点击查看对面区域";
+    chip.type = "button";
+    chip.dataset.here = here;
+    chip.title = "点击跳转查看目标区域";
     chip.addEventListener("click", (event) => {
       event.stopPropagation();
-      enterZone(thereZone);
+      enterZone(thereZone, thereNode);
     });
     container.appendChild(chip);
   });
+
+  redrawMapEdgesOnly();
 }
 
-function enterZone(zoneId) {
+/** 进入指定区域（可选指定落点选中），带空间放大转场动画。 */
+function enterZone(zoneId, focusNodeId = "") {
   ui.mapLevel = "zone";
   ui.selectedZone = zoneId;
-  ui.selectedNode = nodesInZone(zoneId)[0] ? nodesInZone(zoneId)[0].id : "";
+  const inside = nodesInZone(zoneId);
+  if (focusNodeId && inside.some((item) => item.id === focusNodeId)) {
+    ui.selectedNode = focusNodeId;
+  } else {
+    ui.selectedNode = inside[0] ? inside[0].id : "";
+  }
+  ui.mapHoverId = "";
+  ui.mapInspectorTab = "basic";
+  ui.mapTransition = "enter";
   renderMap();
   renderNodeForm();
 }
 
+/** 返回世界地图，带空间缩小转场并高亮刚刚退出的区域。 */
 function backToWorldMap() {
+  ui.mapLastExitedZone = ui.selectedZone || "";
   ui.mapLevel = "world";
+  ui.mapHoverId = "";
+  ui.mapInspectorTab = "basic";
+  ui.mapTransition = "exit";
   renderMap();
   renderNodeForm();
 }
@@ -366,156 +997,526 @@ function backToWorldMap() {
 function updateMapToolbar() {
   const world = ui.mapLevel === "world";
   const zone = zones().find((item) => item.id === ui.selectedZone);
-  $("toolbar-world").classList.toggle("hidden", !world);
-  $("toolbar-zone").classList.toggle("hidden", world);
-  $("map-back").classList.toggle("hidden", world);
-  $("map-crumbs").textContent = world
-    ? "世界地图"
-    : `世界地图 / ${zone ? zone.name || zone.id : ""}`;
-  $("map-crumbs-note").textContent = world
-    ? "世界地图上是各个区域；点区域进去看它里面的地点。"
-    : "区域地图：只显示这个区域里的地点，左上角可以返回世界地图。";
-  $("node-title").textContent = world ? "区域属性" : "地点属性";
+  if ($("toolbar-world")) $("toolbar-world").classList.toggle("hidden", !world);
+  if ($("toolbar-zone")) $("toolbar-zone").classList.toggle("hidden", world);
+  if ($("map-back")) $("map-back").classList.toggle("hidden", world);
+
+  const crumbs = $("map-crumbs");
+  if (crumbs) {
+    crumbs.textContent = world
+      ? "世界地图"
+      : `世界地图 / ${zone ? zone.name || zone.id : ""}`;
+    crumbs.classList.toggle("is-clickable", !world);
+    crumbs.title = world ? "" : "点击返回世界地图";
+  }
+  if ($("map-crumbs-note")) {
+    $("map-crumbs-note").textContent = world
+      ? "展示全部区域卡片。双击区域或点击「进入区域」可查看并编辑下属地点。"
+      : "仅展示当前区域下属地点；虚线引导标为通往其他区域的跨区出口。";
+  }
+  if ($("node-title")) {
+    $("node-title").textContent = world ? "区域属性" : "地点属性";
+  }
 }
 
-function startDrag(event, node) {
+/**
+ * 60fps 零卡顿 GPU 拖拽：
+ * 移动过程中仅设置 translate3d 与就地修改关联 SVG path 属性；松手后再落盘坐标并 markDirty("world")。
+ */
+function startDrag(event, item, boxEl, kind) {
+  if (event.button !== 0) return;
   event.preventDefault();
+  event.stopPropagation();
+
+  const canvas = $("canvas");
+  const shell = $("map-canvas-shell");
+  if (!canvas || !boxEl) return;
   const startX = event.clientX;
   const startY = event.clientY;
-  const originX = num(node.x);
-  const originY = num(node.y);
-  const canvas = $("canvas");
+  const startScrollLeft = canvas.scrollLeft;
+  const startScrollTop = canvas.scrollTop;
+  const originX = num(item.x);
+  const originY = num(item.y);
+  let moved = false;
+  let rafId = 0;
+
+  const paintDragFrame = () => {
+    rafId = 0;
+    const dxFromOrigin = num(item.x) - originX;
+    const dyFromOrigin = num(item.y) - originY;
+    boxEl.style.transform = `translate3d(${dxFromOrigin}px, ${dyFromOrigin}px, 0)`;
+    updateConnectedEdgesInPlace(item.id, dxFromOrigin, dyFromOrigin);
+  };
 
   function onMove(moveEvent) {
-    const dx = moveEvent.clientX - startX + canvas.scrollLeft;
-    const dy = moveEvent.clientY - startY + canvas.scrollTop;
-    node.x = Math.max(0, Math.round(originX + dx));
-    node.y = Math.max(0, Math.round(originY + dy));
-    renderMap();
-    renderNodeForm();
+    const rawDist = Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY);
+    if (!moved && rawDist < 4) return;
+    if (!moved) {
+      moved = true;
+      boxEl.classList.add("dragging");
+      if (shell) shell.classList.add("is-dragging");
+      if (kind === "zone") {
+        ui.selectedZone = item.id;
+      } else {
+        ui.selectedNode = item.id;
+      }
+      document.querySelectorAll(`#canvas-nodes .node[data-kind='${kind}']`).forEach((nodeEl) => {
+        nodeEl.classList.toggle("selected", nodeEl.dataset.id === item.id);
+      });
+    }
+    const zoom = mapZoom();
+    const dx = (moveEvent.clientX - startX + (canvas.scrollLeft - startScrollLeft)) / zoom;
+    const dy = (moveEvent.clientY - startY + (canvas.scrollTop - startScrollTop)) / zoom;
+    let nextX = Math.max(0, Math.round(originX + dx));
+    let nextY = Math.max(0, Math.round(originY + dy));
+    if (ui.mapSnapGrid) {
+      nextX = Math.max(0, Math.round(nextX / MAP_GRID_SIZE) * MAP_GRID_SIZE);
+      nextY = Math.max(0, Math.round(nextY / MAP_GRID_SIZE) * MAP_GRID_SIZE);
+    }
+    item.x = nextX;
+    item.y = nextY;
+    if (!rafId) {
+      rafId = window.requestAnimationFrame(paintDragFrame);
+    }
   }
 
   function onUp() {
     document.removeEventListener("mousemove", onMove);
     document.removeEventListener("mouseup", onUp);
+    if (rafId) {
+      window.cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    boxEl.classList.remove("dragging");
+    if (shell) shell.classList.remove("is-dragging");
+    if (moved) {
+      mapDragEndedAt = Date.now();
+      boxEl.style.transform = "";
+      boxEl.style.left = `${num(item.x)}px`;
+      boxEl.style.top = `${num(item.y)}px`;
+      markDirty("world");
+      // 同步扩大画布边界（仅在节点超出时扩张，避免整盘重绘卡顿）
+      const container = $("canvas-nodes");
+      const svg = $("canvas-edges");
+      if (container && svg) {
+        const curW = Number(container.dataset.baseWidth) || 760;
+        const curH = Number(container.dataset.baseHeight) || 440;
+        const needW = Math.max(curW, num(item.x) + mapActiveCardW + 120);
+        const needH = Math.max(curH, num(item.y) + mapActiveCardH + 100);
+        if (needW > curW || needH > curH) {
+          container.dataset.baseWidth = String(needW);
+          container.dataset.baseHeight = String(needH);
+          container.style.width = `${needW}px`;
+          container.style.height = `${needH}px`;
+          svg.setAttribute("width", String(needW));
+          svg.setAttribute("height", String(needH));
+          applyCanvasScaleAndTransition();
+        }
+      }
+      redrawMapEdgesOnly();
+      renderNodeForm();
+    }
   }
 
   document.addEventListener("mousemove", onMove);
   document.addEventListener("mouseup", onUp);
-  ui.selectedNode = node.id;
+}
+
+/** 更新画布缩放并保持中心参考稳态。 */
+function setMapZoom(nextZoom) {
+  const clamped = Math.max(0.5, Math.min(1.5, Math.round(Number(nextZoom || 1) * 100) / 100));
+  ui.mapZoom = clamped;
+  applyCanvasScaleAndTransition();
+}
+
+/** 自适应当前层所有节点的视图缩放并居中滚动条（只调整视野，不篡改配置坐标）。 */
+function fitMapViewport() {
+  const canvas = $("canvas");
+  if (!canvas) return;
+  const level = ui.mapLevel === "zone" ? "zone" : "world";
+  const list = level === "zone" ? nodesInZone(ui.selectedZone) : zones();
+  if (!(list || []).length) {
+    toast(level === "zone" ? "当前区域尚未创建地点" : "尚未创建任何区域");
+    return;
+  }
+  const cardW = level === "world" ? ZONE_CARD_W : NODE_CARD_W;
+  const cardH = level === "world" ? ZONE_CARD_H : NODE_CARD_H;
+  const xs = list.map((item) => num(item.x, 0));
+  const ys = list.map((item) => num(item.y, 0));
+  const minX = Math.min(...xs);
+  const minY = Math.min(...ys);
+  const maxX = Math.max(...xs) + cardW;
+  const maxY = Math.max(...ys) + cardH;
+
+  const spanW = Math.max(120, maxX - minX + 96);
+  const spanH = Math.max(120, maxY - minY + 96);
+  const fitX = (canvas.clientWidth - 40) / spanW;
+  const fitY = (canvas.clientHeight - 40) / spanH;
+  const targetZoom = Math.max(0.55, Math.min(1.15, Math.min(fitX, fitY)));
+  ui.mapZoom = Math.round(targetZoom * 100) / 100;
+  applyCanvasScaleAndTransition();
+
+  const cx = ((minX + maxX) / 2) * ui.mapZoom;
+  const cy = ((minY + maxY) / 2) * ui.mapZoom;
+  canvas.scrollLeft = Math.max(0, Math.round(cx - canvas.clientWidth / 2));
+  canvas.scrollTop = Math.max(0, Math.round(cy - canvas.clientHeight / 2));
+}
+
+/** 滚动定位到指定区域或地点卡片。 */
+function focusMapCard(kind, id) {
+  const canvas = $("canvas");
+  const target = document.querySelector(
+    `#canvas-nodes .node[data-kind='${kind}'][data-id='${CSS.escape(id)}']`,
+  );
+  if (!canvas || !target) return;
+  const zoom = mapZoom();
+  const x = (parseFloat(target.style.left) || 0) * zoom;
+  const y = (parseFloat(target.style.top) || 0) * zoom;
+  canvas.scrollTo({
+    left: Math.max(0, x - canvas.clientWidth / 2 + 70),
+    top: Math.max(0, y - canvas.clientHeight / 2 + 35),
+    behavior: "smooth",
+  });
+  target.classList.add("just-exited");
+  setTimeout(() => target.classList.remove("just-exited"), 1100);
+}
+
+/** 渲染快速搜索下拉结果并支持一键跨区跳转定位。 */
+function renderMapSearchMenu() {
+  const input = $("map-search");
+  const menu = $("map-search-menu");
+  if (!input || !menu) return;
+  const kw = String(input.value || "").trim().toLowerCase();
+  if (!kw) {
+    menu.classList.add("hidden");
+    menu.innerHTML = "";
+    return;
+  }
+
+  const hits = [];
+  zones().forEach((zone) => {
+    const label = String(zone.name || zone.id);
+    if (label.toLowerCase().includes(kw) || String(zone.id).toLowerCase().includes(kw)) {
+      hits.push({
+        kind: "zone",
+        id: zone.id,
+        title: `${resolveZoneIcon(zone.icon)} ${label}`,
+        sub: `区域 · ${zone.id}`,
+      });
+    }
+  });
+  nodes().forEach((node) => {
+    const label = String(node.name || node.id);
+    if (label.toLowerCase().includes(kw) || String(node.id).toLowerCase().includes(kw)) {
+      const zId = zoneOfNode(node);
+      const z = zones().find((item) => item.id === zId);
+      hits.push({
+        kind: "node",
+        id: node.id,
+        zoneId: zId,
+        title: label,
+        sub: `地点 · ${(z && (z.name || z.id)) || zId} · ${node.id}`,
+      });
+    }
+  });
+
+  menu.innerHTML = "";
+  if (!hits.length) {
+    menu.appendChild(el("div", "map-search-empty", "未找到匹配的区域或地点"));
+  } else {
+    hits.slice(0, 12).forEach((hit) => {
+      const btn = el("button", "map-search-item");
+      btn.type = "button";
+      btn.appendChild(el("strong", "", hit.title));
+      btn.appendChild(el("span", "muted", hit.sub));
+      btn.addEventListener("click", () => {
+        menu.classList.add("hidden");
+        input.value = "";
+        if (hit.kind === "zone") {
+          ui.mapLevel = "world";
+          ui.selectedZone = hit.id;
+          renderMap();
+          renderNodeForm();
+          focusMapCard("zone", hit.id);
+        } else {
+          enterZone(hit.zoneId || defaultZoneId(), hit.id);
+          focusMapCard("node", hit.id);
+        }
+      });
+      menu.appendChild(btn);
+    });
+  }
+  menu.classList.remove("hidden");
+}
+
+/** 幂等绑定地图交互控件（缩放、拖拽平移、网格吸附、氛围开关、快速检索、面包屑）。 */
+function bindMapInteractiveControls() {
+  if (mapControlsBound) return;
+  mapControlsBound = true;
+
+  const canvas = $("canvas");
+  if (canvas) {
+    canvas.addEventListener("mousedown", (event) => {
+      if (event.button !== 0) return;
+      if (event.target.closest(".node, .portal-chip, #map-back")) return;
+      const startX = event.clientX;
+      const startY = event.clientY;
+      const startLeft = canvas.scrollLeft;
+      const startTop = canvas.scrollTop;
+      let panned = false;
+      canvas.classList.add("is-panning");
+
+      const onPanMove = (moveEvent) => {
+        const dx = moveEvent.clientX - startX;
+        const dy = moveEvent.clientY - startY;
+        if (Math.hypot(dx, dy) > 3) panned = true;
+        canvas.scrollLeft = Math.max(0, startLeft - dx);
+        canvas.scrollTop = Math.max(0, startTop - dy);
+      };
+      const onPanUp = () => {
+        canvas.classList.remove("is-panning");
+        document.removeEventListener("mousemove", onPanMove);
+        document.removeEventListener("mouseup", onPanUp);
+        if (panned) mapDragEndedAt = Date.now();
+      };
+      document.addEventListener("mousemove", onPanMove);
+      document.addEventListener("mouseup", onPanUp);
+    });
+
+    canvas.addEventListener(
+      "wheel",
+      (event) => {
+        if (!event.ctrlKey && !event.metaKey) return;
+        event.preventDefault();
+        const delta = event.deltaY < 0 ? 0.1 : -0.1;
+        setMapZoom(mapZoom() + delta);
+      },
+      { passive: false },
+    );
+  }
+
+  if ($("map-zoom-in")) {
+    $("map-zoom-in").addEventListener("click", () => setMapZoom(mapZoom() + 0.15));
+  }
+  if ($("map-zoom-out")) {
+    $("map-zoom-out").addEventListener("click", () => setMapZoom(mapZoom() - 0.15));
+  }
+  if ($("map-zoom-reset")) {
+    $("map-zoom-reset").addEventListener("click", () => setMapZoom(1));
+  }
+  if ($("map-hud-fit")) {
+    $("map-hud-fit").addEventListener("click", () => fitMapViewport());
+  }
+  if ($("map-snap-toggle")) {
+    $("map-snap-toggle").addEventListener("click", () => {
+      ui.mapSnapGrid = !ui.mapSnapGrid;
+      applyCanvasScaleAndTransition();
+      toast(ui.mapSnapGrid ? "已开启 22px 网格对齐" : "已关闭网格对齐");
+    });
+  }
+  if ($("map-ambient-toggle")) {
+    $("map-ambient-toggle").addEventListener("click", () => {
+      ui.mapAmbient = ui.mapAmbient === false;
+      applyMapAmbient();
+    });
+  }
+  if ($("map-crumbs")) {
+    $("map-crumbs").addEventListener("click", () => {
+      if (ui.mapLevel !== "world") backToWorldMap();
+    });
+  }
+  if ($("map-search")) {
+    $("map-search").addEventListener("input", renderMapSearchMenu);
+    $("map-search").addEventListener("focus", renderMapSearchMenu);
+  }
+  document.addEventListener("click", (event) => {
+    const wrap = event.target.closest ? event.target.closest(".map-search-wrap") : null;
+    if (!wrap && $("map-search-menu")) {
+      $("map-search-menu").classList.add("hidden");
+    }
+  });
 }
 
 /* ================================================================== */
-/* 节点表单                                                            */
+/* 右侧属性检查器（分段页签化）                                           */
 /* ================================================================== */
 
-/* ---------------- 区域属性（世界地图那一层） ---------------- */
+function renderInspectorSegmented(tabs) {
+  const seg = $("map-inspector-seg");
+  if (!seg) return;
+  seg.innerHTML = "";
+  if (!tabs.length) {
+    seg.classList.add("hidden");
+    return;
+  }
+  seg.classList.remove("hidden");
+  if (!tabs.some((item) => item.key === ui.mapInspectorTab)) {
+    ui.mapInspectorTab = tabs[0].key;
+  }
+  tabs.forEach((tab) => {
+    const btn = el("button", `seg-item${ui.mapInspectorTab === tab.key ? " on" : ""}`, tab.label);
+    btn.type = "button";
+    btn.dataset.seg = tab.key;
+    btn.addEventListener("click", () => {
+      ui.mapInspectorTab = tab.key;
+      renderNodeForm();
+    });
+    seg.appendChild(btn);
+  });
+}
+
+/* ---------------- 区域属性（世界地图层级） ---------------- */
 
 function renderZoneForm(form) {
   const zone = zones().find((item) => item.id === ui.selectedZone);
-  $("node-title").textContent = zone ? `区域属性：${zone.name || zone.id}` : "区域属性";
+  $("node-title").textContent = zone ? zone.name || zone.id : "区域属性";
+  if ($("map-inspector-sub")) {
+    $("map-inspector-sub").textContent = zone ? `区域 · ${zone.id}` : "未选中";
+  }
   if (!zone) {
+    renderInspectorSegmented([]);
     form.appendChild(
-      el("p", "muted", "世界地图上是各个区域。点一个区域进行编辑，或点「新增区域」。"),
+      el("p", "muted", "请在画布中选择一个区域进行编辑，或点击「新增区域」创建新区域。"),
     );
     return;
   }
+
+  renderInspectorSegmented([
+    { key: "basic", label: "基础与定位" },
+    { key: "routes", label: "跨区与地点" },
+  ]);
+
   const inside = nodesInZone(zone.id);
+  if (ui.mapInspectorTab === "routes") {
+    form.appendChild(portalEditor(zone));
+    form.appendChild(zoneGeneratorBox(zone));
+
+    const listBox = el("div", "subsection");
+    listBox.appendChild(el("div", "section-title", `下属地点列表（${inside.length}）`));
+    const list = el("div", "rows");
+    inside.forEach((node) => {
+      const line = el("div", "row-item");
+      line.appendChild(el("span", "grow", `${node.name || node.id}（${node.id}）`));
+      const go = el("button", "small ghost", "查看");
+      go.type = "button";
+      go.addEventListener("click", () => enterZone(zone.id, node.id));
+      line.appendChild(go);
+      list.appendChild(line);
+    });
+    if (!inside.length) {
+      list.appendChild(el("p", "muted", "当前区域尚未创建地点，进入区域后点击「新增地点」即可添加。"));
+    }
+    listBox.appendChild(list);
+    form.appendChild(listBox);
+    return;
+  }
+
   form.appendChild(
     inputField("区域 ID", zone.id || "", (value) => renameZone(zone.id, value), {
-      hint: "内部标识，房间靠它归属区域；改名会自动同步房间里记的归属。",
+      hint: "内部标识，地点通过该标识归属区域；修改后将同步更新下属地点的归属关系。",
     }),
   );
   form.appendChild(
-    inputField("名称", zone.name || "", (value) => (zone.name = value), {
-      hint: "世界地图上显示的名字，也会出现在提示词里。",
-    }),
-  );
-  form.appendChild(
-    textareaField("区域说明", zone.note || "", (value) => (zone.note = value), {
-      hint: "一句话描述这个区域（例如「外面人来人往，容易遇到新鲜事」），会写进提示词。",
-      rows: 2,
-    }),
-  );
-  form.appendChild(
-    inputField("颜色", zone.color || "#7FB2E5", (value) => (zone.color = value), {
-      hint: "只影响世界地图上的显示。",
-      type: "color",
-    }),
-  );
-  form.appendChild(
-    inputField("图标", zone.icon || "", (value) => (zone.icon = value), {
-      hint: "可选，写个 emoji 也行。",
-    }),
-  );
-  form.appendChild(
-    checkboxField(
-      "这是她的家",
-      zone.is_home === true,
+    inputField(
+      "区域名称",
+      zone.name || "",
       (value) => {
-        // 只能有一个家：勾了这个，别的区域自动取消
-        zones().forEach((item) => {
-          item.is_home = item.id === zone.id ? Boolean(value) : false;
-        });
-        renderNodeForm();
-        renderZoneList();
+        zone.name = value;
+        renderMap();
       },
       {
-        hint: "久待会想出去走走；一个区域就够，不勾就按卧室所在区域算。",
+        hint: "世界地图与系统提示词中展示的名称。",
       },
     ),
   );
+  form.appendChild(
+    textareaField("区域描述", zone.note || "", (value) => (zone.note = value), {
+      hint: "简要描述该区域的整体风貌与氛围，将注入角色上下文提示词。",
+      rows: 2,
+    }),
+  );
+  const styleRow = el("div", "row-item");
+  styleRow.appendChild(
+    inputField(
+      "主题颜色",
+      zone.color || "#7FB2E5",
+      (value) => {
+        zone.color = value;
+        renderMap();
+      },
+      {
+        hint: "用于世界地图卡片的主题色标识。",
+        type: "color",
+      },
+    ),
+  );
+  styleRow.appendChild(
+    inputField(
+      "区域图标",
+      zone.icon || "",
+      (value) => {
+        zone.icon = value;
+        renderMap();
+      },
+      {
+        hint: "可选图标（支持 Emoji 或英文词如 home / park / shop，卡片自动显示对应图标）。",
+        placeholder: "如 🏡",
+      },
+    ),
+  );
+  form.appendChild(styleRow);
+
+  form.appendChild(
+    checkboxField(
+      "设为住所区域",
+      zone.is_home === true,
+      (value) => {
+        zones().forEach((item) => {
+          item.is_home = item.id === zone.id ? Boolean(value) : false;
+        });
+        markDirty("world");
+        renderMap();
+        renderNodeForm();
+      },
+      {
+        hint: "长期停留于住所区域会触发外出散心倾向；若未指定则按卧室所在区域判定。",
+      },
+    ),
+  );
+
   const position = el("div", "row-item");
-  position.appendChild(
-    inputField("世界地图 X", num(zone.x), (value) => {
-      zone.x = num(value);
-      renderMap();
-    }),
-  );
-  position.appendChild(
-    inputField("世界地图 Y", num(zone.y), (value) => {
-      zone.y = num(value);
-      renderMap();
-    }),
-  );
+  const zxField = inputField("世界地图 X", num(zone.x), (value) => {
+    zone.x = num(value);
+    renderMap();
+  });
+  const zyField = inputField("世界地图 Y", num(zone.y), (value) => {
+    zone.y = num(value);
+    renderMap();
+  });
+  const zxInput = zxField.querySelector("input");
+  const zyInput = zyField.querySelector("input");
+  if (zxInput) zxInput.classList.add("map-coord-input");
+  if (zyInput) zyInput.classList.add("map-coord-input");
+  position.appendChild(zxField);
+  position.appendChild(zyField);
   form.appendChild(position);
 
-  form.appendChild(portalEditor(zone));
-
-  form.appendChild(zoneGeneratorBox(zone));
-
-  form.appendChild(el("div", "section-title", `区域内的地点（${inside.length}）`));
-  const list = el("div", "rows");
-  inside.forEach((node) => {
-    const line = el("div", "row-item");
-    line.appendChild(el("span", "grow", `${node.name || node.id}（${node.id}）`));
-    const go = el("button", "small ghost", "查看");
-    go.type = "button";
-    go.addEventListener("click", () => {
-      ui.selectedNode = node.id;
-      enterZone(zone.id);
-      ui.selectedNode = node.id;
-      renderMap();
-      renderNodeForm();
-    });
-    line.appendChild(go);
-    list.appendChild(line);
-  });
-  if (!inside.length) {
-    list.appendChild(el("p", "muted", "这个区域还没有地点，点「新增节点」加一个。"));
-  }
-  form.appendChild(list);
+  const enterRow = el("div", "row-item");
+  const enterBtn = el("button", "ghost small grow", `进入「${zone.name || zone.id}」查看 ${inside.length} 处地点 →`);
+  enterBtn.type = "button";
+  enterBtn.addEventListener("click", () => enterZone(zone.id));
+  enterRow.appendChild(enterBtn);
+  form.appendChild(enterRow);
 }
 
-/** 用大模型给这个区域批量生成动作 / 地点。 */
+/** 区域级大模型批量生成入口（生成地点 / 批量生成动作）。 */
 function zoneGeneratorBox(zone) {
   const wrapper = el("div", "subsection");
   const title = el("div", "sub-title");
-  title.appendChild(el("span", "", "用大模型生成地点"));
+  title.appendChild(el("span", "", "AI 辅助生成"));
   title.appendChild(
     tipBox(
-      "按这个区域的样子生成新地点，自动摆位并接上路线。结果先列在弹窗，" +
-        "勾选后才写进配置；动作另到各地点里生成。",
+      "基于当前区域设定自动生成新地点或各处地点的候选动作，结果将在预览弹窗中确认后写入配置。",
     ),
   );
   wrapper.appendChild(title);
@@ -527,19 +1528,18 @@ function zoneGeneratorBox(zone) {
   countInput.max = "5";
   countInput.value = "3";
   countInput.className = "w-sm";
-  countInput.title = "一次生成几个地点（最多 5 个）";
-  const runNodes = el("button", "ghost", "生成地点");
+  countInput.title = "单次生成地点数量（1~5）";
+  const runNodes = el("button", "ghost small", "生成地点");
   runNodes.type = "button";
   runNodes.addEventListener("click", () =>
     generateZoneNodes(zone.id, countInput.value, runNodes),
   );
-  row2.appendChild(el("span", "muted", "一次生成"));
+  row2.appendChild(el("span", "muted", "生成"));
   row2.appendChild(countInput);
   row2.appendChild(el("span", "muted", "个地点"));
   row2.appendChild(runNodes);
   wrapper.appendChild(row2);
 
-  // 批量给这个区域里的每个地点生成动作（每个地点各生成几个）
   const row3 = el("div", "row-item");
   const actionCount = document.createElement("input");
   actionCount.type = "number";
@@ -547,14 +1547,14 @@ function zoneGeneratorBox(zone) {
   actionCount.max = "5";
   actionCount.value = "3";
   actionCount.className = "w-sm";
-  actionCount.title = "每个地点各生成几个动作（最多 5 个）";
-  const runActions = el("button", "ghost", "生成动作");
+  actionCount.title = "每个地点生成的动作数量（1~5）";
+  const runActions = el("button", "ghost small", "批量生成动作");
   runActions.type = "button";
-  runActions.title = "给这个区域里的每个地点分别生成几个动作，弹窗里勾选后才写进配置";
+  runActions.title = "为区域内每个地点分别生成候选动作，确认后写入配置";
   runActions.addEventListener("click", () =>
     generateZoneActions(zone.id, actionCount.value, runActions),
   );
-  row3.appendChild(el("span", "muted", "每个地点生成"));
+  row3.appendChild(el("span", "muted", "每处生成"));
   row3.appendChild(actionCount);
   row3.appendChild(el("span", "muted", "个动作"));
   row3.appendChild(runActions);
@@ -562,15 +1562,14 @@ function zoneGeneratorBox(zone) {
   return wrapper;
 }
 
-/** 地点自己的生成入口：按这个地点的样子生成几个动作。 */
+/** 地点级大模型生成动作入口。 */
 function nodeGeneratorBox(node) {
   const wrapper = el("div", "subsection");
   const title = el("div", "sub-title");
-  title.appendChild(el("span", "", "用大模型生成动作"));
+  title.appendChild(el("span", "", "AI 生成候选动作"));
   title.appendChild(
     tipBox(
-      "按这个地点（及其区域）的样子生成动作，结果先列在弹窗里，" +
-        "改好名字、勾选后才写进配置。模型用「内容生成模型」。",
+      "结合当前地点与所属区域设定生成专属动作，经预览确认后写入配置（使用「内容生成模型」）。",
     ),
   );
   wrapper.appendChild(title);
@@ -581,21 +1580,21 @@ function nodeGeneratorBox(node) {
   countInput.max = "5";
   countInput.value = "3";
   countInput.className = "w-sm";
-  countInput.title = "生成几个动作（最多 5 个）";
-  const run = el("button", "ghost", "生成动作");
+  countInput.title = "生成动作数量（1~5）";
+  const run = el("button", "ghost small", "生成动作");
   run.type = "button";
   run.addEventListener("click", () =>
     generateNodeActions(node.id, countInput.value, run),
   );
-  row.appendChild(el("span", "muted", "生成"));
+  row.appendChild(el("span", "muted", "数量"));
   row.appendChild(countInput);
-  row.appendChild(el("span", "muted", "个动作"));
+  row.appendChild(el("span", "muted", "个"));
   row.appendChild(run);
   wrapper.appendChild(row);
   return wrapper;
 }
 
-/** 生成按钮的「正在跑」状态：禁用 + 换文案，防止连点。 */
+/** 生成按钮并发保护与加载态。 */
 async function withLoading(button, text, task) {
   if (!button) return task();
   if (button.dataset.busy === "1") return undefined;
@@ -612,7 +1611,6 @@ async function withLoading(button, text, task) {
   }
 }
 
-/** 生成动作：拉草稿 → 弹窗预览（可改名、改归属、勾选）→ 确认后才写进配置。 */
 async function generateNodeActions(nodeId, perNode, button) {
   return withLoading(button, "生成中…", async () => {
     try {
@@ -622,14 +1620,13 @@ async function generateNodeActions(nodeId, perNode, button) {
       });
       const drafts = result.actions || [];
       if (!drafts.length) {
-        toast((result.problems || []).join("；") || "没有生成出可用的动作");
+        toast((result.problems || []).join("；") || "未能生成有效动作");
         return;
       }
       openCustomDialog({
-        title: `生成的动作（${drafts.length} 个）`,
-        hint:
-          "先看清楚再决定：可以改名字、改归属地点、勾掉不要的。「确认加入」会直接写进配置并生效，不用再点保存。",
-        confirmText: "确认加入选中的",
+        title: `生成的候选动作（${drafts.length} 个）`,
+        hint: "可编辑名称、调整归属地点或取消勾选；点击「确认加入」后将自动保存生效。",
+        confirmText: "确认加入所选项",
         build: (body) => buildActionDraftList(body, drafts, result.problems || []),
         onSubmit: () => commitGeneratedActions(drafts),
       });
@@ -639,7 +1636,6 @@ async function generateNodeActions(nodeId, perNode, button) {
   });
 }
 
-/** 区域级批量生成动作：和单个地点走同一套草稿弹窗。 */
 async function generateZoneActions(zoneId, perNode, button) {
   return withLoading(button, "生成中…", async () => {
     try {
@@ -649,13 +1645,13 @@ async function generateZoneActions(zoneId, perNode, button) {
       });
       const drafts = result.actions || [];
       if (!drafts.length) {
-        toast((result.problems || []).join("；") || "没有生成出可用的动作");
+        toast((result.problems || []).join("；") || "未能生成有效动作");
         return;
       }
       openCustomDialog({
-        title: `生成的动作（${drafts.length} 个）`,
-        hint: "每个地点各自的候选动作；改完、勾选之后才会写进配置。",
-        confirmText: "确认加入选中的",
+        title: `批量生成的候选动作（${drafts.length} 个）`,
+        hint: "可逐项修改或筛选，确认后将自动保存至配置。",
+        confirmText: "确认加入所选项",
         build: (body) => buildActionDraftList(body, drafts, result.problems || []),
         onSubmit: () => commitGeneratedActions(drafts),
       });
@@ -692,13 +1688,12 @@ function buildActionDraftList(body, drafts, problems) {
   body.appendChild(list);
 
   if (problems.length) {
-    const note = el("div", "hint", `模型那边有这些情况：\n${problems.join("\n")}`);
-    body.appendChild(note);
+    body.appendChild(el("div", "hint", `模型返回提示：\n${problems.join("\n")}`));
   }
 
   function renderDraftRows() {
     list.innerHTML = "";
-    count.textContent = `已勾选 ${drafts.filter((item) => item._pick !== false).length} 个`;
+    count.textContent = `已勾选 ${drafts.filter((item) => item._pick !== false).length} 项`;
     drafts.forEach((draft, index) => {
       const row = el("div", "draft-row");
       const box = document.createElement("input");
@@ -706,7 +1701,7 @@ function buildActionDraftList(body, drafts, problems) {
       box.checked = draft._pick !== false;
       box.addEventListener("change", () => {
         draft._pick = box.checked;
-        count.textContent = `已勾选 ${drafts.filter((item) => item._pick !== false).length} 个`;
+        count.textContent = `已勾选 ${drafts.filter((item) => item._pick !== false).length} 项`;
       });
       row.appendChild(box);
 
@@ -720,13 +1715,13 @@ function buildActionDraftList(body, drafts, problems) {
       const nodeButton = el(
         "button",
         "ghost small",
-        (draft.allowed_nodes || []).map((id) => nodeLabel(id)).join("、") || "选地点",
+        (draft.allowed_nodes || []).map((id) => nodeLabel(id)).join("、") || "选择地点",
       );
       nodeButton.type = "button";
-      nodeButton.title = "这个动作属于哪些地点";
+      nodeButton.title = "设置该动作允许执行的地点范围";
       nodeButton.addEventListener("click", () => {
         openPicker({
-          title: "这个动作属于哪些地点？",
+          title: "选择该动作的适用地点",
           items: nodeItems(),
           selected: draft.allowed_nodes || [],
           multi: true,
@@ -741,7 +1736,7 @@ function buildActionDraftList(body, drafts, problems) {
 
       const remove = el("button", "icon-btn danger", "🗑");
       remove.type = "button";
-      remove.title = "不要这个";
+      remove.title = "移除此项";
       remove.addEventListener("click", () => {
         drafts.splice(index, 1);
         renderDraftRows();
@@ -753,7 +1748,7 @@ function buildActionDraftList(body, drafts, problems) {
       );
       list.appendChild(row);
     });
-    if (!drafts.length) list.appendChild(el("p", "muted", "都删掉了。"));
+    if (!drafts.length) list.appendChild(el("p", "muted", "已全部移除。"));
   }
 
   renderDraftRows();
@@ -762,7 +1757,7 @@ function buildActionDraftList(body, drafts, problems) {
 async function commitGeneratedActions(drafts) {
   const picked = drafts.filter((item) => item._pick !== false);
   if (!picked.length) {
-    toast("一个都没勾");
+    toast("请至少勾选一项");
     return false;
   }
   const used = new Set(actions().map((item) => item.id));
@@ -783,19 +1778,15 @@ async function commitGeneratedActions(drafts) {
   });
   markDirty();
   renderActionGrid();
-  // 生成结果确认即保存：不然用户以为没添加成功，还要再找一次右上角的「保存」。
-  // 但**保存成没成要看回执**：失败时草稿留着、把原因说清，不许报"并保存"。
   const saved = await saveAll();
   toast(
     saved && saved.ok
       ? `已加入 ${added} 个动作并保存`
-      : `已加入 ${added} 个动作，但没保存成功：改动还在编辑器里，点右上角「保存」重试`,
+      : `已加入 ${added} 个动作，但保存未完成：修改保留在编辑器内，请点击右上角「保存」重试`,
   );
-  // 草稿已经进了配置列表，关窗是必须的（留着再点一次"确认"会重复加入）
   return true;
 }
 
-/** 生成地点：草稿带自动摆位与自动连线，确认后才加进来。 */
 async function generateZoneNodes(zoneId, count, button) {
   return withLoading(button, "生成中…", async () => {
     try {
@@ -805,16 +1796,16 @@ async function generateZoneNodes(zoneId, count, button) {
       });
       const drafts = result.nodes || [];
       if (!drafts.length) {
-        toast((result.problems || []).join("；") || "没有生成出可用的地点");
+        toast((result.problems || []).join("；") || "未能生成有效地点");
         return;
       }
       const problems = result.problems || [];
       openCustomDialog({
-        title: `生成的地点（${drafts.length} 个）`,
+        title: `生成的候选地点（${drafts.length} 个）`,
         hint:
-          "自动摆好位置并按区域连成链（首个连最近的地点，默认 1 tick）。「确认加入」写入配置后立即生效。" +
-          (problems.length ? `模型那边有这些情况：${problems.join("；")}` : ""),
-        confirmText: "确认加入选中的",
+          "已自动排版并生成相邻连线（默认 1 tick）。点击「确认加入所选项」后将自动保存。" +
+          (problems.length ? ` 模型返回提示：${problems.join("；")}` : ""),
+        confirmText: "确认加入所选项",
         build: (body) => buildNodeDraftList(body, drafts),
         onSubmit: () => commitGeneratedNodes(drafts, result.edges || []),
       });
@@ -828,49 +1819,78 @@ function buildNodeDraftList(body, drafts) {
   drafts.forEach((draft) => {
     draft._pick = draft._pick !== false;
   });
-  const list = el("div", "draft-list");
-  drafts.forEach((draft, index) => {
-    const row = el("div", "draft-row");
-    const box = document.createElement("input");
-    box.type = "checkbox";
-    box.checked = true;
-    box.addEventListener("change", () => (draft._pick = box.checked));
-    row.appendChild(box);
-
-    const nameInput = document.createElement("input");
-    nameInput.className = "grow";
-    nameInput.value = draft.name || draft.id;
-    nameInput.title = "地点名称";
-    nameInput.addEventListener("input", () => (draft.name = nameInput.value));
-    row.appendChild(nameInput);
-
-    const remove = el("button", "icon-btn danger", "🗑");
-    remove.type = "button";
-    remove.title = "不要这个";
-    remove.addEventListener("click", () => {
-      drafts.splice(index, 1);
-      renderNodeDraftRows();
-    });
-    row.appendChild(remove);
-
-    const desc = document.createElement("input");
-    desc.className = "grow";
-    desc.value = draft.prompt || "";
-    desc.title = "这里是什么样（会进提示词）";
-    desc.addEventListener("input", () => (draft.prompt = desc.value));
-    row.appendChild(desc);
-
-    row.appendChild(el("div", "draft-desc", draft.id));
-    list.appendChild(row);
+  const toolbar = el("div", "row-item");
+  const all = el("button", "ghost small", "全选");
+  all.type = "button";
+  all.addEventListener("click", () => {
+    drafts.forEach((item) => (item._pick = true));
+    renderNodeDraftRows();
   });
+  const none = el("button", "ghost small", "全不选");
+  none.type = "button";
+  none.addEventListener("click", () => {
+    drafts.forEach((item) => (item._pick = false));
+    renderNodeDraftRows();
+  });
+  toolbar.appendChild(all);
+  toolbar.appendChild(none);
+  const count = el("span", "muted", "");
+  toolbar.appendChild(count);
+  body.appendChild(toolbar);
+
+  const list = el("div", "draft-list");
   body.appendChild(list);
-  if (!drafts.length) list.appendChild(el("p", "muted", "都删掉了。"));
+
+  function renderNodeDraftRows() {
+    list.innerHTML = "";
+    count.textContent = `已勾选 ${drafts.filter((item) => item._pick !== false).length} 项`;
+    drafts.forEach((draft, index) => {
+      const row = el("div", "draft-row");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = draft._pick !== false;
+      box.addEventListener("change", () => {
+        draft._pick = box.checked;
+        count.textContent = `已勾选 ${drafts.filter((item) => item._pick !== false).length} 项`;
+      });
+      row.appendChild(box);
+
+      const nameInput = document.createElement("input");
+      nameInput.className = "grow";
+      nameInput.value = draft.name || draft.id;
+      nameInput.title = "地点名称";
+      nameInput.addEventListener("input", () => (draft.name = nameInput.value));
+      row.appendChild(nameInput);
+
+      const remove = el("button", "icon-btn danger", "🗑");
+      remove.type = "button";
+      remove.title = "移除此项";
+      remove.addEventListener("click", () => {
+        drafts.splice(index, 1);
+        renderNodeDraftRows();
+      });
+      row.appendChild(remove);
+
+      const desc = document.createElement("input");
+      desc.className = "grow";
+      desc.value = draft.prompt || "";
+      desc.title = "地点描述（将注入系统提示词）";
+      desc.addEventListener("input", () => (draft.prompt = desc.value));
+      row.appendChild(desc);
+
+      row.appendChild(el("div", "draft-desc", draft.id));
+      list.appendChild(row);
+    });
+    if (!drafts.length) list.appendChild(el("p", "muted", "已全部移除。"));
+  }
+
+  renderNodeDraftRows();
 }
 
 async function commitGeneratedNodes(drafts, newEdges) {
   const picked = drafts.filter((item) => item._pick !== false);
   if (!picked.length) {
-    toast("一个都没勾");
+    toast("请至少勾选一项");
     return false;
   }
   const usedNodes = new Set(nodes().map((item) => item.id));
@@ -890,15 +1910,14 @@ async function commitGeneratedNodes(drafts, newEdges) {
   (newEdges || [])
     .filter((edge) => kept.has(edge.from) && kept.has(edge.to))
     .forEach((edge) => edges().push({ ...edge }));
-  markDirty();
+  markDirty("world");
   renderMap();
   renderNodeForm();
-  // 生成结果确认即保存（同样以回执为准：失败要留草稿、说实话）
   const saved = await saveAll();
   toast(
     saved && saved.ok
-      ? `已加入 ${picked.length} 个地点（含自动连线）并保存`
-      : `已加入 ${picked.length} 个地点，但没保存成功：改动还在编辑器里，点右上角「保存」重试`,
+      ? `已加入 ${picked.length} 处地点及关联路线并保存`
+      : `已加入 ${picked.length} 处地点，但保存未完成：修改保留在编辑器内，请点击右上角「保存」重试`,
   );
   return true;
 }
@@ -906,11 +1925,10 @@ async function commitGeneratedNodes(drafts, newEdges) {
 function portalEditor(zone) {
   const wrapper = el("div", "subsection");
   const title = el("div", "sub-title");
-  title.appendChild(el("span", "", "跨区连线（通往其他区域的通道）"));
+  title.appendChild(el("span", "", "跨区通道（连接其他区域）"));
   title.appendChild(
     tipBox(
-      "每条线自带两端地点，例如「北门 ↔ 商场大门」。同一对区域可以有多条线，" +
-        "她按最短路线自动挑一条。",
+      "每条通道需指定两端具体出入口地点（例如「北门 ↔ 商场大门」）。同一对区域可配置多条通道，寻路时自动选取耗时最短路径。",
     ),
   );
   wrapper.appendChild(title);
@@ -921,7 +1939,7 @@ function portalEditor(zone) {
   );
   mine.forEach((edge) => list.appendChild(portalRow(edge, zone)));
   if (!mine.length) {
-    list.appendChild(el("p", "muted", "还没有通往其他区域的通道。"));
+    list.appendChild(el("p", "muted", "暂无跨区通道，可点击「跨区连线…」新建。"));
   }
   wrapper.appendChild(list);
   return wrapper;
@@ -936,7 +1954,7 @@ function portalRow(edge, zone) {
   const thereNode = () => (isFrom ? edge.to_node : edge.from_node);
 
   const hereSelect = document.createElement("select");
-  hereSelect.title = "这条通道在本区域的哪一端";
+  hereSelect.title = "本区域侧的出入口地点";
   nodesInZone(hereZone()).forEach((node) => {
     hereSelect.appendChild(option(node.id, `${node.name || node.id}`));
   });
@@ -944,14 +1962,14 @@ function portalRow(edge, zone) {
   hereSelect.addEventListener("change", () => {
     if (isFrom) edge.from_node = hereSelect.value;
     else edge.to_node = hereSelect.value;
-    markDirty();
+    markDirty("world");
     renderMap();
   });
   line.appendChild(hereSelect);
   line.appendChild(el("span", "muted", "↔"));
 
   const zoneSelect = document.createElement("select");
-  zoneSelect.title = "对面是哪个区域";
+  zoneSelect.title = "目标区域";
   zones()
     .filter((item) => item.id !== zone.id)
     .forEach((item) => zoneSelect.appendChild(option(item.id, item.name || item.id)));
@@ -966,14 +1984,14 @@ function portalRow(edge, zone) {
       edge.from_zone = target;
       edge.from_node = firstNode ? firstNode.id : "";
     }
-    markDirty();
+    markDirty("world");
     renderNodeForm();
     renderMap();
   });
   line.appendChild(zoneSelect);
 
   const thereSelect = document.createElement("select");
-  thereSelect.title = "对面的哪一端";
+  thereSelect.title = "目标区域侧的出入口地点";
   nodesInZone(thereZone()).forEach((node) => {
     thereSelect.appendChild(option(node.id, `${node.name || node.id}`));
   });
@@ -981,23 +1999,22 @@ function portalRow(edge, zone) {
   thereSelect.addEventListener("change", () => {
     if (isFrom) edge.to_node = thereSelect.value;
     else edge.from_node = thereSelect.value;
-    markDirty();
+    markDirty("world");
     renderMap();
   });
   line.appendChild(thereSelect);
 
-  // 只有一个数字输入框时没人知道那是"走过去要几步"：补上前后文字说明
   const tickField = el("span", "row-item");
-  tickField.appendChild(el("span", "muted", "走过去"));
+  tickField.appendChild(el("span", "muted", "耗时"));
   const tickInput = document.createElement("input");
   tickInput.type = "number";
   tickInput.min = "1";
   tickInput.className = "w-sm";
   tickInput.value = num(edge.ticks, 1);
-  tickInput.title = "从这一端走到对面那一端要花几个 tick（1 tick = 世界时钟走一格，默认 60 秒）";
+  tickInput.title = "通行所需时钟步数（1 tick 即一次世界时钟间隔）";
   tickInput.addEventListener("change", () => {
     edge.ticks = Math.max(1, Math.round(num(tickInput.value, 1)));
-    markDirty();
+    markDirty("world");
     renderMap();
   });
   tickField.appendChild(tickInput);
@@ -1010,7 +2027,7 @@ function portalRow(edge, zone) {
   box.checked = edge.bidirectional !== false;
   box.addEventListener("change", () => {
     edge.bidirectional = box.checked;
-    markDirty();
+    markDirty("world");
     renderMap();
   });
   bidi.appendChild(box);
@@ -1019,10 +2036,10 @@ function portalRow(edge, zone) {
 
   const remove = el("button", "icon-btn danger", "🗑");
   remove.type = "button";
-  remove.title = "删除这条通道";
+  remove.title = "删除该跨区通道";
   remove.addEventListener("click", () => {
     ui.config.world.zone_edges = zoneEdges().filter((row) => row !== edge);
-    markDirty();
+    markDirty("world");
     renderNodeForm();
     renderMap();
   });
@@ -1032,20 +2049,23 @@ function portalRow(edge, zone) {
 
 function addPortal() {
   const zone = zones().find((item) => item.id === ui.selectedZone);
-  if (!zone) return;
+  if (!zone) {
+    toast("请先选择一个区域");
+    return;
+  }
   const others = zones().filter((item) => item.id !== zone.id);
   if (!others.length) {
-    toast("至少要有两个区域才能跨区连线");
+    toast("至少需要两个区域才能建立跨区通道");
     return;
   }
   const here = nodesInZone(zone.id);
   if (!here.length) {
-    toast(`「${zone.name || zone.id}」里还没有地点，先加一个出口地点`);
+    toast(`「${zone.name || zone.id}」尚无地点，请先新增至少一处地点作为出口`);
     return;
   }
   const firstThere = nodesInZone(others[0].id);
   if (!firstThere.length) {
-    toast(`「${others[0].name || others[0].id}」里还没有地点，先给它加一个入口`);
+    toast(`「${others[0].name || others[0].id}」尚无地点，请先为目标区域添加入口地点`);
     return;
   }
 
@@ -1072,14 +2092,14 @@ function addPortal() {
   };
 
   openCustomDialog({
-    title: `从「${zone.name || zone.id}」连到别的区域`,
-    hint: "跨区连线是一对「门户」：两端各指定一个具体地点。同一对区域可以有多条，走路时自动挑最近的一条。",
-    confirmText: "添加这条线",
+    title: `新建跨区通道（起始自「${zone.name || zone.id}」）`,
+    hint: "跨区通道由两端的具体地点构成；同一对区域允许存在多条通道。",
+    confirmText: "添加通道",
     build: (body) => {
       body.appendChild(
         field(
-          "去哪个区域",
-          "跨到对面的哪个区域。",
+          "目标区域",
+          "选择通道另一端所在的区域。",
           makeSelect(
             others.map((item) => ({ id: item.id, label: item.name || item.id })),
             draft.to_zone,
@@ -1099,8 +2119,8 @@ function addPortal() {
         detail.innerHTML = "";
         detail.appendChild(
           field(
-            `本区域的出口（${zone.name || zone.id}）`,
-            "她从这个地点跨出去。",
+            `本区域出口（${zone.name || zone.id}）`,
+            "离开本区域时经过的具体地点。",
             makeSelect(
               here.map((item) => ({ id: item.id, label: `${item.name || item.id}（${item.id}）` })),
               draft.from_node,
@@ -1112,15 +2132,15 @@ function addPortal() {
         const target = zones().find((item) => item.id === draft.to_zone);
         detail.appendChild(
           field(
-            `对面的入口（${target ? target.name || target.id : draft.to_zone}）`,
-            "她跨过去之后落在哪个地点。",
+            `目标区域入口（${target ? target.name || target.id : draft.to_zone}）`,
+            "进入目标区域后抵达的具体地点。",
             makeSelect(
               thereNodes.length
                 ? thereNodes.map((item) => ({
                     id: item.id,
                     label: `${item.name || item.id}（${item.id}）`,
                   }))
-                : [{ id: "", label: "（这个区域里还没有地点）" }],
+                : [{ id: "", label: "（目标区域暂无地点）" }],
               draft.to_node,
               (value) => (draft.to_node = value),
             ),
@@ -1134,7 +2154,7 @@ function addPortal() {
         ticks.addEventListener("change", () => {
           draft.ticks = Math.max(1, Math.round(num(ticks.value, 1)));
         });
-        detail.appendChild(field("跨过去要几个 tick", "1 tick 就是世界时钟的间隔。", ticks));
+        detail.appendChild(field("通行耗时（tick）", "1 tick 对应一次世界时钟步进间隔。", ticks));
 
         const bidi = el("label", "inline");
         const box = document.createElement("input");
@@ -1142,7 +2162,7 @@ function addPortal() {
         box.checked = draft.bidirectional !== false;
         box.addEventListener("change", () => (draft.bidirectional = box.checked));
         bidi.appendChild(box);
-        bidi.appendChild(el("span", "", "双向（两边都能走）"));
+        bidi.appendChild(el("span", "", "双向通行"));
         detail.appendChild(bidi);
       }
 
@@ -1150,7 +2170,7 @@ function addPortal() {
     },
     onSubmit: () => {
       if (!draft.from_node || !draft.to_node) {
-        toast("两端都要选一个地点");
+        toast("请为通道两端各指定一个地点");
         return false;
       }
       zoneEdges().push({
@@ -1162,10 +2182,10 @@ function addPortal() {
         ticks: buildPortalTicks(draft.ticks),
         bidirectional: draft.bidirectional !== false,
       });
-      markDirty();
+      markDirty("world");
       renderNodeForm();
       renderMap();
-      toast("跨区连线已加入，点右上角「保存」后生效。");
+      toast("已添加跨区通道，请点击右上角「保存」生效");
       return true;
     },
   });
@@ -1175,15 +2195,15 @@ function buildPortalTicks(value) {
   return Math.max(1, Math.round(num(value, 1)));
 }
 
-/* ---------------- 地点能做什么（动作归属的唯一数据源是动作的 allowed_nodes） ---------------- */
+/* ---------------- 地点动作与属性检查器 ---------------- */
 
 function nodeActionBinding(node) {
   const wrapper = el("div", "subsection");
   const title = el("div", "sub-title");
-  title.appendChild(el("span", "", "可用动作"));
+  title.appendChild(el("span", "", "专属可用动作"));
   title.appendChild(
     tipBox(
-      "和动作里的「限定地点」是同一份数据：这里勾上，动作那边就会多出这个地点；反之亦然。",
+      "与动作库中的「限定地点」共享同一份配置：在此勾选地点，动作库的限定范围也会同步更新。",
     ),
   );
   wrapper.appendChild(title);
@@ -1194,7 +2214,7 @@ function nodeActionBinding(node) {
     .map((item) => item.id);
   wrapper.appendChild(
     pickerField(
-      "这个地点专属的动作",
+      "已绑定的地点专属动作",
       chosen,
       scoped.map((item) => ({
         id: item.id,
@@ -1215,11 +2235,12 @@ function nodeActionBinding(node) {
           }
         });
         markDirty();
+        renderMap();
         renderNodeForm();
       },
       {
-        hint: "留空表示这个地点没有专属动作（通用动作照样能做）。",
-        empty: "点击选择动作…",
+        hint: "留空表示无专属动作，通用动作在所有地点均可用。",
+        empty: "点击选择专属动作…",
         renderChips: true,
       },
     ),
@@ -1231,20 +2252,19 @@ function nodeActionBinding(node) {
       "p",
       "muted",
       globalOnes.length
-        ? `通用动作（任何地点都能做，改范围请去动作库）：${globalOnes
+        ? `通用动作（所有地点可用，请至动作库修改）：${globalOnes
             .map((item) => item.name || item.id)
             .join("、")}`
-        : "还没有通用动作。",
+        : "暂无通用动作。",
     ),
   );
-  const add = el("button", "ghost", "＋ 新建动作（自动归属本地点）");
+  const add = el("button", "ghost small", "＋ 新建并绑定至此地点");
   add.type = "button";
   add.addEventListener("click", () => createActionForNode(node.id));
   wrapper.appendChild(add);
   return wrapper;
 }
 
-/** 从地点出发新建动作：默认「仅此地点」。 */
 function createActionForNode(nodeId) {
   const base = "new_action";
   let id = base;
@@ -1260,7 +2280,7 @@ function createActionForNode(nodeId) {
     scope: "node",
     allowed_nodes: [nodeId],
     target_type: "none",
-    template: "（{bot}做了点什么）",
+    template: "（{bot}正在做某件事）",
     visible: true,
     description: "",
     enabled: true,
@@ -1272,54 +2292,206 @@ function createActionForNode(nodeId) {
 
 function renderNodeForm() {
   const form = $("node-form");
+  if (!form) return;
   form.innerHTML = "";
   if (ui.mapLevel === "world") {
     return renderZoneForm(form);
   }
   const node = nodes().find((item) => item.id === ui.selectedNode);
-  $("node-title").textContent = node ? `地点属性：${node.name || node.id}` : "地点属性";
+  if ($("node-title")) {
+    $("node-title").textContent = node ? node.name || node.id : "地点属性";
+  }
+  if ($("map-inspector-sub")) {
+    $("map-inspector-sub").textContent = node ? `地点 · ${node.id}` : "未选中";
+  }
   if (!node) {
-    form.appendChild(el("p", "muted", "点击画布上的地点进行编辑，或点「新增节点」。"));
+    renderInspectorSegmented([]);
+    form.appendChild(el("p", "muted", "请在画布中选择一个地点进行编辑，或点击「新增地点」。"));
     return;
   }
   node.atmosphere = node.atmosphere || {};
 
+  renderInspectorSegmented([
+    { key: "basic", label: "基础与氛围" },
+    { key: "routes", label: "路线与出口" },
+    { key: "actions", label: "动作与记忆" },
+  ]);
+
+  if (ui.mapInspectorTab === "routes") {
+    form.appendChild(nodeEdgeEditor(node));
+    const zoneId = zoneOfNode(node) || ui.selectedZone;
+    const nodeExits = zoneEdges().filter(
+      (edge) =>
+        (edge.from_zone === zoneId && edge.from_node === node.id) ||
+        (edge.to_zone === zoneId && edge.to_node === node.id),
+    );
+    const exitBox = el("div", "subsection");
+    exitBox.appendChild(el("div", "sub-title", "关联跨区通道"));
+    if (!nodeExits.length) {
+      exitBox.appendChild(el("p", "muted", "该地点暂无跨区出入口，可通过工具栏「跨区连线…」添加。"));
+    } else {
+      const list = el("div", "rows");
+      nodeExits.forEach((edge) => {
+        const isFrom = edge.from_zone === zoneId && edge.from_node === node.id;
+        const thereZ = isFrom ? edge.to_zone : edge.from_zone;
+        const thereN = isFrom ? edge.to_node : edge.from_node;
+        const z = zones().find((item) => item.id === thereZ);
+        const line = el("div", "row-item");
+        line.appendChild(
+          el("span", "grow", `↗ ${(z && (z.name || z.id)) || thereZ} · ${nodeLabel(thereN)}（${num(edge.ticks, 1)} tick）`),
+        );
+        const jump = el("button", "ghost small", "跳转区域");
+        jump.type = "button";
+        jump.addEventListener("click", () => enterZone(thereZ, thereN));
+        line.appendChild(jump);
+        list.appendChild(line);
+      });
+      exitBox.appendChild(list);
+    }
+    form.appendChild(exitBox);
+    return;
+  }
+
+  if (ui.mapInspectorTab === "actions") {
+    form.appendChild(nodeGeneratorBox(node));
+    form.appendChild(nodeActionBinding(node));
+
+    const memoryBox = el("div", "subsection");
+    const memoryTitle = el("div", "sub-title");
+    memoryTitle.appendChild(el("span", "", "预设记忆"));
+    memoryTitle.appendChild(
+      tipBox("角色与该地点绑定的初始印象，将体现在上下文提示词的「场景记忆」段中。"),
+    );
+    memoryBox.appendChild(memoryTitle);
+    const memoryRows = el("div", "rows");
+    node.preset_memories = node.preset_memories || [];
+    node.preset_memories.forEach((memory, index) => {
+      const line = el("div", "row-item");
+      const contentInput = document.createElement("input");
+      contentInput.className = "grow";
+      contentInput.placeholder = "记忆内容，例如：曾在此处度过一个安静的下午";
+      contentInput.value = memory.content || "";
+      contentInput.addEventListener("change", () => {
+        memory.content = contentInput.value.trim();
+        markDirty("world");
+      });
+      line.appendChild(contentInput);
+      const emotionInput = document.createElement("input");
+      emotionInput.className = "w-md";
+      emotionInput.placeholder = "情绪";
+      emotionInput.value = memory.emotion || "";
+      emotionInput.addEventListener("change", () => {
+        memory.emotion = emotionInput.value.trim();
+        markDirty("world");
+      });
+      line.appendChild(emotionInput);
+      const weightInput = document.createElement("input");
+      weightInput.type = "number";
+      weightInput.step = "0.1";
+      weightInput.min = "0";
+      weightInput.max = "1";
+      weightInput.className = "w-sm";
+      weightInput.title = "权重范围 0~1，数值越高越容易被召回";
+      weightInput.value = memory.weight ?? 0.6;
+      weightInput.addEventListener("change", () => {
+        memory.weight = num(weightInput.value, 0.6);
+        markDirty("world");
+      });
+      line.appendChild(weightInput);
+      const remove = el("button", "small danger", "删除");
+      remove.type = "button";
+      remove.addEventListener("click", () => {
+        node.preset_memories.splice(index, 1);
+        markDirty("world");
+        renderNodeForm();
+      });
+      line.appendChild(remove);
+      memoryRows.appendChild(line);
+    });
+    if (!node.preset_memories.length) memoryRows.appendChild(el("p", "muted", "暂无预设记忆。"));
+    memoryBox.appendChild(memoryRows);
+    const addMemoryRow = el("div", "row-item");
+    const addMemory = el("button", "small ghost", "+ 添加预设记忆");
+    addMemory.type = "button";
+    addMemory.addEventListener("click", () => {
+      node.preset_memories.push({ content: "", emotion: "", weight: 0.6, scope: "persona" });
+      markDirty("world");
+      renderNodeForm();
+    });
+    addMemoryRow.appendChild(addMemory);
+    memoryBox.appendChild(addMemoryRow);
+    form.appendChild(memoryBox);
+    return;
+  }
+
+  // 默认页签：基础与氛围
   form.appendChild(
-    inputField("节点 ID", node.id, (value) => renameNode(node.id, value), {
-      hint: "内部标识，用于日程和前置条件引用；改名会自动同步连线与动作引用。",
+    inputField("地点 ID", node.id, (value) => renameNode(node.id, value), {
+      hint: "内部标识，用于日程落点与动作限定引用；修改后自动同步相关连线与动作。",
     }),
   );
   form.appendChild(
-    inputField("名称", node.name || "", (value) => (node.name = value), {
-      hint: "给她看的中文名，会出现在提示词里。",
-    }),
+    inputField(
+      "地点名称",
+      node.name || "",
+      (value) => {
+        node.name = value;
+        renderMap();
+      },
+      {
+        hint: "展示名称，将出现在系统提示词与状态栏中。",
+      },
+    ),
   );
   form.appendChild(
     textareaField("地点描述", node.prompt || "", (value) => (node.prompt = value), {
-      hint: "这个地点是什么样子的。会写进提示词，影响她在这里的行为和语气。",
+      hint: "该地点的环境设定与氛围描述，直接影响角色在此处的对话与行为倾向。",
     }),
   );
   form.appendChild(
-    inputField("在这里时名片文案", node.nickname_text || "", (value) => (node.nickname_text = value.trim()), {
-      hint: "她在这个地点且没有带文案的动作时，群名片显示的文字（例如「在书房」）。留空则不改名片。",
-      placeholder: "例如 在书房",
-    }),
+    inputField(
+      "停留名片文案",
+      node.nickname_text || "",
+      (value) => (node.nickname_text = value.trim()),
+      {
+        hint: "当角色停留于此且未执行带专属文案的动作时，群名片显示的后缀文本（留空则不修改）。",
+        placeholder: "例如 在书房",
+      },
+    ),
   );
 
-  const colorField = inputField("颜色", node.color || "#8B7DD8", (value) => (node.color = value), {
-    hint: "只影响画布上的显示。",
-    type: "color",
-  });
+  const colorField = inputField(
+    "主题颜色",
+    node.color || "#8B7DD8",
+    (value) => {
+      node.color = value;
+      renderMap();
+    },
+    {
+      hint: "仅用于画布卡片色点区分。",
+      type: "color",
+    },
+  );
   form.appendChild(colorField);
 
   const position = el("div", "row-item");
-  const xField = inputField("X", num(node.x), (value) => (node.x = num(value)));
-  const yField = inputField("Y", num(node.y), (value) => (node.y = num(value)));
+  const xField = inputField("画布 X", num(node.x), (value) => {
+    node.x = num(value);
+    renderMap();
+  });
+  const yField = inputField("画布 Y", num(node.y), (value) => {
+    node.y = num(value);
+    renderMap();
+  });
+  const xInput = xField.querySelector("input");
+  const yInput = yField.querySelector("input");
+  if (xInput) xInput.classList.add("map-coord-input");
+  if (yInput) yInput.classList.add("map-coord-input");
   position.appendChild(xField);
   position.appendChild(yField);
   form.appendChild(position);
 
-  form.appendChild(el("div", "section-title", "氛围（影响她的状态变化速度）"));
+  form.appendChild(el("div", "section-title", "环境氛围参数（影响角色状态变化速率）"));
   ATMOSPHERES.forEach(({ key, label, hint }) => {
     form.appendChild(
       sliderField(
@@ -1327,88 +2499,22 @@ function renderNodeForm() {
         num(node.atmosphere[key], 0.5),
         (value) => {
           node.atmosphere[key] = value;
+          markDirty("world");
         },
         hint,
       ),
     );
   });
-
-  form.appendChild(nodeGeneratorBox(node));
-
-  form.appendChild(nodeActionBinding(node));
-
-  form.appendChild(nodeEdgeEditor(node));
-
-  const memoryBox = el("div", "subsection");
-  const memoryTitle = el("div", "sub-title");
-  memoryTitle.appendChild(el("span", "", "预设记忆"));
-  memoryTitle.appendChild(
-    tipBox("刚启用插件时她就已经记得的、和这个地点有关的事。会出现在提示词的「这里让你想起」里。"),
-  );
-  memoryBox.appendChild(memoryTitle);
-  const memoryRows = el("div", "rows");
-  node.preset_memories = node.preset_memories || [];
-  node.preset_memories.forEach((memory, index) => {
-    const line = el("div", "row-item");
-    const contentInput = document.createElement("input");
-    contentInput.className = "grow";
-    contentInput.placeholder = "她记得的事，例如：在这里做过一个很温柔的梦";
-    contentInput.value = memory.content || "";
-    contentInput.addEventListener("change", () => {
-      memory.content = contentInput.value.trim();
-    });
-    line.appendChild(contentInput);
-    const emotionInput = document.createElement("input");
-    emotionInput.className = "w-md";
-    emotionInput.placeholder = "情绪";
-    emotionInput.value = memory.emotion || "";
-    emotionInput.addEventListener("change", () => {
-      memory.emotion = emotionInput.value.trim();
-    });
-    line.appendChild(emotionInput);
-    const weightInput = document.createElement("input");
-    weightInput.type = "number";
-    weightInput.step = "0.1";
-    weightInput.min = "0";
-    weightInput.max = "1";
-    weightInput.className = "w-sm";
-    weightInput.title = "权重：0~1，越大越容易被想起来";
-    weightInput.value = memory.weight ?? 0.6;
-    weightInput.addEventListener("change", () => {
-      memory.weight = num(weightInput.value, 0.6);
-    });
-    line.appendChild(weightInput);
-    const remove = el("button", "small danger", "删除");
-    remove.type = "button";
-    remove.addEventListener("click", () => {
-      node.preset_memories.splice(index, 1);
-      renderNodeForm();
-    });
-    line.appendChild(remove);
-    memoryRows.appendChild(line);
-  });
-  if (!node.preset_memories.length) memoryRows.appendChild(el("p", "muted", "（还没有预设记忆）"));
-  memoryBox.appendChild(memoryRows);
-  const addMemoryRow = el("div", "row-item");
-  const addMemory = el("button", "small ghost", "+ 添加一条记忆");
-  addMemory.type = "button";
-  addMemory.addEventListener("click", () => {
-    node.preset_memories.push({ content: "", emotion: "", weight: 0.6, scope: "persona" });
-    renderNodeForm();
-  });
-  addMemoryRow.appendChild(addMemory);
-  memoryBox.appendChild(addMemoryRow);
-  form.appendChild(memoryBox);
 }
 
-/** 节点连线编辑器：添加/删除路线，并设置走过去要花几个 tick。 */
+/** 区域内地点连线编辑器。 */
 function nodeEdgeEditor(node) {
   const wrapper = el("div", "subsection");
   const title = el("div", "sub-title");
-  title.appendChild(el("span", "", "连线（从这里出发要多久）"));
+  title.appendChild(el("span", "", "区域内路线（连通地点与耗时）"));
   title.appendChild(
     tipBox(
-      "连线决定她能走哪里、走过去要花几个 tick（1 tick = 世界时钟的间隔，默认 60 秒）。双向表示两边都能走。",
+      "定义从当前地点出发的可达路线与通行步数（1 tick = 世界时钟间隔）。勾选双向表示往返均可通行。",
     ),
   );
   wrapper.appendChild(title);
@@ -1421,20 +2527,21 @@ function nodeEdgeEditor(node) {
     const otherId = outbound ? edge.to : edge.from;
     const other = nodes().find((item) => item.id === otherId);
     const top = el("div", "row-item");
-    top.appendChild(el("span", "w-sm", outbound ? "去 →" : "← 来自"));
+    top.appendChild(el("span", "w-sm", outbound ? "去往 →" : "← 来自"));
     top.appendChild(el("span", "grow", other ? `${other.name}（${otherId}）` : otherId));
     line.appendChild(top);
 
     const bottom = el("div", "row-item");
-    bottom.appendChild(el("span", "muted", "走过去"));
+    bottom.appendChild(el("span", "muted", "耗时"));
     const tickInput = document.createElement("input");
     tickInput.type = "number";
     tickInput.min = "1";
     tickInput.className = "w-sm";
     tickInput.value = num(edge.ticks, 1);
-    tickInput.title = "走这条线要花几个 tick";
+    tickInput.title = "通行所需 tick 数";
     tickInput.addEventListener("change", () => {
       edge.ticks = Math.max(1, Math.round(num(tickInput.value, 1)));
+      markDirty("world");
       renderMap();
     });
     bottom.appendChild(tickInput);
@@ -1446,6 +2553,7 @@ function nodeEdgeEditor(node) {
     box.checked = edge.bidirectional !== false;
     box.addEventListener("change", () => {
       edge.bidirectional = box.checked;
+      markDirty("world");
       renderMap();
     });
     bidi.appendChild(box);
@@ -1456,6 +2564,7 @@ function nodeEdgeEditor(node) {
     remove.type = "button";
     remove.addEventListener("click", () => {
       ui.config.world.edges = edges().filter((row) => row !== edge);
+      markDirty("world");
       renderMap();
       renderNodeForm();
     });
@@ -1463,21 +2572,21 @@ function nodeEdgeEditor(node) {
     line.appendChild(bottom);
     list.appendChild(line);
   });
-  if (!mine().length) list.appendChild(el("p", "muted", "这个地点还没有连到任何地方。"));
+  if (!mine().length) list.appendChild(el("p", "muted", "该地点尚未连接任何同区域路线。"));
   wrapper.appendChild(list);
 
   const addRow = el("div", "row-item");
-  const add = el("button", "small ghost", "+ 添加连线");
+  const add = el("button", "small ghost", "+ 添加区域内路线");
   add.type = "button";
   add.addEventListener("click", () => {
     const items = nodeItems().filter((item) => item.id !== node.id);
     if (!items.length) {
-      toast("至少要有两个节点");
+      toast("至少需要两个地点才能建立连线");
       return;
     }
     openPicker({
-      title: `从「${node.name || node.id}」连到哪里？`,
-      hint: "选好目标地点后，可以在列表里改走过去要花几个 tick。",
+      title: `选择「${node.name || node.id}」的目标地点`,
+      hint: "添加后可在路线列表中调整耗时与是否双向通行。",
       items,
       multi: false,
       onConfirm: (chosen) => {
@@ -1490,6 +2599,7 @@ function nodeEdgeEditor(node) {
           ticks: 1,
           bidirectional: true,
         });
+        markDirty("world");
         renderMap();
         renderNodeForm();
       },
@@ -1501,9 +2611,9 @@ function nodeEdgeEditor(node) {
 }
 
 function sliderField(label, value, onChange, hint) {
-  const wrapper = el("label");
+  const wrapper = el("label", "map-slider-field");
   const head = fieldHead(`${label}`, hint);
-  const valueSpan = el("span", "muted", Number(value).toFixed(2));
+  const valueSpan = el("span", "pill map-slider-val", Number(value).toFixed(2));
   head.appendChild(valueSpan);
   wrapper.appendChild(head);
   const input = document.createElement("input");
@@ -1512,9 +2622,15 @@ function sliderField(label, value, onChange, hint) {
   input.max = "1";
   input.step = "0.05";
   input.value = value;
+  const syncTrack = (val) => {
+    input.style.setProperty("--pct", `${Math.round(Number(val) * 100)}%`);
+  };
+  syncTrack(value);
   input.addEventListener("input", () => {
-    valueSpan.textContent = Number(input.value).toFixed(2);
-    onChange(Number(input.value));
+    const v = Number(input.value);
+    valueSpan.textContent = v.toFixed(2);
+    syncTrack(v);
+    onChange(v);
   });
   wrapper.appendChild(input);
   return wrapper;
@@ -1549,12 +2665,12 @@ function renameNode(oldId, newId) {
     });
   });
   ui.selectedNode = clean;
-  markDirty();
+  markDirty("world");
   renderMap();
+  renderNodeForm();
 }
 
-/** 区域改名：房间上的归属也要跟着改。 */
-/** 地图（区域 + 地点 + 连线）直接编辑 JSON：只含地图结构，不含全局设置。 */
+/** 地图 JSON 编辑弹窗：仅替换地图结构，保留全局设置、动作与日程。 */
 async function editMapJson() {
   const payload = {
     zones: zones(),
@@ -1563,13 +2679,13 @@ async function editMapJson() {
     edges: edges(),
   };
   openFormDialog({
-    title: "地图 JSON",
-    hint: "整段替换地图结构：zones / zone_edges / nodes / edges。不影响全局设置、动作与日程。",
+    title: "编辑地图 JSON",
+    hint: "完整替换 zones / zone_edges / nodes / edges 结构，不影响全局设置、动作与日程。",
     wide: true,
     fields: [
       {
         key: "json",
-        label: "地图（JSON）",
+        label: "地图配置（JSON）",
         type: "textarea",
         value: JSON.stringify(payload, null, 2),
         rows: 20,
@@ -1580,20 +2696,20 @@ async function editMapJson() {
       try {
         parsed = JSON.parse(values.json || "{}");
       } catch (error) {
-        toast(`JSON 格式不对：${error.message}`);
+        toast(`JSON 格式无效：${error.message}`);
         return false;
       }
       if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.nodes)) {
-        toast("至少要有一个 nodes 数组");
+        toast("JSON 必须包含有效的 nodes 数组");
         return false;
       }
       if (!Array.isArray(parsed.zones) || !parsed.zones.length) {
-        toast("至少要有一个 zones（区域）");
+        toast("JSON 至少须包含一个区域（zones）");
         return false;
       }
       const ids = new Set(parsed.nodes.map((node) => String(node.id || "").trim()));
       if (ids.has("")) {
-        toast("每个地点都必须有 id");
+        toast("所有地点条目均必须包含有效的 id");
         return false;
       }
       ui.config.world.zones = parsed.zones;
@@ -1603,11 +2719,11 @@ async function editMapJson() {
       ui.selectedZone = ui.config.world.zones[0].id;
       ui.selectedNode = "";
       ui.mapLevel = "world";
-      markDirty();
+      markDirty("world");
       renderMap();
       renderNodeForm();
       renderActionGrid();
-      toast("已替换地图，点右上角「保存」后生效。");
+      toast("地图结构已更新，请点击右上角「保存」生效");
       return true;
     },
   });
@@ -1631,7 +2747,7 @@ function renameZone(oldId, newId) {
     if (edge.to_zone === oldId) edge.to_zone = clean;
   });
   ui.selectedZone = clean;
-  markDirty();
+  markDirty("world");
   renderMap();
   renderNodeForm();
 }
@@ -1648,11 +2764,11 @@ function addZone() {
     note: "",
     icon: "",
     color: "#7FB2E5",
-    x: 80 + zones().length * 180,
+    x: 80 + zones().length * 190,
     y: 80,
   });
   ui.selectedZone = id;
-  markDirty();
+  markDirty("world");
   renderMap();
   renderNodeForm();
 }
@@ -1660,20 +2776,21 @@ function addZone() {
 async function deleteZone() {
   const zone = zones().find((item) => item.id === ui.selectedZone);
   if (!zone) {
-    toast("先选中一个区域");
+    toast("请先选择一个区域");
     return;
   }
   if (zones().length <= 1) {
-    toast("至少要保留一个区域");
+    toast("系统至少须保留一个区域");
     return;
   }
   const inside = nodesInZone(zone.id);
   const ok = await confirmDialog({
-    title: "删除这个区域？",
+    title: "确认删除该区域？",
     message:
-      `「${zone.name || zone.id}」会被删掉，里面的 ${inside.length} 个地点和相关的跨区连线也一起删除；` +
-      "动作里指向这些地点的限定地点会同步清理。",
-    confirmText: "删除",
+      `将移除区域「${zone.name || zone.id}」及其内部 ${inside.length} 处地点与相关跨区通道，` +
+      "动作库中对应的限定地点引用也将同步清理。",
+    confirmText: "确认删除",
+    danger: true,
   });
   if (!ok) return;
   const doomed = new Set(inside.map((node) => node.id));
@@ -1692,7 +2809,7 @@ async function deleteZone() {
   });
   ui.selectedZone = zones()[0].id;
   ui.selectedNode = "";
-  markDirty();
+  markDirty("world");
   renderMap();
   renderNodeForm();
   renderActionGrid();
@@ -1706,11 +2823,10 @@ function addNode() {
     id,
     name: "新地点",
     zone_id: zoneId,
-    // 摆在这个区域里已有节点的旁边，避免和别的区域重叠
-    x: mate.length ? Math.min(...mate.map((item) => num(item.x))) + mate.length * 40 : 60,
-    y: mate.length ? Math.min(...mate.map((item) => num(item.y))) : 60,
+    x: mate.length ? Math.min(...mate.map((item) => num(item.x))) + mate.length * 48 : 80,
+    y: mate.length ? Math.min(...mate.map((item) => num(item.y))) + (mate.length % 2) * 32 : 80,
     color: "#8B7DD8",
-    prompt: "描述一下这个地方。",
+    prompt: "请补充该地点的环境设定与氛围描述。",
     atmosphere: {
       calm: 0.5,
       intimacy: 0.5,
@@ -1722,28 +2838,28 @@ function addNode() {
     preset_memories: [],
   });
   ui.selectedNode = id;
-  markDirty();
+  markDirty("world");
   renderMap();
   renderNodeForm();
 }
 
 async function deleteNode() {
   if (!ui.selectedNode) {
-    toast("先选中一个节点");
+    toast("请先选择一个地点");
     return;
   }
   const node = nodes().find((item) => item.id === ui.selectedNode);
   const ok = await confirmDialog({
-    title: "删除这个地点？",
-    message: `「${node ? node.name || node.id : ui.selectedNode}」以及它的连线会被删掉。`,
-    confirmText: "删除",
+    title: "确认删除该地点？",
+    message: `将移除地点「${node ? node.name || node.id : ui.selectedNode}」及其关联路线与跨区出入口。`,
+    confirmText: "确认删除",
+    danger: true,
   });
   if (!ok) return;
   ui.config.world.nodes = nodes().filter((item) => item.id !== ui.selectedNode);
   ui.config.world.edges = edges().filter(
     (edge) => edge.from !== ui.selectedNode && edge.to !== ui.selectedNode,
   );
-  // 跨区连线也要一起清掉，不然保存时会报"端点房间不存在"
   ui.config.world.zone_edges = zoneEdges().filter(
     (edge) =>
       edge.from_node !== ui.selectedNode && edge.to_node !== ui.selectedNode,
@@ -1756,7 +2872,7 @@ async function deleteNode() {
     }
   });
   ui.selectedNode = "";
-  markDirty();
+  markDirty("world");
   renderMap();
   renderNodeForm();
   renderActionGrid();
@@ -1764,10 +2880,9 @@ async function deleteNode() {
 
 function addEdge() {
   if (!ui.selectedNode) {
-    toast("先选中起点地点");
+    toast("请先选择起点地点");
     return;
   }
-  // 区域内连线：只在同一个区域里挑目标（跨区请用「连到其他区域…」）
   const zoneId = ui.selectedZone || defaultZoneId();
   const items = nodesInZone(zoneId)
     .filter((item) => item.id !== ui.selectedNode)
@@ -1777,12 +2892,12 @@ function addEdge() {
       desc: item.prompt || "",
     }));
   if (!items.length) {
-    toast("这个区域里至少要有两个地点");
+    toast("当前区域内至少需要两处地点才能建立路线");
     return;
   }
   openPicker({
-    title: "连线到哪个地点？",
-    hint: "同区域内的路。双向连线会自动生成来回两条；要去别的区域请用「连到其他区域…」。",
+    title: "选择路线目标地点",
+    hint: "同区域内部道路配置；如需连接其他区域，请使用「跨区连线…」。",
     items,
     multi: false,
     onConfirm: (chosen) => {
@@ -1795,8 +2910,9 @@ function addEdge() {
         ticks: 1,
         bidirectional: true,
       });
+      markDirty("world");
       renderMap();
+      renderNodeForm();
     },
   });
 }
-

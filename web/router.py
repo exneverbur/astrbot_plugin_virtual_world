@@ -19,6 +19,10 @@ def _register_web_apis(self) -> None:
     register(f"/{p}/auth/password", self.api_auth_password, ["POST"], "修改访问密码")
     register(f"/{p}/config", self.api_get_config, ["GET"], "读取全部配置")
     register(f"/{p}/config/world", self.api_put_world, ["POST"], "保存世界配置")
+    register(f"/{p}/ui-backgrounds", self.api_ui_backgrounds, ["GET"], "设置看板背景图库列表")
+    register(f"/{p}/ui-backgrounds/file", self.api_ui_background_file, ["GET"], "读取自定义背景图")
+    register(f"/{p}/ui-backgrounds/upload", self.api_ui_background_upload, ["POST"], "上传自定义背景图")
+    register(f"/{p}/ui-backgrounds/delete", self.api_ui_background_delete, ["POST"], "删除自定义背景图")
     # T17：内容迁移先出清单，用户勾过才写盘（apply 里 save_world + reload_config）
     register(
         f"/{p}/migrations", self.api_get_migrations, ["GET"], "列出可升级的旧配置"
@@ -300,7 +304,9 @@ def _register_web_apis(self) -> None:
     register(f"/{p}/meme/upload", self.api_meme_upload, ["POST"], "用户主动上传一张表情包")
     register(f"/{p}/meme/import", self.api_meme_import, ["POST"], "把一个目录里的图片整批收进收藏")
     register(f"/{p}/meme/export", self.api_meme_export, ["GET"], "把选中的表情包导出成压缩包")
+    register(f"/{p}/meme/export/download", self.api_meme_export_download, ["GET"], "流式下载已导出的表情包压缩包")
     register(f"/{p}/meme/import-pack", self.api_meme_import_pack, ["POST"], "把导出的压缩包导回来")
+    register(f"/{p}/meme/import-pack/upload", self.api_meme_import_pack_upload, ["POST"], "二进制流式上传压缩包并导入表情包")
     register(f"/{p}/meme/export/packs", self.api_meme_export_packs, ["GET"], "列出 data/exports 里现成的压缩包")
     register(f"/{p}/meme/import-pack/file", self.api_meme_import_pack_file, ["POST"], "从 data/exports 里直接导一个压缩包")
     # Agent 页：她调用过哪些工具的只读账（只认 tool_receipt），不写库、不新增表

@@ -3488,6 +3488,12 @@ class AgentConfig(Permissive):
     commitment_max_nudges: int = 2
     """最多提醒几次：提满还没做就丢掉这条待办、不再纠缠（避免复读机）。"""
 
+    tool_overrides: dict[str, bool] = Field(default_factory=dict)
+    """按单个工具名显式覆盖启停状态（True=强制放行，False=强制禁用；未出现则沿用档位默认开关）。"""
+
+    external_tools_enabled: bool = True
+    """外部插件 / MCP / 联网与知识库工具总开关（对应界面底部外部扩展区块总闸）。"""
+
 
 class HistoryConfig(Permissive):
     """「翻聊天记录」这个**内置动作**的开关与夹取（用户 2026-10-26）。
@@ -3726,6 +3732,43 @@ class WorldConfig(Permissive):
     只是给编辑器记住滑块停在哪：真正生效的是那些被写进去的字段。跟着预设走，
     所以换预设时滑块位置也跟着换。缺项 = 还没动过，按标准算。
     """
+
+    ui_dashboard_theme: str = "stargaze"
+    """全局设置「配置概览」看板的背景主题：内置主题或 custom:<filename>。"""
+
+    @field_validator("ui_dashboard_theme", mode="before")
+    @classmethod
+    def _normalize_dashboard_theme(cls, value: Any) -> str:
+        text = str(value or "").strip()
+        lower = text.lower()
+        if lower in ("aurora", "stargaze", "minimal"):
+            return lower
+        if text.startswith("custom:"):
+            fname = text[7:]
+            if (
+                1 <= len(fname) <= 80
+                and ".." not in fname
+                and "." in fname
+                and fname[0].isalnum()
+                and fname.replace(".", "").replace("-", "").replace("_", "").isalnum()
+                and fname.rsplit(".", 1)[-1].lower() in ("png", "jpg", "jpeg", "webp", "gif")
+            ):
+                return f"custom:{fname}"
+        return "stargaze"
+
+    ui_lockscreen_idle_seconds: int = 300
+    """工作台无操作自动进入全屏锁屏的秒数（0 表示关闭自动锁屏，仅手动触发）。"""
+
+    @field_validator("ui_lockscreen_idle_seconds", mode="before")
+    @classmethod
+    def _normalize_lockscreen_idle_seconds(cls, value: Any) -> int:
+        try:
+            sec = int(value)
+        except (TypeError, ValueError):
+            return 300
+        if sec <= 0:
+            return 0
+        return max(15, min(7200, sec))
 
     wizard_done: bool = False
     """设置向导是不是跑过一次（第一次打开编辑器时自动弹，之后只在按钮里进）。"""

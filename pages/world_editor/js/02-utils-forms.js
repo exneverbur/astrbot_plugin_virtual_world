@@ -238,13 +238,110 @@ async function apiPost(endpoint, body = {}) {
   return bridge.apiPost(endpoint, payload);
 }
 
-/** 带悬停说明的问号图标。 */
+/** 带悬停说明的问号图标（由全局浮层接管显示，避免撑开滚动容器或触发回流抖动）。 */
 function tipBox(text) {
   if (!text) return null;
   const span = el("span", "tip", "?");
   span.setAttribute("data-tip", text);
-  span.setAttribute("title", text);
+  span.setAttribute("aria-label", text);
+  span.tabIndex = 0;
   return span;
+}
+
+/** 全局单一浮层提示：挂在 body、pointer-events: none、视口边界自动防溢出。 */
+function initFloatingTips() {
+  if (initFloatingTips._bound || typeof document === "undefined") return;
+  initFloatingTips._bound = true;
+
+  let activeTarget = null;
+  let bubble = null;
+
+  const ensureBubble = () => {
+    if (bubble && bubble.isConnected) return bubble;
+    bubble = document.getElementById("vw-floating-tip");
+    if (!bubble) {
+      bubble = document.createElement("div");
+      bubble.id = "vw-floating-tip";
+      bubble.className = "floating-tip hidden";
+      bubble.setAttribute("role", "tooltip");
+      bubble.dataset.keepText = "1";
+      document.body.appendChild(bubble);
+    }
+    return bubble;
+  };
+
+  const hideTip = () => {
+    activeTarget = null;
+    if (bubble) bubble.classList.add("hidden");
+  };
+
+  const showTip = (target) => {
+    if (!target || !target.isConnected) return;
+    const text = target.getAttribute("data-tip");
+    if (!text) return;
+    activeTarget = target;
+    const node = ensureBubble();
+    node.textContent = text;
+    node.classList.remove("hidden");
+    node.style.left = "0px";
+    node.style.top = "0px";
+
+    const rect = target.getBoundingClientRect();
+    const tipRect = node.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+    const margin = 10;
+
+    let left = rect.left + rect.width / 2 - tipRect.width / 2;
+    left = Math.max(margin, Math.min(vw - tipRect.width - margin, left));
+
+    let top = rect.top - tipRect.height - 8;
+    if (top < margin) {
+      top = Math.min(vh - tipRect.height - margin, rect.bottom + 8);
+    }
+    top = Math.max(margin, top);
+
+    node.style.left = `${Math.round(left)}px`;
+    node.style.top = `${Math.round(top)}px`;
+  };
+
+  document.addEventListener("mouseover", (event) => {
+    const tip = event.target && event.target.closest ? event.target.closest(".tip[data-tip]") : null;
+    if (!tip) return;
+    showTip(tip);
+  });
+
+  document.addEventListener("mouseout", (event) => {
+    if (!activeTarget) return;
+    const tip = event.target && event.target.closest ? event.target.closest(".tip[data-tip]") : null;
+    if (tip !== activeTarget) return;
+    const related = event.relatedTarget;
+    if (related && activeTarget.contains(related)) return;
+    hideTip();
+  });
+
+  document.addEventListener("focusin", (event) => {
+    const tip = event.target && event.target.closest ? event.target.closest(".tip[data-tip]") : null;
+    if (tip) showTip(tip);
+  });
+
+  document.addEventListener("focusout", (event) => {
+    if (activeTarget && event.target === activeTarget) hideTip();
+  });
+
+  document.addEventListener("scroll", hideTip, true);
+  document.addEventListener("mousedown", hideTip, true);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") hideTip();
+  });
+}
+
+if (typeof document !== "undefined") {
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initFloatingTips);
+  } else {
+    initFloatingTips();
+  }
 }
 
 function fieldHead(label, hint, onRestore) {
@@ -835,28 +932,67 @@ function topicOverride(world, name, mode, value) {
 }
 
 function topicSettingControl(world, name, label) {
-  const box = el("div", "field");
+  const box = el("div", "topic-param-tile");
   const effective = topicSettings(world);
   const item = (world.topics.overrides || {})[name] || { mode: "auto" };
-  const sourceText = { base: "基础配置", handfeel: "预设自动", custom: "高级自定义", hard_gate: "功能关闭硬限制" };
-  const note = el("p", "muted", "");
+  const sourceText = {
+    base: "基础配置",
+    handfeel: "预设自动",
+    custom: "手动覆盖",
+    hard_gate: "全局禁用",
+  };
+
+  const head = el("div", "topic-param-head");
+  head.appendChild(
+    fieldHead(label, "手动修改后将作为固定自定义值保存，点击「恢复自动」可切回默认策略。"),
+  );
+  const tools = el("div", "topic-param-tools");
+  const sourceBadge = el("span", "pill topic-param-source", "");
+  const reset = el("button", "ghost small topic-param-reset", "恢复自动");
+  reset.type = "button";
+  tools.appendChild(sourceBadge);
+  tools.appendChild(reset);
+  head.appendChild(tools);
+  box.appendChild(head);
+
+  const ctrlRow = el("div", "topic-param-control");
+  const input = document.createElement("input");
+  input.type = "number";
+  input.min = "0";
+  if (["proactive_min_importance", "experience_willingness"].includes(name)) {
+    input.max = "1";
+  }
+  input.step = ["proactive_min_importance", "experience_willingness", "share_purpose_weight"].includes(name)
+    ? "0.05"
+    : "1";
+  input.value = String(item.mode === "custom" ? item.value : effective.values[name]);
+  const effNote = el("span", "muted topic-param-eff", "");
+  ctrlRow.appendChild(input);
+  ctrlRow.appendChild(effNote);
+  box.appendChild(ctrlRow);
+
   function draw() {
     const current = topicSettings(world);
-    note.textContent = `实际有效：${current.values[name]} · 来源：${sourceText[current.sources[name]] || current.sources[name]}`;
+    const src = current.sources[name];
+    sourceBadge.textContent = sourceText[src] || src;
+    sourceBadge.classList.toggle("on", src === "custom");
+    reset.classList.toggle("hidden", src !== "custom");
+    effNote.textContent = `生效值：${current.values[name]}`;
   }
-  box.appendChild(inputField(label, item.mode === "custom" ? item.value : effective.values[name], (value) => {
-    topicOverride(world, name, "custom", value); markDirty(); draw();
-  }, { type: "number", min: 0, max: ["proactive_min_importance", "experience_willingness"].includes(name) ? 1 : undefined,
-       step: ["proactive_min_importance", "experience_willingness", "share_purpose_weight"].includes(name) ? "0.05" : "1", hint: "手动输入即保存为 custom，即使数值与默认相同也保留来源。" }));
-  const reset = el("button", "ghost small", "恢复自动");
-  reset.type = "button";
-  reset.addEventListener("click", () => {
-    topicOverride(world, name, "auto"); markDirty();
-    const input = box.querySelector("input");
-    if (input) input.value = String(topicSettings(world).values[name]);
+
+  input.addEventListener("change", () => {
+    topicOverride(world, name, "custom", input.value);
+    markDirty();
     draw();
   });
-  box.appendChild(reset); box.appendChild(note); draw();
+  reset.addEventListener("click", () => {
+    topicOverride(world, name, "auto");
+    markDirty();
+    input.value = String(topicSettings(world).values[name]);
+    draw();
+  });
+
+  draw();
   return box;
 }
 
@@ -1262,310 +1398,668 @@ function foldEditor(title, hint) {
   return box;
 }
 
-/** 关系表：一行一种关系（槽位 / 亲密度区间 / 别名）。 */
-function bondsEditor(world) {
+function profileLevelOptions(world) {
+  const levels = (world && world.profile && Array.isArray(world.profile.levels)
+    ? world.profile.levels
+    : []);
+  return levels.map((item, idx) => ({
+    value: String(idx),
+    label: `#${idx} · ${item.name || "未命名档位"}`,
+  }));
+}
+
+function profileLevelName(world, idx) {
+  const levels = (world && world.profile && Array.isArray(world.profile.levels)
+    ? world.profile.levels
+    : []);
+  const n = Number(idx);
+  if (!Number.isFinite(n) || n < 0 || !levels.length) return `#${idx ?? 0}`;
+  const clamped = Math.min(levels.length - 1, Math.max(0, Math.round(n)));
+  return `#${clamped} ${levels[clamped].name || "未命名"}`;
+}
+
+/** 构造模态框内单个带标签表单项。 */
+function schemaDialogField(labelText, control, hintText = "", full = false) {
+  const label = el("label", `schema-modal-field${full ? " is-full" : ""}`);
+  label.appendChild(el("span", "schema-modal-label", labelText));
+  label.appendChild(control);
+  if (hintText) label.appendChild(el("span", "schema-modal-hint", hintText));
+  return label;
+}
+
+/** 弹窗新增或编辑单条关系类型（支持完整 slot / group / 别名 / 区间 / 开关）。 */
+function openBondEditDialog(world, index, onSaved) {
   world.profile = world.profile || {};
   if (!Array.isArray(world.profile.bonds)) world.profile.bonds = [];
-  const box = foldEditor("关系表", "一行一种关系：槽位、亲密度区间、别名都在这儿改。");
-  box.appendChild(
-    el(
-      "p",
-      "muted",
-      "每行一种关系。槽位相同的算一类（例如 romance 里男友和女友不能并存）。"
-        + "「最低 / 最高档」是这个关系对应的亲密度区间：绑定男友之后，"
-        + "哪怕好感还没养起来也能抱抱，而群友聊再久也上不去——生效档位 = 好感给的档位，"
-        + "先被最低档抬起、再被最高档压下；绑上的那一刻好感也会被抬到最低档的下边界"
-        + "（已经更高的不动）。「别名」用逗号分隔。",
-    ),
-  );
-  const levelOptions = (world.profile.levels || [])
-    .map((item, index) => ({ value: String(index), label: `${index} · ${item.name || "未命名"}` }));
+  const isNew = index === null || index === undefined || index < 0;
+  const source = isNew
+    ? { name: "", slot: "", group: "", floor: 0, cap: 2, aliases: [], unique: false, negative: false }
+    : world.profile.bonds[index] || {};
+  const levelOpts = profileLevelOptions(world);
 
-  // 新认识的人默认挂哪一条关系：只认一个来源（profile.default_bond），
-  // 跟"第一次见到他先挂什么"用的是同一个字段。
-  const defaultRow = el("div", "list-row");
-  defaultRow.appendChild(el("span", "muted", "新认识的人默认是"));
-  const defaultSelect = document.createElement("select");
-  (world.profile.bonds || []).forEach((item) => {
-    defaultSelect.appendChild(option(String(item.name || ""), String(item.name || "（无名）")));
+  openCustomDialog({
+    title: isNew ? "新增关系类型" : `编辑关系类型：${source.name || "未命名"}`,
+    hint: "「最低 / 最高档」决定该关系对应的亲密度生效区间；绑定时好感低于最低档下限会自动抬升。",
+    confirmText: isNew ? "添加关系" : "保存修改",
+    onSubmit: (state) => {
+      const name = String(state.name.value || "").trim();
+      if (!name) throw new Error("请填写关系名称");
+      const dup = world.profile.bonds.findIndex(
+        (b, i) => i !== index && String(b.name || "").trim() === name,
+      );
+      if (dup >= 0) throw new Error(`已存在同名关系「${name}」`);
+
+      const floorIdx = Math.max(0, Math.round(num(state.floor.value, 0)));
+      const capIdx = Math.max(floorIdx, Math.round(num(state.cap.value, floorIdx)));
+      const nextItem = {
+        ...source,
+        name,
+        slot: String(state.slot.value || "").trim(),
+        group: String(state.group.value || "").trim(),
+        floor: floorIdx,
+        cap: capIdx,
+        aliases: String(state.aliases.value || "")
+          .split(/[，,]/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+        unique: !!state.uniqueInput.checked,
+        negative: !!state.negativeInput.checked,
+      };
+      if (isNew) {
+        world.profile.bonds.push(nextItem);
+      } else {
+        const oldName = String(source.name || "");
+        world.profile.bonds[index] = nextItem;
+        if (oldName && world.profile.default_bond === oldName) {
+          world.profile.default_bond = name;
+        }
+      }
+      markDirty();
+      if (typeof onSaved === "function") onSaved();
+      return true;
+    },
+    build: (body, state) => {
+      const grid = el("div", "schema-modal-grid");
+
+      const nameInput = el("input");
+      nameInput.placeholder = "例如：好友 / 男友 / 同事";
+      nameInput.value = source.name || "";
+      state.name = nameInput;
+      grid.appendChild(schemaDialogField("关系名称", nameInput));
+
+      const aliasInput = el("input");
+      aliasInput.placeholder = "多个别名用逗号分隔，如：男朋友，对象";
+      aliasInput.value = (source.aliases || []).join("，");
+      state.aliases = aliasInput;
+      grid.appendChild(schemaDialogField("识别别名", aliasInput));
+
+      const makeLevelSelect = (val) => {
+        const sel = document.createElement("select");
+        if (!levelOpts.length) sel.appendChild(option("0", "#0 · 默认"));
+        levelOpts.forEach((o) => sel.appendChild(option(o.value, o.label)));
+        sel.value = String(val ?? 0);
+        return sel;
+      };
+
+      const floorSel = makeLevelSelect(source.floor ?? 0);
+      state.floor = floorSel;
+      grid.appendChild(schemaDialogField("最低亲密档位（下限）", floorSel, "绑定此关系后至少享受该档位称呼与权限。"));
+
+      const capSel = makeLevelSelect(source.cap ?? 2);
+      state.cap = capSel;
+      grid.appendChild(schemaDialogField("最高亲密档位（上限）", capSel, "普通关系好感再高也不会突破该档上限。"));
+
+      const slotInput = el("input");
+      slotInput.placeholder = "如 romance（留空则无全局槽位互斥）";
+      slotInput.value = source.slot || "";
+      state.slot = slotInput;
+      grid.appendChild(schemaDialogField("独占槽位（slot）", slotInput, "配合「全局唯一」生效：同槽关系全会话组仅限一人。"));
+
+      const groupInput = el("input");
+      groupInput.placeholder = "如 close（留空则与其余关系并存）";
+      groupInput.value = source.group || "";
+      state.group = groupInput;
+      grid.appendChild(schemaDialogField("同人互斥组（group）", groupInput, "同组关系在同一联系人身上仅保留最新一条（如朋友升男友）。"));
+
+      body.appendChild(grid);
+
+      const switches = el("div", "schema-modal-switches");
+      const mkSwitch = (titleText, descText, checked) => {
+        const wrap = el("label", "schema-modal-switch-row");
+        const info = el("div", "schema-modal-switch-info");
+        info.appendChild(el("strong", "", titleText));
+        info.appendChild(el("span", "muted", descText));
+        wrap.appendChild(info);
+        const ctrl = uiSwitchControl(!!checked, null);
+        wrap.appendChild(ctrl);
+        return { wrap, input: ctrl.querySelector("input") };
+      };
+      const uniq = mkSwitch("全局唯一（unique）", "全会话组内同一槽位仅允许绑定给一名联系人。", source.unique);
+      const neg = mkSwitch("负面关系（negative）", "标记为讨厌/敌对关系，不触发想念与主动联系。", source.negative);
+      state.uniqueInput = uniq.input;
+      state.negativeInput = neg.input;
+      switches.appendChild(uniq.wrap);
+      switches.appendChild(neg.wrap);
+      body.appendChild(switches);
+    },
   });
-  const fallbackName = String((world.profile.bonds[0] || {}).name || "");
-  defaultSelect.value = String(world.profile.default_bond || fallbackName);
-  defaultSelect.title = "第一次见到一个人时先给他这条关系；只能有一条";
+}
+
+/** 弹窗新增或编辑单个亲密分级档位（含可视化动作点选器）。 */
+function openLevelEditDialog(world, index, onSaved) {
+  world.profile = world.profile || {};
+  if (!Array.isArray(world.profile.levels)) world.profile.levels = [];
+  const isNew = index === null || index === undefined || index < 0;
+  const source = isNew
+    ? { name: "", min_affinity: 0, max_affinity: 20, address: "你", deny: [], proactive_per_day: 0, prompt: "" }
+    : world.profile.levels[index] || {};
+
+  openCustomDialog({
+    title: isNew ? "新增亲密度档位" : `编辑亲密度档位：#${index} ${source.name || "未命名"}`,
+    hint: "按好感度区间自动匹配档位；「受限动作」会在提示词中要求角色克制分寸，但仍保留群聊其余成员的使用权。",
+    confirmText: isNew ? "添加档位" : "保存修改",
+    onSubmit: (state) => {
+      const name = String(state.name.value || "").trim();
+      if (!name) throw new Error("请填写档位名称");
+      const minAff = Math.max(-100, Math.min(100, num(state.minAff.value, 0)));
+      const maxAff = Math.max(minAff, Math.min(100, num(state.maxAff.value, minAff)));
+      const nextItem = {
+        ...source,
+        name,
+        min_affinity: minAff,
+        max_affinity: maxAff,
+        address: String(state.address.value || "").trim(),
+        proactive_per_day: Math.max(0, Math.min(20, Math.round(num(state.proactive.value, 0)))),
+        deny: Array.from(state.denySet),
+        prompt: String(state.prompt.value || "").trim(),
+      };
+      if (isNew) {
+        world.profile.levels.push(nextItem);
+      } else {
+        world.profile.levels[index] = nextItem;
+      }
+      markDirty();
+      if (typeof onSaved === "function") onSaved();
+      return true;
+    },
+    build: (body, state) => {
+      const grid = el("div", "schema-modal-grid cols-3");
+
+      const nameInput = el("input");
+      nameInput.placeholder = "例如：陌生 / 熟人 / 亲密";
+      nameInput.value = source.name || "";
+      state.name = nameInput;
+      grid.appendChild(schemaDialogField("档位名称", nameInput));
+
+      const addressInput = el("input");
+      addressInput.placeholder = "留空则直接称呼姓名";
+      addressInput.value = source.address || "";
+      state.address = addressInput;
+      grid.appendChild(schemaDialogField("对对方的称呼", addressInput));
+
+      const proInput = el("input");
+      proInput.type = "number";
+      proInput.min = "0";
+      proInput.max = "20";
+      proInput.value = String(source.proactive_per_day ?? 0);
+      state.proactive = proInput;
+      grid.appendChild(schemaDialogField("每日主动联系上限", proInput, "填 0 表示此档位不主动发起联系。"));
+
+      const minInput = el("input");
+      minInput.type = "number";
+      minInput.min = "-100";
+      minInput.max = "100";
+      minInput.value = String(source.min_affinity ?? 0);
+      state.minAff = minInput;
+      grid.appendChild(schemaDialogField("好感度下限 (-100~100)", minInput));
+
+      const maxInput = el("input");
+      maxInput.type = "number";
+      maxInput.min = "-100";
+      maxInput.max = "100";
+      maxInput.value = String(source.max_affinity ?? 20);
+      state.maxAff = maxInput;
+      grid.appendChild(schemaDialogField("好感度上限 (-100~100)", maxInput));
+
+      body.appendChild(grid);
+
+      // 受限动作点选器：从 world.actions 自动收集候选动作，同时兼容手动补充未知 ID
+      const denySet = new Set((source.deny || []).map((id) => String(id || "").trim()).filter(Boolean));
+      state.denySet = denySet;
+      const worldActions = Array.isArray(world.actions) ? world.actions : [];
+      const knownIds = new Set(worldActions.map((a) => String(a.id || "").trim()).filter(Boolean));
+      const allActionEntries = [
+        ...worldActions
+          .filter((a) => a && a.id)
+          .map((a) => ({ id: String(a.id), name: String(a.name || a.id) })),
+        ...Array.from(denySet)
+          .filter((id) => !knownIds.has(id))
+          .map((id) => ({ id, name: id })),
+      ];
+
+      const pickerWrap = el("div", "schema-action-picker");
+      const pickerHead = el("div", "schema-action-picker-head");
+      const countBadge = el("span", "agent-count-pill", "");
+      pickerHead.appendChild(el("span", "schema-modal-label", "该档位受限动作（点击切换选中）"));
+      pickerHead.appendChild(countBadge);
+      pickerWrap.appendChild(pickerHead);
+
+      const searchInput = el("input", "schema-action-search");
+      searchInput.placeholder = "筛选动作名称或 ID…";
+      pickerWrap.appendChild(searchInput);
+
+      const chipsBox = el("div", "schema-action-chips");
+      pickerWrap.appendChild(chipsBox);
+
+      const customRow = el("div", "schema-action-custom");
+      const customInput = el("input");
+      customInput.placeholder = "补充自定义动作 ID（输入后回车或点添加）";
+      const customBtn = el("button", "ghost small", "添加 ID");
+      customBtn.type = "button";
+      const addCustomId = () => {
+        const val = String(customInput.value || "").trim();
+        if (!val) return;
+        denySet.add(val);
+        if (!allActionEntries.some((item) => item.id === val)) {
+          allActionEntries.push({ id: val, name: val });
+        }
+        customInput.value = "";
+        paintChips();
+      };
+      customInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          event.stopPropagation();
+          addCustomId();
+        }
+      });
+      customBtn.addEventListener("click", addCustomId);
+      customRow.appendChild(customInput);
+      customRow.appendChild(customBtn);
+      pickerWrap.appendChild(customRow);
+
+      const paintChips = () => {
+        const kw = String(searchInput.value || "").trim().toLowerCase();
+        countBadge.textContent = denySet.size ? `已选 ${denySet.size} 项` : "未限制任何动作";
+        chipsBox.innerHTML = "";
+        const visible = allActionEntries.filter(
+          (item) =>
+            !kw ||
+            item.name.toLowerCase().includes(kw) ||
+            item.id.toLowerCase().includes(kw),
+        );
+        if (!visible.length) {
+          chipsBox.appendChild(el("span", "muted", "没有匹配的候选动作，可在下方补充自定义 ID。"));
+          return;
+        }
+        visible.forEach((item) => {
+          const active = denySet.has(item.id);
+          const chip = el("button", `schema-action-chip${active ? " selected" : ""}`);
+          chip.type = "button";
+          chip.title = item.id;
+          chip.textContent = item.name === item.id ? item.id : `${item.name} (${item.id})`;
+          chip.addEventListener("click", () => {
+            if (denySet.has(item.id)) denySet.delete(item.id);
+            else denySet.add(item.id);
+            paintChips();
+          });
+          chipsBox.appendChild(chip);
+        });
+      };
+      searchInput.addEventListener("input", paintChips);
+      paintChips();
+      body.appendChild(pickerWrap);
+
+      const promptArea = document.createElement("textarea");
+      promptArea.rows = 4;
+      promptArea.placeholder = "描述处在此亲密档位时，角色的语气、互动边界与行为倾向…";
+      promptArea.value = source.prompt || "";
+      state.prompt = promptArea;
+      body.appendChild(
+        schemaDialogField(
+          "档位提示词指令",
+          promptArea,
+          "写入对话系统提示词，用于引导角色把握当下关系分寸。",
+          true,
+        ),
+      );
+    },
+  });
+}
+
+/** 关系类型编辑器：结构化数据表 + 默认初始关系选择器 + 弹窗精编。 */
+function bondsEditor(world, opts = {}) {
+  world.profile = world.profile || {};
+  if (!Array.isArray(world.profile.bonds)) world.profile.bonds = [];
+  const box = el("div", "schema-editor");
+
+  const toolbar = el("div", "schema-toolbar");
+  const defaultWrap = el("label", "schema-default-picker");
+  defaultWrap.appendChild(el("span", "muted", "新联系人初始默认关系"));
+  const defaultSelect = document.createElement("select");
+  defaultSelect.title = "首次遇到陌生联系人时自动绑定的默认关系";
   defaultSelect.addEventListener("change", () => {
     world.profile.default_bond = defaultSelect.value;
-    // 亲手选过就记一笔：默认值以后升级也不再改这一项（用户 m11008）
     world.profile.bond_chosen = true;
     markDirty();
+    redraw();
+    if (typeof opts.onChange === "function") opts.onChange();
   });
-  defaultRow.appendChild(defaultSelect);
-  box.appendChild(defaultRow);
-  const rows = el("div", "list-editor-rows");
-  box.appendChild(rows);
+  defaultWrap.appendChild(defaultSelect);
+  toolbar.appendChild(defaultWrap);
+
+  const addBtn = el("button", "primary small", "＋ 新增关系类型");
+  addBtn.type = "button";
+  addBtn.addEventListener("click", () => {
+    openBondEditDialog(world, -1, () => {
+      redraw();
+      if (typeof opts.onChange === "function") opts.onChange();
+    });
+  });
+  toolbar.appendChild(addBtn);
+  box.appendChild(toolbar);
+
+  const tableHost = el("div", "table-wrap");
+  box.appendChild(tableHost);
+
+  const syncDefaultSelect = () => {
+    defaultSelect.innerHTML = "";
+    (world.profile.bonds || []).forEach((item) => {
+      const name = String(item.name || "");
+      defaultSelect.appendChild(option(name, name || "未命名"));
+    });
+    const fallbackName = String((world.profile.bonds[0] || {}).name || "");
+    const targetVal = String(world.profile.default_bond || fallbackName);
+    if ((world.profile.bonds || []).some((item) => String(item.name || "") === targetVal)) {
+      defaultSelect.value = targetVal;
+    } else if (fallbackName) {
+      defaultSelect.value = fallbackName;
+    }
+  };
 
   function redraw() {
-    rows.innerHTML = "";
-    box._note.textContent = world.profile.bonds.length
-      ? `${world.profile.bonds.length} 种 · 点开编辑`
-      : "还没有关系";
-    world.profile.bonds.forEach((item, index) => {
-      const row = el("div", "list-row");
-      row.appendChild(
-        cellInput(item.name || "", (value) => (item.name = value), {
-          placeholder: "名称",
-          width: 72,
-        }),
+    syncDefaultSelect();
+    tableHost.innerHTML = "";
+    const bonds = world.profile.bonds || [];
+    if (!bonds.length) {
+      tableHost.appendChild(el("p", "ui-empty-note", "暂未配置任何关系类型，请点击右上角新增。"));
+      return;
+    }
+
+    const table = el("table", "data-table schema-table");
+    const thead = document.createElement("thead");
+    thead.innerHTML =
+      "<tr><th>关系名称与别名</th><th>亲密度区间</th><th>槽位与互斥组</th><th>属性标记</th><th class='col-actions'>操作</th></tr>";
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    const defaultName = defaultSelect.value;
+    bonds.forEach((item, index) => {
+      const tr = document.createElement("tr");
+
+      // 列 1：名称 + 默认标记 + 别名
+      const tdName = document.createElement("td");
+      const nameTop = el("div", "schema-cell-top");
+      nameTop.appendChild(el("strong", "", item.name || "未命名"));
+      if (item.name && item.name === defaultName) {
+        nameTop.appendChild(el("span", "pill pill-bond", "默认"));
+      }
+      tdName.appendChild(nameTop);
+      if ((item.aliases || []).length) {
+        tdName.appendChild(el("div", "schema-sub", `别名：${(item.aliases || []).join("、")}`));
+      }
+      tr.appendChild(tdName);
+
+      // 列 2：亲密度区间
+      const tdRange = document.createElement("td");
+      tdRange.appendChild(
+        el(
+          "span",
+          "schema-range-pill",
+          `${profileLevelName(world, item.floor ?? 0)} → ${profileLevelName(world, item.cap ?? 0)}`,
+        ),
       );
-      row.appendChild(
-        cellInput(item.slot || "", (value) => (item.slot = value), {
-          placeholder: "槽位",
-          title: "同类关系靠槽位判重：槽位相同的只能有一个",
-          width: 84,
-        }),
+      tr.appendChild(tdRange);
+
+      // 列 3：槽位 / 互斥组
+      const tdScope = document.createElement("td");
+      const scopeBits = [];
+      if (item.slot) scopeBits.push(`槽位: ${item.slot}`);
+      if (item.group) scopeBits.push(`互斥组: ${item.group}`);
+      tdScope.appendChild(
+        el("span", scopeBits.length ? "schema-mono-text" : "muted", scopeBits.join(" · ") || "自由并存"),
       );
-      row.appendChild(
-        el("span", "muted", "最低"),
-      );
-      row.appendChild(
-        cellSelect(item.floor ?? 0, levelOptions, (value) => (item.floor = num(value)), {
-          title: "这个关系至少到哪一档（关系本身就是一种态度）",
-          width: 112,
-        }),
-      );
-      row.appendChild(
-        el("span", "muted", "最高"),
-      );
-      row.appendChild(
-        cellSelect(item.cap ?? 0, levelOptions, (value) => (item.cap = num(value)), {
-          title: "这个关系最多到哪一档（普通关系聊再久也上不去）",
-          width: 112,
-        }),
-      );
-      row.appendChild(
-        cellInput((item.aliases || []).join("，"), (value) => {
-          item.aliases = value
-            .split(/[，,]/)
-            .map((one) => one.trim())
-            .filter(Boolean);
-        }, { placeholder: "别名，逗号分隔", width: 130 }),
-      );
-      row.appendChild(
-        cellCheck("唯一", item.unique, (value) => (item.unique = value), "同类里全球只能有一个"),
-      );
-      row.appendChild(
-        cellCheck("负面", item.negative, (value) => (item.negative = value), "负面关系：不惦记、不主动"),
-      );
-      const del = el("button", "icon-btn", "✕");
-      del.type = "button";
-      del.title = "删掉这种关系";
-      del.addEventListener("click", () => {
+      tr.appendChild(tdScope);
+
+      // 列 4：属性徽章
+      const tdFlags = document.createElement("td");
+      const flagBox = el("div", "schema-flags");
+      if (item.unique) flagBox.appendChild(el("span", "pill", "全局唯一"));
+      if (item.negative) flagBox.appendChild(el("span", "pill badge-bad", "负面关系"));
+      if (!item.unique && !item.negative) flagBox.appendChild(el("span", "muted", "常规"));
+      tdFlags.appendChild(flagBox);
+      tr.appendChild(tdFlags);
+
+      // 列 5：操作
+      const tdOps = el("td", "col-actions");
+      const ops = el("div", "row-actions");
+      const editBtn = el("button", "ghost tiny", "编辑");
+      editBtn.type = "button";
+      editBtn.addEventListener("click", () => {
+        openBondEditDialog(world, index, () => {
+          redraw();
+          if (typeof opts.onChange === "function") opts.onChange();
+        });
+      });
+      const delBtn = el("button", "ghost danger tiny", "删除");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", async () => {
+        const sure = await confirmDialog({
+          title: "删除关系类型",
+          message: `确定删除关系类型「${item.name || "未命名"}」吗？已绑定该关系的联系人不会自动清除历史文本，但不再按此规则判定区间。`,
+          confirmText: "确认删除",
+        });
+        if (!sure) return;
         world.profile.bonds.splice(index, 1);
         markDirty();
         redraw();
+        if (typeof opts.onChange === "function") opts.onChange();
       });
-      row.appendChild(del);
-      rows.appendChild(row);
+      ops.appendChild(editBtn);
+      ops.appendChild(delBtn);
+      tdOps.appendChild(ops);
+      tr.appendChild(tdOps);
+
+      tbody.appendChild(tr);
     });
-    const add = el("button", "small ghost", "＋ 加一种关系");
-    add.type = "button";
-    add.addEventListener("click", () => {
-      world.profile.bonds.push({
-        name: "新关系",
-        slot: "",
-        cap: 3,
-        aliases: [],
-      });
-      markDirty();
-      redraw();
-    });
-    rows.appendChild(add);
+    table.appendChild(tbody);
+    tableHost.appendChild(table);
   }
+
   redraw();
-  box.appendChild(
-    el(
-      "p",
-      "hint-line",
-      "关系表字段：name（关系名）/ slot（槽位，同槽互斥）/ floor 与 cap（这个关系的" +
-        "亲密度区间，都填分级表的下标）/ group（同类关系，同一个人身上只留一条，例如群友 / " +
-        "朋友 / 闺蜜 / 男友 / 女友 都是 close；留空 = 能和别的并存）/ unique（只能有一个）/ " +
-        "negative（负面关系）/ aliases（别名）。默认初始关系在表头那个下拉里选，只有一条。",
-    ),
-  );
   return box;
 }
 
-/**
- * 亲密度分级：每一级的称呼、这一档还不能做的动作、主动频率，以及给模型的提示词。
- *
- * 每一档自己也是一行摘要（点开才铺开改）——七八档全摊开就是一整屏。
- */
-function levelsEditor(world) {
+/** 亲密度分级编辑器：好感光谱条预览 + 结构化卡片列表 + 排序与弹窗动作点选器。 */
+function levelsEditor(world, opts = {}) {
   world.profile = world.profile || {};
   if (!Array.isArray(world.profile.levels)) world.profile.levels = [];
-  const box = foldEditor("亲密度分级", "按好感度分档：称呼、这一档还不能做的动作、主动频率。");
-  box.appendChild(
+  const box = el("div", "schema-editor");
+
+  const toolbar = el("div", "schema-toolbar");
+  toolbar.appendChild(
     el(
-      "p",
+      "span",
       "muted",
-      "按好感度分档：每档自己的称呼、这一档**还不能做**的动作、每天最多主动找几次，"
-        + "以及这一档给模型的提示词。动作写 id，逗号分隔。点一条展开改这一档。",
+      "按好感度区间 (-100 ~ +100) 从低到高依次排列；点击上方色段或右侧「编辑」即可修改称呼、受限动作与提示词。",
     ),
   );
-  const rows = el("div", "list-editor-rows");
-  box.appendChild(rows);
+  const addBtn = el("button", "primary small", "＋ 新增档位");
+  addBtn.type = "button";
+  addBtn.addEventListener("click", () => {
+    openLevelEditDialog(world, -1, () => {
+      redraw();
+      if (typeof opts.onChange === "function") opts.onChange();
+    });
+  });
+  toolbar.appendChild(addBtn);
+  box.appendChild(toolbar);
+
+  const spectrumWrap = el("div", "level-spectrum-wrap");
+  box.appendChild(spectrumWrap);
+
+  const listHost = el("div", "level-v2-list");
+  box.appendChild(listHost);
+
+  const SPECTRUM_PALETTE = [
+    "#e5534b",
+    "#e08b36",
+    "#8b949e",
+    "#3b82f6",
+    "#06b6d4",
+    "#10b981",
+    "#8b5cf6",
+    "#ec4899",
+  ];
+
+  function moveLevel(idx, delta) {
+    const levels = world.profile.levels;
+    const target = idx + delta;
+    if (target < 0 || target >= levels.length) return;
+    const [picked] = levels.splice(idx, 1);
+    levels.splice(target, 0, picked);
+    markDirty();
+    redraw();
+    if (typeof opts.onChange === "function") opts.onChange();
+  }
 
   function redraw() {
-    rows.innerHTML = "";
-    box._note.textContent = world.profile.levels.length
-      ? `${world.profile.levels.length} 档 · 点开编辑`
-      : "还没有分档";
-    world.profile.levels.forEach((item, index) => {
-      const card = el("details", "list-card level-card");
-      const head = el("summary", "level-head");
-      const title = el("b", "level-name", "");
-      const range = el("span", "muted", "");
-      const address = el("span", "muted", "");
-      const freq = el("span", "muted", "");
-      head.appendChild(title);
-      head.appendChild(range);
-      head.appendChild(address);
-      head.appendChild(freq);
-      card.appendChild(head);
-      const syncHead = () => {
-        title.textContent = item.name || "未命名";
-        range.textContent = `好感 ${levelNum(item.min_affinity)} ~ ${levelNum(item.max_affinity)}`;
-        address.textContent = `称呼「${item.address || "不指定"}」`;
-        freq.textContent = Number(item.proactive_per_day)
-          ? `每天主动 ${levelNum(item.proactive_per_day)} 次`
-          : "不主动";
-      };
+    const levels = world.profile.levels || [];
+    spectrumWrap.innerHTML = "";
+    listHost.innerHTML = "";
 
-      const body = el("div", "level-body");
-      const edit = el("div", "list-row");
-      edit.appendChild(
-        cellInput(item.name || "", (value) => {
-          item.name = value;
-          syncHead();
-        }, {
-          placeholder: "档位名",
-          width: 72,
-        }),
+    if (!levels.length) {
+      listHost.appendChild(el("p", "ui-empty-note", "暂未配置任何亲密度分级，请点击右上角新增。"));
+      return;
+    }
+
+    // 好感光谱条 (-100 ~ +100)
+    const bar = el("div", "level-spectrum-bar");
+    levels.forEach((item, index) => {
+      const minV = Math.max(-100, Math.min(100, Number(item.min_affinity) || 0));
+      const maxV = Math.max(minV, Math.min(100, Number(item.max_affinity) || 0));
+      const leftPct = ((minV + 100) / 200) * 100;
+      const widthPct = Math.max(3, ((maxV - minV) / 200) * 100);
+      const seg = el("button", "level-spectrum-seg", `#${index} ${item.name || "未命名"}`);
+      seg.type = "button";
+      seg.style.left = `${leftPct}%`;
+      seg.style.width = `${Math.min(100 - leftPct, widthPct)}%`;
+      seg.style.setProperty("--seg-color", SPECTRUM_PALETTE[index % SPECTRUM_PALETTE.length]);
+      seg.title = `#${index} ${item.name || "未命名"}：好感 ${levelNum(item.min_affinity)} ~ ${levelNum(item.max_affinity)}（点击编辑）`;
+      seg.addEventListener("click", () => {
+        openLevelEditDialog(world, index, () => {
+          redraw();
+          if (typeof opts.onChange === "function") opts.onChange();
+        });
+      });
+      bar.appendChild(seg);
+    });
+    spectrumWrap.appendChild(bar);
+    const axis = el("div", "level-spectrum-axis");
+    axis.innerHTML = "<span>-100（最低）</span><span>0（中性起点）</span><span>+100（最高）</span>";
+    spectrumWrap.appendChild(axis);
+
+    // 清晰卡片列表
+    levels.forEach((item, index) => {
+      const row = el("div", "level-v2-row");
+      const main = el("div", "level-v2-main");
+
+      const head = el("div", "level-v2-head");
+      const idxBadge = el("span", "level-v2-index", `#${index}`);
+      idxBadge.style.setProperty("--seg-color", SPECTRUM_PALETTE[index % SPECTRUM_PALETTE.length]);
+      head.appendChild(idxBadge);
+      head.appendChild(el("strong", "level-v2-name", item.name || "未命名档位"));
+      head.appendChild(
+        el(
+          "span",
+          "schema-range-pill",
+          `好感 ${levelNum(item.min_affinity)} ~ ${levelNum(item.max_affinity)}`,
+        ),
       );
-      edit.appendChild(el("span", "muted", "好感"));
-      edit.appendChild(
-        cellInput(item.min_affinity ?? 0, (value) => {
-          item.min_affinity = num(value);
-          syncHead();
-        }, {
-          type: "number",
-          min: -100,
-          max: 100,
-          width: 64,
-        }),
+      head.appendChild(el("span", "pill", `称呼「${item.address || "按姓名"}」`));
+      head.appendChild(
+        el(
+          "span",
+          "pill",
+          Number(item.proactive_per_day) ? `每日主动 ${levelNum(item.proactive_per_day)} 次` : "不主动联系",
+        ),
       );
-      edit.appendChild(el("span", "muted", "~"));
-      edit.appendChild(
-        cellInput(item.max_affinity ?? 0, (value) => {
-          item.max_affinity = num(value);
-          syncHead();
-        }, {
-          type: "number",
-          min: -100,
-          max: 100,
-          width: 64,
-        }),
+      const denyCount = (item.deny || []).length;
+      head.appendChild(
+        el(
+          "span",
+          denyCount ? "pill badge-bad" : "pill",
+          denyCount ? `受限 ${denyCount} 项动作` : "无受限动作",
+        ),
       );
-      edit.appendChild(el("span", "muted", "称呼"));
-      edit.appendChild(
-        cellInput(item.address || "", (value) => {
-          item.address = value;
-          syncHead();
-        }, { width: 56 }),
-      );
-      edit.appendChild(el("span", "muted", "每天主动"));
-      edit.appendChild(
-        cellInput(item.proactive_per_day ?? 0, (value) => {
-          item.proactive_per_day = num(value);
-          syncHead();
-        }, {
-          type: "number",
-          min: 0,
-          max: 20,
-          width: 52,
-        }),
-      );
-      const del = el("button", "icon-btn", "✕");
-      del.type = "button";
-      del.title = "删掉这一档";
-      del.addEventListener("click", () => {
+      main.appendChild(head);
+
+      if (item.prompt || denyCount) {
+        const subBits = [];
+        if (denyCount) subBits.push(`受限：${(item.deny || []).slice(0, 5).join("、")}${denyCount > 5 ? " 等" : ""}`);
+        if (item.prompt) subBits.push(`提示词：${item.prompt}`);
+        main.appendChild(el("div", "level-v2-sub", subBits.join(" ｜ ")));
+      }
+      row.appendChild(main);
+
+      const ops = el("div", "level-v2-ops");
+      const upBtn = el("button", "ghost tiny", "↑");
+      upBtn.type = "button";
+      upBtn.title = "上移档位";
+      upBtn.disabled = index === 0;
+      upBtn.addEventListener("click", () => moveLevel(index, -1));
+
+      const downBtn = el("button", "ghost tiny", "↓");
+      downBtn.type = "button";
+      downBtn.title = "下移档位";
+      downBtn.disabled = index === levels.length - 1;
+      downBtn.addEventListener("click", () => moveLevel(index, 1));
+
+      const editBtn = el("button", "ghost tiny", "编辑");
+      editBtn.type = "button";
+      editBtn.addEventListener("click", () => {
+        openLevelEditDialog(world, index, () => {
+          redraw();
+          if (typeof opts.onChange === "function") opts.onChange();
+        });
+      });
+
+      const delBtn = el("button", "ghost danger tiny", "删除");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", async () => {
+        const sure = await confirmDialog({
+          title: "删除亲密度档位",
+          message: `确定删除「#${index} ${item.name || "未命名"}」吗？删除后后续档位下标将自动前移，请留意关系表的区间引用。`,
+          confirmText: "确认删除",
+        });
+        if (!sure) return;
         world.profile.levels.splice(index, 1);
         markDirty();
         redraw();
+        if (typeof opts.onChange === "function") opts.onChange();
       });
-      edit.appendChild(del);
-      body.appendChild(edit);
 
-      const promptArea = document.createElement("textarea");
-      promptArea.rows = 2;
-      promptArea.placeholder = "这一档给模型的提示词";
-      promptArea.value = item.prompt || "";
-      promptArea.addEventListener("change", () => {
-        item.prompt = promptArea.value;
-        markDirty();
-      });
-      body.appendChild(promptArea);
+      ops.appendChild(upBtn);
+      ops.appendChild(downBtn);
+      ops.appendChild(editBtn);
+      ops.appendChild(delBtn);
+      row.appendChild(ops);
 
-      const io = el("div", "list-row");
-      io.appendChild(el("span", "muted", "这一档还不能做"));
-      io.appendChild(
-        cellInput((item.deny || []).join(","), (value) => {
-          item.deny = splitIds(value);
-        }, {
-          placeholder: "动作 id，逗号分隔（留空 = 不限制）",
-          width: 260,
-          title: "写进提示词的「这一档还不能做」，她说得出但不会做——分寸由她自己克制",
-        }),
-      );
-      body.appendChild(io);
-      card.appendChild(body);
-      rows.appendChild(card);
-      syncHead();
+      listHost.appendChild(row);
     });
-    const add = el("button", "small ghost", "＋ 加一档");
-    add.type = "button";
-    add.addEventListener("click", () => {
-      world.profile.levels.push({
-        name: "新档位",
-        min_affinity: 0,
-        max_affinity: 10,
-        address: "你",
-        deny: [],
-        proactive_per_day: 0,
-        prompt: "",
-      });
-      markDirty();
-      redraw();
-    });
-    rows.appendChild(add);
   }
+
   redraw();
-  box.appendChild(
-    el(
-      "p",
-      "hint-line",
-      "分级表字段：name / min_affinity / max_affinity（好感区间）/ address（称呼）/ " +
-        "deny（这一档**还不能做**的动作 id，会写成「这一档还不能做」给她看；留空 = 不限制）/ " +
-        "proactive_per_day（每天最多主动找他几次）/ prompt（这一级写给模型的提示词文本，可自行修改）。",
-    ),
-  );
-  box.appendChild(
-    el(
-      "p",
-      "hint-line",
-      "生效亲密度 = 好感度达到的档位，先被关系的「最低档」抬起、再被「最高档」压下：" +
-        "绑成男友之后哪怕好感还没养起来也能抱抱，而群友聊再久也上不去。改完点右上角「保存」。",
-    ),
-  );
   return box;
 }
 

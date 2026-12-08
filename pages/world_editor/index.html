@@ -44,7 +44,7 @@
         </div>
         <nav id="tabs" class="tabs">
           <span class="nav-group">观察</span>
-          <button data-tab="status" class="active">控制台</button>
+          <button data-tab="status" class="active">工作台</button>
           <button data-tab="agent">Agent</button>
           <button data-tab="events">事件</button>
           <button data-tab="contacts">通讯录</button>
@@ -69,7 +69,7 @@
       <div class="content">
         <header class="topbar">
           <div class="topbar-left">
-            <span id="page-title" class="page-title">控制台</span>
+            <span id="page-title" class="page-title">工作台</span>
             <label class="field field-session">
               <span>会话</span>
               <select id="status-session"></select>
@@ -85,111 +85,152 @@
         </header>
 
         <main>
-        <!-- 控制台：人物面板 + 当前状态 -->
+        <!-- 工作台：聚焦此刻角色状态 + 共享背景 + 锁屏切换 -->
         <section id="tab-status" class="tab active">
-          <div class="page-head">
-            <div class="page-head-left">
-              <div class="toolbar">
-                <button id="status-refresh" class="ghost">刷新</button>
-                <button id="state-tick" class="ghost" title="手动推进 1 个 tick">推进 tick</button>
-                <button id="state-decide" class="ghost">触发决策</button>
-                <button id="state-interrupt" class="ghost">打断动作</button>
-                <button id="state-wake" class="ghost">叫醒</button>
-              </div>
-            </div>
-            <div class="page-head-right">
-              <label class="field">
-                <span>群名片</span>
-                <input id="status-nickname" placeholder="她在这个群的名片" />
-              </label>
-              <div class="toolbar">
-                <button id="status-nickname-save" class="ghost">保存名片</button>
-                <button id="status-nickname-fetch" class="ghost" title="从平台重新读取她当前的群名片">重新获取</button>
-                <button id="status-nickname-toggle" class="ghost">锁定</button>
-                <button id="status-nickname-reset" class="ghost" title="恢复她原本的群名片">恢复原名</button>
-              </div>
-              <div class="toolbar toolbar-danger">
-                <button id="state-clear-context" class="danger" title="清空这个会话的群聊留档与摘要">
-                  清空上下文
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div class="dash">
-            <div class="dash-col">
-              <!-- 人物面板：一眼看清她是谁、在哪、在做什么 -->
-              <div class="card hero-card">
-                <div class="hero-top">
+          <div id="status-workbench-canvas" class="workbench-canvas" data-bg-canvas data-bg-theme="stargaze">
+            <div class="card hero-card wb-hero-card">
+              <div class="wb-hero-top">
+                <div class="hero-top wb-hero-ident-wrap">
                   <div class="hero-avatar" id="hero-avatar" data-keep-text>她</div>
                   <div class="hero-ident">
                     <div class="hero-name" id="hero-name" data-keep-text>（还没选会话）</div>
                     <div class="hero-sub muted" id="hero-sub" data-keep-text></div>
                   </div>
-                  <div class="hero-actions">
-                    <button id="hero-goto-events" class="ghost small" title="去事件页查看她遇到的事件">事件页 →</button>
-                  </div>
                 </div>
-                <div class="hero-kpis" id="hero-kpis" data-keep-text></div>
-                <div id="status-banner" class="banner hidden" data-keep-text></div>
+                <div class="wb-hero-controls">
+                  <div class="toolbar wb-actions-bar">
+                    <button id="status-refresh" class="ghost small" type="button">刷新</button>
+                    <button id="state-tick" class="ghost small" type="button" title="手动推进 1 个 tick">推进 tick</button>
+                    <button id="state-decide" class="ghost small" type="button">触发决策</button>
+                    <button id="state-interrupt" class="ghost small" type="button">打断动作</button>
+                    <button id="state-wake" class="ghost small" type="button">叫醒</button>
+                    <button id="lockscreen-enter" class="primary small wb-lock-btn" type="button" title="立即进入全屏锁屏时钟视图">☾ 锁屏</button>
+                  </div>
+                  <details id="wb-more-menu" class="wb-more-menu">
+                    <summary class="ghost small" title="锁屏计时、群名片与上下文维护">⋯ 更多</summary>
+                    <div class="wb-more-panel">
+                      <div class="wb-more-section">
+                        <label class="wb-more-label">
+                          <span>无操作自动锁屏</span>
+                          <select id="lockscreen-idle-select">
+                            <option value="0">关闭自动锁屏</option>
+                            <option value="30">30 秒</option>
+                            <option value="60">1 分钟</option>
+                            <option value="180">3 分钟</option>
+                            <option value="300">5 分钟</option>
+                            <option value="600">10 分钟</option>
+                            <option value="1800">30 分钟</option>
+                          </select>
+                        </label>
+                      </div>
+                      <div class="wb-more-section">
+                        <label class="wb-more-label">
+                          <span>当前群名片</span>
+                          <input id="status-nickname" placeholder="她在这个群的名片" />
+                        </label>
+                        <div class="wb-more-btn-grid">
+                          <button id="status-nickname-save" class="ghost small" type="button">保存名片</button>
+                          <button id="status-nickname-fetch" class="ghost small" type="button" title="从平台重新读取她当前的群名片">重新获取</button>
+                          <button id="status-nickname-toggle" class="ghost small" type="button">锁定</button>
+                          <button id="status-nickname-reset" class="ghost small" type="button" title="恢复她原本的群名片">恢复原名</button>
+                        </div>
+                      </div>
+                      <div class="wb-more-section wb-more-danger">
+                        <button id="state-clear-context" class="danger small" type="button" title="清空这个会话的群聊留档与摘要">
+                          清空群聊上下文
+                        </button>
+                      </div>
+                    </div>
+                  </details>
+                </div>
+              </div>
+              <div class="hero-kpis" id="hero-kpis" data-keep-text></div>
+              <div id="status-banner" class="banner hidden" data-keep-text></div>
+              <div id="status-warn"></div>
+            </div>
+
+            <div class="wb-stage-grid">
+              <div class="wb-col">
+                <div class="card wb-card">
+                  <div class="values-head">
+                    <span>数值</span>
+                    <div class="wb-values-head-right">
+                      <div class="values-legend">
+                        <span><i class="good"></i>还稳</span>
+                        <span><i class="mid"></i>该留意</span>
+                        <span><i class="bad"></i>需要照顾</span>
+                      </div>
+                      <button id="values-edit" class="ghost small" type="button">编辑数值</button>
+                    </div>
+                  </div>
+                  <div id="status-values" class="values"></div>
+                  <p class="muted hidden" id="status-values-hint">
+                    此面板只读；如需调整数值，请点右上角「编辑数值」。
+                  </p>
+                </div>
+
+                <div class="card wb-card">
+                  <h2 class="values-head">
+                    <span>最近状态</span>
+                    <span class="row-item" id="history-windows"></span>
+                  </h2>
+                  <canvas id="history-canvas" class="history-canvas"></canvas>
+                  <p class="muted" id="history-metrics">还没有足够的数据</p>
+                  <p class="muted hidden" id="history-empty">
+                    每个 tick 记录一帧数值；运行一段时间后即可看到她的状态曲线。
+                  </p>
+                </div>
+              </div>
+
+              <div class="wb-col">
+                <div class="card wb-card wb-live-card status-card" data-keep-text>
+                  <section class="status-block wb-live-block">
+                    <h3>内心活动</h3>
+                    <pre id="status-thoughts" class="pre wb-thought-box" data-keep-text></pre>
+                  </section>
+                  <section class="status-block wb-live-block">
+                    <h3>正在进行</h3>
+                    <div id="status-progress" class="status-lines"></div>
+                  </section>
+                  <section class="status-block wb-live-block wb-journal-block">
+                    <div class="wb-section-head">
+                      <h3>今天做过的事</h3>
+                      <button id="hero-goto-events" class="ghost small" type="button" title="去事件页查看她遇到的事件">事件页 →</button>
+                    </div>
+                    <div id="status-journal" class="status-lines wb-journal-list"></div>
+                  </section>
+                </div>
+              </div>
+            </div>
+
+            <details id="wb-details-drawer" class="card wb-card wb-details-drawer">
+              <summary class="wb-details-summary">
+                <span class="wb-details-title">运行详情与系统监测</span>
+                <span id="wb-details-brief" class="muted wb-details-brief" data-keep-text>展开查看时间、计划、上下文与通道运行状态</span>
+              </summary>
+              <div class="wb-details-body">
                 <div id="status-head" class="status-head" data-keep-text></div>
-                <div class="status-card" data-keep-text>
+                <div class="wb-details-grid">
                   <section class="status-block">
                     <h3>时间与日程</h3>
                     <div id="status-time" class="status-lines"></div>
                   </section>
+                  <div id="wb-details-agency-host" class="wb-details-agency-host" data-keep-text></div>
                   <section class="status-block">
-                    <h3>今天做过的事</h3>
-                    <div id="status-journal" class="status-lines"></div>
+                    <h3>当前计划详情</h3>
+                    <pre id="status-plan" class="pre wb-plan-box" data-keep-text></pre>
                   </section>
                   <section class="status-block">
-                    <h3>正在进行</h3>
-                    <div id="status-progress" class="status-lines"></div>
+                    <h3>群聊上下文</h3>
+                    <pre id="status-context" class="pre wb-context-box" data-keep-text></pre>
                   </section>
-                  <section class="status-block">
+                  <section class="status-block wb-details-span">
                     <h3>互动与运行</h3>
                     <div id="status-runtime" class="status-lines"></div>
                   </section>
                 </div>
-                <div id="status-warn"></div>
               </div>
-            </div>
-
-            <div class="dash-col">
-              <div class="card">
-                <h2 class="values-head">
-                  <span>数值</span>
-                  <button id="values-edit" class="ghost small">编辑数值</button>
-                </h2>
-                <div id="status-values" class="values"></div>
-                <p class="muted" id="status-values-hint">
-                  此面板只读；如需调整数值，请点右上角「编辑数值」。
-                </p>
-                <div class="values-legend">
-                  <span><i class="good"></i>还稳</span>
-                  <span><i class="mid"></i>该留意</span>
-                  <span><i class="bad"></i>需要照顾</span>
-                </div>
-                <h3>当前计划</h3>
-                <pre id="status-plan" class="pre" data-keep-text></pre>
-                <h3>内心活动</h3>
-                <pre id="status-thoughts" class="pre" data-keep-text></pre>
-                <h3>群聊上下文</h3>
-                <pre id="status-context" class="pre" data-keep-text></pre>
-              </div>
-
-              <div class="card">
-                <h2 class="values-head">
-                  <span>最近状态</span>
-                  <span class="row-item" id="history-windows"></span>
-                </h2>
-                <canvas id="history-canvas" class="history-canvas"></canvas>
-                <p class="muted" id="history-metrics">还没有足够的数据</p>
-                <p class="muted hidden" id="history-empty">
-                  每个 tick 记录一帧数值；运行一段时间后即可看到她的状态曲线。
-                </p>
-              </div>
-            </div>
+            </details>
           </div>
         </section>
 
@@ -198,27 +239,36 @@
              事实卡吃 /state 快照的 agent 段，清单各取各的接口；
              开关都只在全局设置里，这一页没有开关。 -->
         <section id="tab-agent" class="tab">
-          <div class="page-head">
-            <div class="page-head-left">
-              <div class="toolbar">
-                <button id="agent-refresh" class="ghost">刷新</button>
-                <button id="agent-export" class="ghost">导出…</button>
-              </div>
-            </div>
-          </div>
           <div id="agent-head" class="agent-head"></div>
-          <div id="agent-cards" class="agent-cards"></div>
 
-          <!-- 四块列表各占一页（用户 m45903）：跟素材页「谈资 / 表情包」同一种切法 -->
+          <!-- Agent 分栏页签：基础工具 / 外部工具与MCP / 运行概览 / 任务与产物 / 学习 / 插件草稿 / 工具调用 -->
           <div class="seg" id="agent-seg">
-            <button class="seg-item on" data-seg="work" type="button">任务与产物</button>
+            <button class="seg-item on" data-seg="tools" type="button">基础工具</button>
+            <button class="seg-item" data-seg="external" type="button">外部工具 / MCP</button>
+            <button class="seg-item" data-seg="overview" type="button">运行概览</button>
+            <button class="seg-item" data-seg="work" type="button">任务与产物</button>
             <button class="seg-item" data-seg="learning" type="button">学习</button>
             <button class="seg-item" data-seg="drafts" type="button">插件草稿</button>
             <button class="seg-item" data-seg="runs" type="button">工具调用</button>
           </div>
 
+          <!-- 基础工具与协作策略 -->
+          <section id="agent-pane-tools" class="seg-pane">
+            <div id="agent-tools-panel"></div>
+          </section>
+
+          <!-- 外部插件与 MCP 工具（带搜索与来源筛选） -->
+          <section id="agent-pane-external" class="seg-pane hidden">
+            <div id="agent-external-panel"></div>
+          </section>
+
+          <!-- 运行概览：开工条件、运行参数、工具计数、记忆范围与语义索引 -->
+          <section id="agent-pane-overview" class="seg-pane hidden">
+            <div id="agent-cards" class="agent-cards"></div>
+          </section>
+
           <!-- 任务与产物：两块分开列（任务一卡、产物一卡） -->
-          <section id="agent-pane-work" class="seg-pane">
+          <section id="agent-pane-work" class="seg-pane hidden">
             <div id="agent-work" class="agent-cards"></div>
           </section>
 
@@ -232,16 +282,13 @@
             <div id="agent-drafts"></div>
           </section>
 
-          <!-- 工具调用：倒序分页 -->
+          <!-- 工具调用：倒序分页 + 搜索与失败筛选 -->
           <section id="agent-pane-runs" class="seg-pane hidden">
             <div class="card agent-runs-card">
-              <h2>
-                <span>工具调用</span>
-                <span class="row-item">
-                  <label class="inline">
-                    <input id="agent-runs-failed" type="checkbox" />
-                    <span>只看失败</span>
-                  </label>
+              <div class="agent-runs-head">
+                <h2>工具调用记录</h2>
+                <div class="agent-runs-controls">
+                  <button id="agent-runs-refresh" class="ghost small" type="button">刷新</button>
                   <span class="muted" id="agent-runs-count"></span>
                   <button id="agent-runs-prev" class="ghost small hidden" type="button">
                     上一页
@@ -249,112 +296,190 @@
                   <button id="agent-runs-more" class="ghost small hidden" type="button">
                     下一页
                   </button>
-                </span>
-              </h2>
+                </div>
+              </div>
+              <div class="agent-runs-toolbar">
+                <input
+                  id="agent-runs-search"
+                  class="ui-filter-search"
+                  type="search"
+                  placeholder="搜索工具名称、ID、目标或摘要…"
+                />
+                <label class="agent-runs-failed-pill">
+                  <input id="agent-runs-failed" type="checkbox" />
+                  <span>只看失败</span>
+                </label>
+              </div>
               <div id="agent-runs" class="agent-runs"></div>
             </div>
           </section>
         </section>
 
-        <!-- 事件：投递、当前这件事、她的本事、最近的线索 -->
+        <!-- 事件：当前动态 / 事件档案 / 能力底子 / 题材与规则 -->
         <section id="tab-events" class="tab">
-            <div class="page-head">
-              <div class="page-head-left">
-                <div class="toolbar">
-                  <button id="event-refresh" class="ghost">刷新</button>
-                </div>
+          <div id="event-head" class="agent-head"></div>
+
+          <div class="seg" id="event-seg">
+            <button class="seg-item on" data-seg="live" type="button">当前动态</button>
+            <button class="seg-item" data-seg="archive" type="button">事件档案</button>
+            <button class="seg-item" data-seg="abilities" type="button">能力底子</button>
+            <button class="seg-item" data-seg="rules" type="button">题材与规则</button>
+          </div>
+
+          <!-- ① 当前动态：导演投递 + 正在发生 + 现实后遗症 + 最近事件 -->
+          <section id="event-pane-live" class="seg-pane">
+            <div class="card event-director-card">
+              <div class="event-seed-row">
+                <input
+                  id="event-seed"
+                  class="event-seed-input"
+                  placeholder="输入要投递的事件内容…（回车或点击投递，例如：出门忘了带伞）"
+                />
+                <button id="event-submit" class="primary" type="button">投递事件</button>
               </div>
-              <div class="page-head-right">
-                <label class="field grow">
-                  <span>给她安排一件事</span>
-                  <input id="event-seed" placeholder="例如：出门忘了带伞" />
-                </label>
-                <div class="toolbar">
-                  <button id="event-submit" class="primary">投递事件</button>
-                </div>
+              <div id="event-seed-chips" class="event-seed-chips">
+                <span class="muted">示例：</span>
+                <button class="ui-filter-pill" type="button" data-seed="出门忘了带伞">出门忘了带伞</button>
+                <button class="ui-filter-pill" type="button" data-seed="路上捡到一只流浪猫">路上捡到流浪猫</button>
+                <button class="ui-filter-pill" type="button" data-seed="突然收到老朋友消息">收到老朋友消息</button>
+                <button class="ui-filter-pill" type="button" data-seed="手机电量只剩 3%">手机电量剩 3%</button>
+                <button class="ui-filter-pill" type="button" data-seed="楼下新开了家甜品店">新开甜品店</button>
               </div>
+              <div id="event-submit-status" class="event-submit-status hidden"></div>
+            </div>
+
+            <div class="card" id="event-current-card">
+              <div class="agent-card-head-row">
+                <h2>
+                  <span>正在发生</span>
+                  <span id="event-current-badge" class="pane-badge"></span>
+                </h2>
+                <button id="event-refresh" class="ghost small" type="button">刷新</button>
+              </div>
+              <div id="event-current" class="event-current" data-keep-text></div>
+            </div>
+
+            <div class="card hidden" id="event-aftermaths-card">
+              <div class="agent-card-head-row">
+                <h2>现实后遗症</h2>
+                <span class="muted">事件结果带来的短暂现实影响</span>
+              </div>
+              <div id="event-aftermaths" class="event-aftermath-list"></div>
             </div>
 
             <div class="card">
-              <h2 class="values-head">
-                <span>现在这件事</span>
-                <span class="row-item">
-                  <span id="event-current-badge" class="pane-badge"></span>
-                </span>
-              </h2>
-              <div class="event-panel">
-                <div class="event-pane current">
-                  <div id="event-current" class="event-current" data-keep-text></div>
-                </div>
-                <div class="event-pane">
-                  <div class="pane-label">她的本事</div>
-                  <div id="status-abilities" class="radar-wrap"></div>
-                </div>
-              </div>
-              <div class="event-recent-head">
-                <span class="pane-label">最近的线索</span>
-                <button id="event-history" class="ghost small">
-                  查看历史事件（<span id="event-history-count">0</span>）
+              <div class="agent-card-head-row">
+                <h2>最近事件</h2>
+                <button id="event-goto-archive" class="ghost small" type="button">
+                  查看全部档案（<span id="event-history-count">0</span>）→
                 </button>
               </div>
               <div id="status-events" class="event-recent" data-keep-text></div>
               <p class="muted" id="event-hint"></p>
             </div>
+          </section>
+
+          <!-- ② 事件档案：搜索 / 状态筛选 + 可展开时间线卡片 -->
+          <section id="event-pane-archive" class="seg-pane hidden">
+            <div class="card">
+              <div class="agent-card-head-row">
+                <h2>事件档案</h2>
+              </div>
+              <div id="event-archive-panel"></div>
+            </div>
+          </section>
+
+          <!-- ③ 能力底子：发光动态雷达图 + 明细进度条 -->
+          <section id="event-pane-abilities" class="seg-pane hidden">
+            <div class="event-ability-layout">
+              <div class="card">
+                <div class="agent-card-head-row">
+                  <h2>能力雷达</h2>
+                  <span class="muted">悬停节点查看详细评语</span>
+                </div>
+                <div id="status-abilities" class="radar-wrap radar-stage"></div>
+              </div>
+              <div class="card">
+                <div class="agent-card-head-row">
+                  <h2>能力明细</h2>
+                  <span id="event-ability-day-note" class="muted"></span>
+                </div>
+                <div id="event-ability-bars" class="event-ability-bars"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ④ 题材与规则：事件总开关、风格预设、发生频率、题材权重 -->
+          <section id="event-pane-rules" class="seg-pane hidden">
+            <div id="event-rules-panel"></div>
+          </section>
         </section>
 
         <!-- 素材：谈资 / 表情包，独立于事件时间线的可编辑内容页 -->
+        <!-- 素材：谈资库 / 表情包库 / 谈资规则 / 表情包规则 -->
         <section id="tab-materials" class="tab">
-          <div class="seg" id="material-seg">
-            <button class="seg-item on" id="material-seg-topics" data-seg="topics" type="button">
-              谈资
-            </button>
-            <button class="seg-item" id="material-seg-meme" data-seg="meme" type="button">
-              表情包
-            </button>
+          <div class="contacts-head-bar materials-head-bar">
+            <div class="contacts-head-left">
+              <div class="seg" id="material-seg" role="tablist">
+                <button class="seg-item on" id="material-seg-topics" data-seg="topics" type="button">
+                  谈资库
+                </button>
+                <button class="seg-item" id="material-seg-meme" data-seg="meme" type="button">
+                  表情包库
+                </button>
+                <button class="seg-item" id="material-seg-topic-rules" data-seg="topic-rules" type="button">
+                  谈资规则
+                </button>
+                <button class="seg-item" id="material-seg-meme-rules" data-seg="meme-rules" type="button">
+                  表情包规则
+                </button>
+              </div>
+              <span id="materials-head-summary" class="contacts-head-meta"></span>
+            </div>
           </div>
 
-          <!-- 谈资：她经历的事里能拿去讲给别人听的信息 -->
+          <!-- 子页签 1：谈资库 -->
           <div id="topic-pane" class="seg-pane">
-            <div class="page-head">
-              <div class="page-head-left">
-                <div class="toolbar">
-                  <button id="topic-refresh" class="ghost" type="button">刷新</button>
-                  <button id="topic-add" class="primary" type="button">新建谈资</button>
-                </div>
-              </div>
-              <div class="page-head-right">
-                <label class="field">
-                  <span>状态</span>
-                  <select id="topic-status">
-                    <option value="">全部</option>
+            <div class="card materials-filter-card">
+              <div class="meme-toolbar-row">
+                <div class="meme-toolbar-left">
+                  <input
+                    id="topic-keyword"
+                    class="ui-filter-search"
+                    type="search"
+                    placeholder="按谈资摘要或来源筛选…"
+                  />
+                  <select id="topic-status" aria-label="谈资状态">
+                    <option value="">全部状态</option>
                     <option value="available">可用</option>
                     <option value="disabled">已禁用</option>
                     <option value="expired">已过期</option>
                     <option value="deleted">已删除</option>
                   </select>
-                </label>
-                <label class="field">
-                  <span>来源</span>
-                  <select id="topic-source">
-                    <option value="">全部</option>
+                  <select id="topic-source" aria-label="谈资来源">
+                    <option value="">全部来源</option>
                     <option value="chat">聊天</option>
                     <option value="event">事件</option>
                     <option value="tool">工具</option>
                     <option value="media">媒体</option>
                     <option value="manual">手工</option>
                   </select>
-                </label>
+                </div>
+                <div class="meme-toolbar-right">
+                  <button id="topic-refresh" class="ghost small" type="button">刷新</button>
+                  <button id="topic-add" class="primary small" type="button">新建谈资</button>
+                </div>
               </div>
             </div>
 
-            <!-- 最近召回：只读的召回轨迹，跟会话选择器走（内容由 app.js 填） -->
+            <!-- 最近召回：只读召回轨迹（随当前会话同步） -->
             <div id="topic-recall" class="settings"></div>
 
             <div class="contacts-layout">
               <div class="card contacts-list-card">
-                <h2>谈资</h2>
+                <h2>谈资列表</h2>
                 <p class="hint-line">
-                  她从谈资中挑合适的内容讲给别人听。这里修改的是表达方式，事实本身应回到来源处更正。
+                  对话时优先挑选与当前语境匹配的可用谈资自然提及。这里可调整表达方式、重要性或固定状态。
                 </p>
                 <div id="topic-list" class="list"></div>
                 <div class="card-footer topic-foot">
@@ -371,131 +496,144 @@
             </div>
           </div>
 
-          <!-- 表情包：她收着哪些图、哪些还能用（内容由 app.js 填） -->
+          <!-- 子页签 2：表情包库 -->
           <div id="meme-pane" class="seg-pane hidden">
-            <div class="page-head">
-              <div class="page-head-left">
-                <div class="toolbar">
-                  <button id="meme-refresh" class="ghost" type="button">刷新</button>
-                  <button id="meme-upload" class="primary" type="button">上传表情包</button>
-                  <button id="meme-scan" class="ghost" type="button">查一遍本机文件</button>
-                  <button id="meme-facts" class="ghost" type="button">补齐图片信息</button>
-                  <button id="meme-describe" class="ghost" type="button">给没描述的补一句</button>
-                  <button id="meme-import" class="ghost" type="button">从文件夹导入</button>
-                  <button id="meme-select-all" class="ghost" type="button" title="选中当前筛选出来的全部">全选</button>
-                  <button id="meme-clear-select" class="ghost" type="button" title="取消所有勾选">清空</button>
-                  <button id="meme-delete-checked" class="ghost" type="button" disabled>删除选中</button>
-                  <button id="meme-export-checked" class="ghost" type="button" disabled>导出选中</button>
-                  <button id="meme-export-all" class="ghost" type="button">全部导出</button>
-                  <button id="meme-import-pack" class="ghost" type="button">导入压缩包</button>
-                  <!-- 选文件用：可以一次选多张，选完立刻上传（同一条路径，不额外弹窗） -->
+            <div id="meme-kpi-grid" class="debug-kpi-grid meme-kpi-grid"></div>
+
+            <div class="card materials-filter-card">
+              <div class="meme-toolbar-row">
+                <div class="meme-toolbar-left">
+                  <button id="meme-upload" class="primary small" type="button">上传表情包</button>
+                  <button id="meme-describe" class="ghost small" type="button">AI 补全描述</button>
+                  <button id="meme-io-toggle" class="ghost small" type="button">导入与导出</button>
+                  <button id="meme-refresh" class="ghost small" type="button">刷新</button>
                   <input id="meme-upload-file" class="hidden" type="file" accept="image/*" multiple />
                   <input id="meme-pack-file" class="hidden" type="file" accept=".zip,application/zip" />
                 </div>
-                <!-- 整批导入：路径是运行 AstrBot 那台机器上的目录，不是浏览器这台 -->
-                <div id="meme-import-bar" class="meme-import-bar hidden">
-                  <input id="meme-import-path" type="text" placeholder="服务器上的目录，例如 /root/表情包 或 D:\图\meme" />
-                  <label class="inline"><input id="meme-import-recursive" type="checkbox" checked /> 包含子目录</label>
-                  <button id="meme-import-go" class="primary" type="button">开始导入</button>
-                  <span id="meme-import-note" class="hint"></span>
-                </div>
-                <!-- 导入压缩包：优先列 data/exports 里的文件（大包不走页面桥），也可以选本机文件 -->
-                <div id="meme-pack-bar" class="meme-import-bar hidden">
-                  <select id="meme-pack-select"></select>
-                  <button id="meme-pack-go" class="primary" type="button">导入这个包</button>
-                  <button id="meme-pack-browse" class="ghost" type="button">选本机文件…</button>
-                  <span id="meme-pack-note" class="hint"></span>
-                </div>
-              </div>
-              <div class="page-head-right">
-                <label class="field">
-                  <span>排序</span>
-                  <select id="meme-sort">
-                    <option value="collected">收藏时间</option>
-                    <option value="used">使用次数</option>
-                  </select>
-                </label>
-                <button id="meme-sort-dir" class="ghost small" type="button" title="切换正序/倒序">倒序 ↓</button>
-                <label class="field">
-                  <span>可用状态</span>
-                  <select id="meme-filter-state">
-                    <option value="">全部</option>
+                <div class="meme-toolbar-right">
+                  <input
+                    id="meme-search"
+                    class="ui-filter-search"
+                    type="search"
+                    placeholder="按名称、含义或场景筛选…"
+                  />
+                  <select id="meme-filter-state" aria-label="可用状态">
+                    <option value="">全部状态</option>
                     <option value="enabled">可用</option>
                     <option value="disabled">已禁用</option>
                     <option value="deleted">已删除</option>
                     <option value="missing">文件缺失</option>
                   </select>
-                </label>
+                  <select id="meme-sort" aria-label="排序方式">
+                    <option value="collected">收藏时间</option>
+                    <option value="used">使用次数</option>
+                  </select>
+                  <button id="meme-sort-dir" class="ghost small" type="button" title="切换正序/倒序">
+                    倒序 ↓
+                  </button>
+                </div>
+              </div>
+
+              <!-- 导入与导出折叠面板 -->
+              <div id="meme-io-panel" class="meme-io-panel hidden">
+                <div class="meme-io-card">
+                  <div class="meme-io-card-title">压缩包上传导入（推荐）</div>
+                  <p class="muted meme-io-card-desc">
+                    选择本地 .zip 表情包合集，通过二进制流直传并逐张写入，占用极低内存（最大 128 MB）。
+                  </p>
+                  <div class="meme-io-row">
+                    <button id="meme-pack-browse" class="primary small" type="button">
+                      选择本机压缩包 (.zip)
+                    </button>
+                  </div>
+                  <div class="meme-io-row">
+                    <select id="meme-pack-select" aria-label="服务端导出目录压缩包"></select>
+                    <button id="meme-pack-go" class="ghost small" type="button">导入目录包</button>
+                  </div>
+                  <span id="meme-pack-note" class="hint"></span>
+                </div>
+
+                <div class="meme-io-card">
+                  <div class="meme-io-card-title">服务器目录导入</div>
+                  <p class="muted meme-io-card-desc">
+                    直接扫描运行 AstrBot 主机上的图片目录，单批最多处理 500 张并展示实时进度。
+                  </p>
+                  <div class="meme-io-row">
+                    <input
+                      id="meme-import-path"
+                      type="text"
+                      placeholder="服务器目录路径，例如 /root/meme 或 D:\图库"
+                    />
+                  </div>
+                  <div class="meme-io-row">
+                    <label class="inline">
+                      <input id="meme-import-recursive" type="checkbox" checked /> 包含子目录
+                    </label>
+                    <button id="meme-import-go" class="ghost small" type="button">开始导入</button>
+                  </div>
+                  <span id="meme-import-note" class="hint"></span>
+                </div>
+
+                <div class="meme-io-card">
+                  <div class="meme-io-card-title">打包导出与下载</div>
+                  <p class="muted meme-io-card-desc">
+                    流式将全部可用表情与描述打包至 data/exports/ 并触发浏览器直接下载。
+                  </p>
+                  <div class="meme-io-row">
+                    <button id="meme-export-all" class="ghost small" type="button">
+                      导出全部并下载
+                    </button>
+                  </div>
+                  <span id="meme-export-note" class="hint">若只需导出部分图，可在下方勾选后使用批量条导出。</span>
+                </div>
+              </div>
+
+              <!-- 勾选任意卡片后浮现的上下文批量栏 -->
+              <div id="meme-bulk-bar" class="meme-bulk-bar hidden">
+                <div class="meme-bulk-left">
+                  <span id="meme-bulk-count" class="meme-bulk-count">已选 0 张</span>
+                  <button id="meme-select-all" class="ghost small" type="button">全选当前</button>
+                  <button id="meme-clear-select" class="ghost small" type="button">取消选择</button>
+                </div>
+                <div class="meme-bulk-right">
+                  <button id="meme-export-checked" class="ghost small" type="button" disabled>
+                    导出选中并下载
+                  </button>
+                  <button id="meme-delete-checked" class="danger small" type="button" disabled>
+                    删除选中
+                  </button>
+                </div>
               </div>
             </div>
 
             <div class="meme-layout">
-              <div class="card">
-                <div class="meme-list-head">
-                  <div>
-                    <h2>收着的图</h2>
-                    <p class="hint-line">
-                      收藏记的是图片内容本身：同一张图不管谁发、发在哪个群，都算同一条。
-                    </p>
-                  </div>
-                  <label class="field meme-search-field">
-                    <span>按名字或含义查找</span>
-                    <input id="meme-search" placeholder="例如：猫猫 / 无语 / 晚安" />
-                  </label>
-                </div>
-                <div id="meme-grid" class="meme-grid"></div>
-                <div id="meme-progress" class="meme-progress hidden" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+              <div class="card meme-gallery-card">
+                <div
+                  id="meme-progress"
+                  class="meme-progress hidden"
+                  role="progressbar"
+                  aria-valuemin="0"
+                  aria-valuemax="100"
+                >
                   <span id="meme-progress-text" class="meme-progress-text"></span>
                   <span class="meme-progress-track"><i id="meme-progress-fill"></i></span>
                 </div>
+                <div id="meme-grid" class="meme-grid"></div>
                 <div class="card-footer topic-foot">
                   <span class="muted" id="meme-note"></span>
                 </div>
               </div>
             </div>
+          </div>
 
-            <details id="meme-settings-details" class="adv-fields meme-settings-details">
-              <summary>表情包设置与统计（含动图处理）</summary>
-              <div class="card">
-                <h2 class="values-head">
-                  <span>表情包总开关</span>
-                  <span class="row-item">
-                    <span id="meme-state-badge" class="pane-badge"></span>
-                  </span>
-                </h2>
-                <p class="hint-line" id="meme-master-hint"></p>
-                <p class="muted" id="meme-master-note"></p>
+          <!-- 子页签 3：谈资规则 -->
+          <div id="topic-rules-pane" class="seg-pane hidden">
+            <div id="topic-rules-bento" class="contact-rules-bento"></div>
+          </div>
 
-                <section class="meme-settings-group">
-                  <h3 class="sub-title">发送行为</h3>
-                  <p class="meme-group-hint">发不发表情包，以及每天最多发几张。</p>
-                  <div id="meme-master-field" class="fields"></div>
-                  <div id="meme-quota-fields" class="fields"></div>
-                </section>
-
-                <section class="meme-settings-group">
-                  <h3 class="sub-title">缩略图与预览</h3>
-                  <p class="meme-group-hint">发出前是否缩图、缩到多大，以及动图怎么处理。</p>
-                  <div id="meme-scale-fields" class="fields"></div>
-                </section>
-
-                <section class="meme-settings-group">
-                  <h3 class="sub-title">收图与评审</h3>
-                  <p class="meme-group-hint">她按概率把看到的图先攒起来，够一批后拼图评审，通过才收进图库。</p>
-                  <div id="meme-collect-fields" class="fields"></div>
-                </section>
-
-                <section class="meme-settings-group">
-                  <h3 class="sub-title">清理与存储</h3>
-                  <p class="meme-group-hint">候选与展示记录的保留时长，以及当前收藏占用。</p>
-                  <div id="meme-cleanup-fields" class="fields"></div>
-                  <button id="meme-cleanup" class="ghost small meme-cleanup-button" type="button">
-                    清理过期的展示记录
-                  </button>
-                  <div id="meme-summary" class="settings"></div>
-                </section>
-              </div>
-            </details>
+          <!-- 子页签 4：表情包规则 -->
+          <div id="meme-rules-pane" class="seg-pane hidden">
+            <div id="meme-rules-bento" class="contact-rules-bento meme-rules-bento"></div>
           </div>
 
           <div id="meme-drawer-backdrop" class="drawer-backdrop hidden"></div>
@@ -510,61 +648,103 @@
 
         <!-- 地图 -->
         <section id="tab-map" class="tab">
-          <div class="row crumbs">
-            <span id="map-crumbs" class="crumb-text">世界地图</span>
-            <span class="muted" id="map-crumbs-note">
-              世界地图上是各个区域；点区域进去看它里面的地点。
-            </span>
-          </div>
-          <div class="map-layout">
-            <div class="card grow">
-              <div class="row" id="toolbar-world">
-                <button id="zone-add" class="primary">新增区域</button>
-                <button id="zone-delete" class="danger">删除选中区域</button>
-                <button id="zone-edge-add" class="ghost">区域连线…</button>
-                <button id="zone-enter" class="ghost">进入区域 →</button>
-                <button id="map-fit" class="ghost" title="把所有区域移到画布中间，便于整体查看">适应画布</button>
-                <details class="adv-menu">
-                  <summary title="面向高级用户：批量导入导出、直接修改结构">高级</summary>
-                  <div class="adv-menu-body">
-                    <button id="map-json" class="ghost" title="直接编辑地图结构的 JSON，便于批量导入导出">
-                      编辑地图 JSON…
-                    </button>
-                  </div>
-                </details>
-              </div>
-              <div class="row wrap hidden" id="toolbar-zone">
-                <button id="node-add" class="primary">新增节点</button>
-                <button id="node-delete" class="danger">删除选中</button>
-                <button id="edge-add" class="ghost">连线到…</button>
-                <button id="portal-add" class="ghost">连到其他区域…</button>
-                <button id="map-fit-zone" class="ghost" title="把这个区域内的地点移到画布中间">适应画布</button>
-                <label class="field">
-                  <span>查看会话</span>
-                  <select id="map-session"></select>
-                </label>
-                <label class="inline"><input id="map-show-all" type="checkbox" checked /><span>显示所有会话</span></label>
-              </div>
-              <p class="hint-line">
-                地图是所有会话共用的一份配置，但每个会话有她自己的位置和状态。
-                拖动节点调整位置；选中节点后，在右侧「连线」中增删路线与耗时。「连到其他区域…」建立的是跨区通道，
-                两端各自指定一个地点（例如公园·北门 ↔ 商场·大门）。
-              </p>
-              <div id="map-weather" class="map-weather hidden">
-                <span id="map-weather-icon" class="weather-icon">🌤</span>
-                <span id="map-weather-main" class="weather-main"></span>
-                <span id="map-weather-age" class="weather-age"></span>
-                <button id="map-weather-refresh" class="ghost tiny" type="button">刷新</button>
-              </div>
-              <div id="canvas" class="canvas">
-                <button id="map-back" class="ghost hidden">← 世界地图</button>
-                <svg id="canvas-edges"></svg>
-                <div id="canvas-nodes"></div>
+          <div class="map-head-bar">
+            <div class="map-crumbs-group">
+              <div class="row crumbs">
+                <span id="map-crumbs" class="crumb-text">世界地图</span>
+                <span class="muted" id="map-crumbs-note">
+                  世界地图展示全部区域节点；双击区域或点击「进入区域」可查看下属地点。
+                </span>
               </div>
             </div>
-            <div class="card side">
-              <h2 id="node-title">区域属性</h2>
-              <div id="node-form" class="form"></div>
+            <div id="map-weather" class="map-weather hidden">
+              <span id="map-weather-icon" class="weather-icon">🌤</span>
+              <span id="map-weather-main" class="weather-main"></span>
+              <span id="map-weather-age" class="weather-age"></span>
+              <button id="map-weather-refresh" class="ghost tiny" type="button">刷新</button>
+            </div>
+          </div>
+
+          <div class="map-layout">
+            <div class="card grow map-stage-card">
+              <div class="map-toolbar-bar">
+                <div class="row wrap" id="toolbar-world">
+                  <button id="zone-add" class="primary" type="button">新增区域</button>
+                  <button id="zone-enter" class="ghost" type="button">进入区域 →</button>
+                  <button id="zone-edge-add" class="ghost" type="button">跨区连线…</button>
+                  <button id="map-fit" class="ghost" type="button" title="自适应缩放并居中当前层节点">适应视图</button>
+                  <button id="zone-delete" class="danger" type="button">删除区域</button>
+                  <details class="adv-menu">
+                    <summary title="批量导入导出或直接编辑地图 JSON 结构">高级</summary>
+                    <div class="adv-menu-body">
+                      <button id="map-json" class="ghost" type="button" title="直接编辑地图结构的 JSON，用于批量维护">
+                        编辑地图 JSON…
+                      </button>
+                    </div>
+                  </details>
+                </div>
+
+                <div class="row wrap hidden" id="toolbar-zone">
+                  <button id="node-add" class="primary" type="button">新增地点</button>
+                  <button id="edge-add" class="ghost" type="button">区域内连线…</button>
+                  <button id="portal-add" class="ghost" type="button">跨区连线…</button>
+                  <button id="map-fit-zone" class="ghost" type="button" title="自适应缩放并居中本区域地点">适应视图</button>
+                  <button id="node-delete" class="danger" type="button">删除地点</button>
+                </div>
+
+                <div class="map-shared-controls">
+                  <div class="map-search-wrap">
+                    <input id="map-search" type="search" placeholder="快速定位区域或地点…" autocomplete="off" />
+                    <div id="map-search-menu" class="map-search-menu hidden"></div>
+                  </div>
+                  <label class="field map-session-field">
+                    <span>会话定位</span>
+                    <select id="map-session"></select>
+                  </label>
+                  <label class="inline map-show-all-label" title="默认仅显示当前所选会话/会话组的位置；勾选后可同屏对比其他独立角色或未分组会话位置">
+                    <input id="map-show-all" type="checkbox" />
+                    <span>显示其他角色</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="map-canvas-shell" id="map-canvas-shell" data-weather="default" data-time="day" data-ambient="on">
+                <div id="map-ambient-layer" class="map-ambient-layer" aria-hidden="true"></div>
+                <button id="map-back" class="ghost hidden" type="button">← 返回世界地图</button>
+                <div id="map-ambient-badge" class="map-ambient-badge hidden"></div>
+
+                <div id="canvas" class="canvas">
+                  <div id="canvas-stage" class="canvas-stage">
+                    <svg id="canvas-edges"></svg>
+                    <div id="canvas-nodes"></div>
+                  </div>
+                </div>
+
+                <div class="map-hud-legend" aria-label="地图图例">
+                  <span class="map-legend-item"><i class="legend-line"></i>双向路线</span>
+                  <span class="map-legend-item"><i class="legend-line dashed"></i>单向路线</span>
+                  <span class="map-legend-item"><i class="legend-dot"></i>当前所在</span>
+                </div>
+
+                <div class="map-hud-controls" role="toolbar" aria-label="画布视图控制">
+                  <button id="map-zoom-out" class="ghost tiny" type="button" title="缩小视图">−</button>
+                  <button id="map-zoom-reset" class="ghost tiny map-zoom-readout" type="button" title="重置为 100% 缩放">100%</button>
+                  <button id="map-zoom-in" class="ghost tiny" type="button" title="放大视图">+</button>
+                  <span class="map-hud-sep" aria-hidden="true"></span>
+                  <button id="map-hud-fit" class="ghost tiny" type="button" title="自适应缩放并居中">居中</button>
+                  <button id="map-snap-toggle" class="ghost tiny" type="button" aria-pressed="false" title="开启后拖拽按 22px 网格对齐">对齐</button>
+                  <button id="map-ambient-toggle" class="ghost tiny on" type="button" aria-pressed="true" title="开关实时天气与昼夜微氛围">氛围</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card side map-inspector-card">
+              <div class="map-inspector-head">
+                <h2 id="node-title">区域属性</h2>
+                <span id="map-inspector-sub" class="pill">未选中</span>
+              </div>
+              <div id="map-inspector-seg" class="seg map-inspector-seg"></div>
+              <div id="node-form" class="form map-inspector-body"></div>
             </div>
           </div>
         </section>
@@ -572,27 +752,27 @@
         <!-- 动作库 -->
         <section id="tab-actions" class="tab">
           <div id="action-banner" class="banner hidden"></div>
-          <div class="page-head">
+          <div class="page-head action-head-bar">
             <div class="page-head-left">
               <div class="toolbar">
-                <button id="action-add" class="primary">新增动作</button>
+                <button id="action-add" class="primary" type="button">新增动作</button>
               </div>
               <label class="field grow">
                 <span>搜索</span>
-                <input id="action-search" placeholder="搜索动作（名称 / id / 说明 / 工具）" />
+                <input id="action-search" type="search" placeholder="搜索动作（名称 / ID / 说明 / 工具）" />
               </label>
             </div>
             <div class="page-head-right">
               <span class="muted" id="action-count"></span>
               <div class="toolbar view-switch">
-                <button id="action-view-cards" class="pill on" type="button" title="按卡片查看，便于挑选动作">卡片</button>
-                <button id="action-view-table" class="pill" type="button" title="按表格查看，便于批量核对">表格</button>
+                <button id="action-view-cards" class="pill on" type="button" title="卡片视图">卡片</button>
+                <button id="action-view-table" class="pill" type="button" title="表格视图，便于批量核对">表格</button>
               </div>
               <div class="toolbar">
                 <details class="adv-menu">
-                  <summary title="面向高级用户：批量导入导出、直接修改结构">高级</summary>
+                  <summary title="批量导入导出或直接编辑动作 JSON">高级</summary>
                   <div class="adv-menu-body">
-                    <button id="action-json" class="ghost" title="直接编辑动作的 JSON，便于批量导入导出">
+                    <button id="action-json" class="ghost" type="button" title="直接编辑动作 JSON 数组">
                       编辑动作 JSON…
                     </button>
                   </div>
@@ -600,14 +780,25 @@
               </div>
             </div>
           </div>
-          <p class="hint-line">
-            左侧按分组筛选：上半是原版动作，下半是各扩展提供的动作。点击卡片在右侧抽屉中编辑；
-            卡片右下角的图标依次为复制、编辑、删除，左上角的开关可停用动作
-            （停用后她相当于没有这个动作）。
-          </p>
+
+          <div class="action-filter-bar">
+            <div id="action-filter-status" class="action-filter-group" role="group" aria-label="状态筛选">
+              <button class="pill on" type="button" data-filter="all">全部状态</button>
+              <button class="pill" type="button" data-filter="enabled">启用中</button>
+              <button class="pill" type="button" data-filter="disabled">已停用</button>
+            </div>
+            <div id="action-filter-kind" class="action-filter-group" role="group" aria-label="类型筛选">
+              <button class="pill on" type="button" data-filter="all">全部类型</button>
+              <button class="pill" type="button" data-filter="instant">瞬间</button>
+              <button class="pill" type="button" data-filter="continuous">持续</button>
+              <button class="pill" type="button" data-filter="tool">工具</button>
+              <button class="pill" type="button" data-filter="command">指令</button>
+            </div>
+          </div>
+
           <div class="action-layout">
             <aside class="card action-menu">
-              <h2>分组</h2>
+              <h2>分组筛选</h2>
               <div id="action-menu" class="action-menu-list" data-keep-text></div>
             </aside>
             <div class="action-main">
@@ -636,373 +827,588 @@
         <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
         <aside id="action-drawer" class="drawer hidden">
           <header class="drawer-head">
-            <h2 id="action-title">动作属性</h2>
-            <button id="action-drawer-close" class="icon-btn" title="关闭">✕</button>
+            <div class="drawer-head-title">
+              <h2 id="action-title">动作属性</h2>
+              <span id="action-drawer-sub" class="pill hidden"></span>
+            </div>
+            <button id="action-drawer-close" class="icon-btn" type="button" title="关闭">✕</button>
           </header>
-          <div id="action-form" class="form drawer-body"></div>
+          <div id="action-drawer-seg" class="seg action-drawer-seg"></div>
+          <div id="action-form" class="form drawer-body" data-no-dirty></div>
           <footer class="drawer-foot">
-            <button id="action-save" class="primary">保存</button>
-            <button id="action-cancel" class="ghost">取消</button>
+            <button id="action-cancel" class="ghost" type="button">取消</button>
+            <button id="action-save" class="primary" type="button">保存</button>
           </footer>
         </aside>
 
         <!-- 日程 -->
         <section id="tab-schedules" class="tab">
-          <div class="page-head">
+          <div class="page-head schedules-head-bar">
             <div class="page-head-left">
               <div class="toolbar">
-                <button id="schedule-add" class="primary">新增日程</button>
+                <button id="schedule-add" class="primary" type="button">新增日程</button>
               </div>
+              <label class="field grow">
+                <span>搜索</span>
+                <input id="schedule-search" type="search" placeholder="搜索日程（名称 / ID / 说明 / 动作）" />
+              </label>
+              <div id="schedule-filter-status" class="action-filter-group" role="group" aria-label="状态筛选">
+                <button class="pill on" type="button" data-filter="all">全部</button>
+                <button class="pill" type="button" data-filter="enabled">启用中</button>
+                <button class="pill" type="button" data-filter="disabled">已停用</button>
+              </div>
+            </div>
+            <div class="page-head-right">
+              <span class="muted" id="schedule-count"></span>
               <label class="field">
-                <span>「立即执行」用哪个会话</span>
+                <span>调试执行会话</span>
                 <select id="schedule-session"></select>
               </label>
             </div>
           </div>
-          <p class="page-head-note muted">到点自动执行动作链（例如 23:30 去卧室睡觉）。</p>
-          <div class="grid two">
-            <div class="card">
-              <h2>全部日程</h2>
+
+          <div class="schedules-v2-layout">
+            <div class="card schedules-list-card">
+              <div class="schedule-list-head">
+                <h2>全部日程</h2>
+                <span class="muted">按触发时间排序</span>
+              </div>
               <div id="schedule-list" class="list" data-keep-text></div>
             </div>
-            <div class="card">
-              <h2 id="schedule-title">日程属性</h2>
+            <div class="card schedules-editor-card">
+              <div class="schedule-editor-head">
+                <h2 id="schedule-title">日程属性</h2>
+                <span id="schedule-sub" class="pill hidden"></span>
+              </div>
+              <div id="schedule-editor-seg" class="seg schedule-editor-seg"></div>
               <div id="schedule-form" class="form"></div>
             </div>
           </div>
         </section>
 
         <!-- 会话 -->
-        <!-- 通讯录：她认识的人（画像 + 关系 + 好感度） -->
+        <!-- 通讯录：联系人档案与画像规则 -->
         <section id="tab-contacts" class="tab">
-          <div class="page-head">
-            <div class="page-head-left">
+          <div class="contacts-head-bar">
+            <div class="contacts-head-left">
               <label class="field">
                 <span>会话</span>
                 <select id="contacts-session"></select>
               </label>
-              <div class="toolbar">
-                <button id="contacts-refresh" class="ghost">刷新</button>
-                <button id="contacts-consolidate" class="ghost" title="把这段时间的经历整理成记忆与画像（她睡着时也会自动进行）">
-                  现在整理一次
-                </button>
-                <button id="contacts-preview" class="ghost" title="只运行一遍模型供查看（提示词 + 模型原话 + 解析结果），不写入任何记忆和画像">
-                  预览整理
-                </button>
-                <button id="contacts-clear" class="ghost danger" title="清空她在这个会话组里认识的所有人（画像、事实、关系、好感记录）">
-                  清空通讯录
-                </button>
+              <div id="contacts-note" class="contacts-status-pills"></div>
+            </div>
+            <div class="contacts-head-actions toolbar">
+              <button id="contacts-refresh" type="button" class="ghost">刷新</button>
+              <button
+                id="contacts-consolidate"
+                type="button"
+                class="ghost"
+                title="对当前会话执行一次记忆与用户画像整理（睡眠期间亦会自动执行）"
+              >
+                立即整理
+              </button>
+              <button
+                id="contacts-clear"
+                type="button"
+                class="ghost danger"
+                title="清空当前会话组内所有联系人的画像、事实记录、关系与好感日志"
+              >
+                清空通讯录
+              </button>
+            </div>
+          </div>
+
+          <div id="contacts-seg" class="seg" role="tablist">
+            <button type="button" class="seg-item on" data-seg="people">联系人档案</button>
+            <button type="button" class="seg-item" data-seg="rules">画像规则</button>
+          </div>
+
+          <div id="contacts-pane-people" class="seg-pane">
+            <div class="contacts-v2-layout">
+              <div class="card contacts-list-card">
+                <div class="contacts-list-head">
+                  <h2>联系人</h2>
+                  <span id="contacts-count" class="agent-count-pill">0 人</span>
+                </div>
+                <input
+                  id="contacts-search"
+                  class="ui-filter-search"
+                  placeholder="搜索昵称 / QQ 号 / 摘要"
+                />
+                <div class="contacts-list-controls">
+                  <div id="contacts-filter-pills" class="ui-filter-pills">
+                    <button type="button" class="ui-filter-pill active" data-filter="all">
+                      全部
+                    </button>
+                    <button type="button" class="ui-filter-pill" data-filter="bonded">
+                      已建关系
+                    </button>
+                    <button type="button" class="ui-filter-pill" data-filter="claimed">
+                      待确认
+                    </button>
+                  </div>
+                  <select id="contacts-sort" class="contacts-sort-select" aria-label="排序方式">
+                    <option value="recent">最近互动</option>
+                    <option value="affinity">好感度</option>
+                    <option value="messages">互动次数</option>
+                  </select>
+                </div>
+                <div id="contacts-list" class="contacts-list-scroll" data-keep-text></div>
+              </div>
+              <div class="card contacts-detail-card">
+                <div id="contacts-detail" class="contacts-detail-v2" data-keep-text></div>
               </div>
             </div>
           </div>
-          <p class="page-head-note muted" id="contacts-note"></p>
-          <div class="contacts-layout">
-            <div class="card contacts-list-card">
-              <h2>好友</h2>
-              <p class="hint-line" id="contacts-filter-note">
-                按最近发言时间排序；她认识的人越多，这一列越长。
-              </p>
-              <input id="contacts-search" placeholder="搜昵称 / QQ / 备注" />
-              <div id="contacts-list" class="list" data-keep-text></div>
-              <div class="card-footer">
-                <h3>她能说话的地方</h3>
-                <div id="contacts-places" class="list" data-keep-text></div>
-                <button id="contacts-goto-sessions" class="ghost">去会话页管理</button>
-              </div>
-            </div>
-            <div class="card contacts-detail-card">
-              <h2 id="contacts-title">选一个人</h2>
-              <p class="hint-line">
-                画像会写进她每一轮的提示词（称呼、关系、好感度、当前可做的行为）。
-              </p>
-              <div id="contacts-detail" class="contacts-detail" data-keep-text></div>
-            </div>
+
+          <div id="contacts-pane-rules" class="seg-pane hidden">
+            <div id="contacts-rules-panel" class="contacts-rules-panel"></div>
           </div>
         </section>
 
         <section id="tab-sessions" class="tab">
-          <div class="page-head">
-            <div class="page-head-left">
-              <label class="field grow">
-                <span>会话 ID</span>
-                <input id="session-input" placeholder="会话 ID，例如 aiocqhttp:GroupMessage:123456" />
-              </label>
-              <label class="field">
-                <span>类型</span>
-                <select id="session-type">
+          <div id="session-kpi-grid" class="memory-kpi-grid"></div>
+
+          <div class="seg" id="session-seg" role="tablist">
+            <button class="seg-item on" data-seg="sessions" type="button">会话与会话组</button>
+            <button class="seg-item" data-seg="temp" type="button">临时会话</button>
+          </div>
+
+          <div id="session-pane" class="seg-pane">
+            <div id="group-pane" class="card session-board-card">
+              <div class="session-panel-head">
+                <div class="session-panel-title-wrap">
+                  <h2>角色本体与接入会话</h2>
+                  <span id="session-group-count" class="agent-count-pill">0 组</span>
+                  <span id="session-whitelist-count" class="agent-count-pill">0 个会话</span>
+                </div>
+                <div class="session-panel-actions">
+                  <input id="session-search" class="ui-filter-search" type="search" placeholder="筛选会话组 / 会话 ID / 备注" />
+                  <button id="group-privacy-btn" class="ghost small" type="button">查看隐私须知</button>
+                  <button id="group-add" class="primary small" type="button">+ 新增会话组</button>
+                </div>
+              </div>
+              <p class="hint-line">
+                每个会话组代表一个独立的角色本体（独立状态与记忆），组内挂载的会话决定她能在哪些群聊/私聊发言；按住会话可自由拖拽到其他会话组，空会话组会保留本体。
+              </p>
+              <div class="session-add-bar">
+                <input id="session-input" class="grow" placeholder="新增会话 ID（将自动创建专属会话组），例如 aiocqhttp:GroupMessage:123456" />
+                <select id="session-type" aria-label="会话类型">
                   <option value="group">群聊</option>
                   <option value="private">私聊</option>
                 </select>
-              </label>
-              <div class="toolbar">
-                <button id="session-add" class="primary">添加会话</button>
-                <button id="group-add" class="ghost">新增会话组</button>
+                <button id="session-add" class="primary" type="button">添加会话</button>
               </div>
+              <div id="group-list" class="group-board-list" data-keep-text></div>
+              <div id="session-list" class="ungrouped-board-host hidden" data-keep-text></div>
             </div>
           </div>
-          <p class="page-head-note muted">
-            只有白名单中的会话才会启用虚拟世界；同一组内的群聊与私聊是同一个她。
-          </p>
-          <div class="card">
-            <div class="seg" id="session-seg">
-              <button class="seg-item on" data-seg="sessions" type="button">白名单</button>
-              <button class="seg-item" data-seg="groups" type="button">会话组</button>
-              <button class="seg-item" data-seg="temp" type="button">临时会话</button>
-            </div>
-            <div id="session-pane" class="seg-pane">
+
+          <div id="temp-pane" class="seg-pane hidden">
+            <div id="temp-config" class="settings"></div>
+            <div class="card">
+              <div class="session-panel-head">
+                <div class="session-panel-title-wrap">
+                  <h2>临时会话记录</h2>
+                  <span id="temp-session-count" class="agent-count-pill">0 条</span>
+                </div>
+                <button id="temp-session-refresh" class="ghost small" type="button">刷新列表</button>
+              </div>
               <p class="hint-line">
-                这里列出会被虚拟世界接管的群与私聊：启用状态、冷启动模式与备注均可直接修改。
+                角色主动私聊非白名单联系人时将自动建立临时会话；达到轮次或时限后收尾。归档仅作收纳，不清除历史。
               </p>
-              <div id="session-list" class="list" data-keep-text></div>
-            </div>
-            <div id="group-pane" class="seg-pane hidden">
-              <p class="hint-line">
-                同一组内的群聊与私聊是同一个她：位置、数值、计划、事件、记忆与聊天上下文
-                只有一份；被动回复在被问到的地方作答，主动开口的落点由她自己选择。
-              </p>
-              <div id="group-list" class="list" data-keep-text></div>
-            </div>
-            <div id="temp-pane" class="seg-pane hidden">
-              <p class="hint-line">
-                她成功私聊出去的陌生人会自动出现在这里：到点或到轮数就收尾，收尾之后
-                对方再说话由她吞掉。熟人及以上不参与到期，会一直留着。归档只是收起来，
-                随时可以恢复。
-              </p>
-              <div id="temp-config" class="settings"></div>
               <div id="temp-session-list" class="list" data-keep-text></div>
             </div>
           </div>
         </section>
 
-        <!-- 记忆库 -->
+        <!-- 记忆库：记忆档案、会话摘要、知识卡与记忆规则 -->
         <section id="tab-memories" class="tab">
-          <div class="page-head">
-            <div class="page-head-left">
+          <div class="contacts-head-bar">
+            <div class="contacts-head-left">
               <label class="field">
                 <span>会话</span>
                 <select id="memory-session"></select>
               </label>
-              <label class="field">
-                <span>关键词</span>
-                <input id="memory-keyword" placeholder="搜索内容" />
-              </label>
-              <div class="filter-extra hidden">
-                <label class="field">
-                  <span>节点</span>
-                  <select id="memory-node"></select>
-                </label>
-                <label class="field">
-                  <span>类型</span>
-                  <select id="memory-type">
-                    <option value="">全部</option>
-                    <option value="scene">场景</option>
-                    <option value="relation">关系</option>
-                    <option value="event">事件</option>
-                    <option value="inner">内心</option>
-                    <option value="interaction">互动</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>作用域</span>
-                  <select id="memory-scope">
-                    <option value="">全部</option>
-                    <option value="group">群</option>
-                    <option value="persona">人格</option>
-                    <option value="group_persona">群+人格</option>
-                    <option value="global">全局</option>
-                    <option value="node">节点</option>
-                  </select>
-                </label>
-              </div>
+              <div id="memory-consolidate-note" class="contacts-status-pills"></div>
             </div>
-            <div class="page-head-right">
-              <div class="toolbar">
-                <button id="memory-filter-toggle" class="ghost filter-toggle" type="button">更多筛选 ▾</button>
-                <button id="memory-search" class="ghost">筛选</button>
-                <button id="memory-add" class="primary">新增记忆</button>
-                <button id="memory-tidy" class="ghost" title="把同一句话记了好几遍的合并掉">整理重复</button>
-                <button id="memory-summaries" class="ghost" title="看看她记得的「更早聊过的」摘要，也能改">会话摘要…</button>
-              </div>
-              <div class="toolbar">
-                <button id="memory-select-all" class="ghost">全选</button>
-                <button id="memory-delete-selected" class="ghost">删除选中</button>
-                <button id="memory-export" class="ghost">导出</button>
-                <button id="memory-clear" class="danger">清空</button>
-              </div>
+            <div class="contacts-head-actions toolbar">
+              <button id="memory-refresh" type="button" class="ghost">刷新</button>
+              <button id="memory-add" type="button" class="primary">＋ 新增记忆</button>
+              <button
+                id="memory-tidy"
+                type="button"
+                class="ghost"
+                title="合并同一会话内高度重复的记忆条目"
+              >
+                整理重复
+              </button>
+              <button id="memory-export" type="button" class="ghost">导出</button>
+              <button id="memory-clear" type="button" class="ghost danger">清空</button>
             </div>
           </div>
-          <div id="memory-stats" class="stats"></div>
-          <div id="memory-list" class="list" data-keep-text></div>
+
+          <div id="memory-seg" class="seg" role="tablist">
+            <button type="button" class="seg-item on" data-seg="list">记忆档案</button>
+            <button type="button" class="seg-item" data-seg="summaries">会话摘要</button>
+            <button type="button" class="seg-item" data-seg="knowledge">知识卡</button>
+            <button type="button" class="seg-item" data-seg="rules">记忆规则</button>
+          </div>
+
+          <div id="memory-pane-list" class="seg-pane">
+            <div id="memory-stats" class="memory-kpi-grid"></div>
+            <div class="card memory-filter-card">
+              <div class="memory-filter-row">
+                <input
+                  id="memory-keyword"
+                  class="ui-filter-search"
+                  placeholder="搜索记忆正文或关键词（回车后端检索，输入即时过滤）"
+                />
+                <div id="memory-type-pills" class="ui-filter-pills">
+                  <button type="button" class="ui-filter-pill active" data-mem-type="">全部</button>
+                  <button type="button" class="ui-filter-pill" data-mem-type="scene">场景</button>
+                  <button type="button" class="ui-filter-pill" data-mem-type="interaction">互动</button>
+                  <button type="button" class="ui-filter-pill" data-mem-type="relation">关系</button>
+                  <button type="button" class="ui-filter-pill" data-mem-type="inner">内心</button>
+                  <button type="button" class="ui-filter-pill" data-mem-type="event">事件</button>
+                </div>
+                <select id="memory-type" class="hidden" aria-hidden="true">
+                  <option value="">全部</option>
+                  <option value="scene">场景</option>
+                  <option value="relation">关系</option>
+                  <option value="event">事件</option>
+                  <option value="inner">内心</option>
+                  <option value="interaction">互动</option>
+                </select>
+                <div id="memory-tier-pills" class="ui-filter-pills">
+                  <button type="button" class="ui-filter-pill active" data-mem-tier="all">全部状态</button>
+                  <button type="button" class="ui-filter-pill" data-mem-tier="gist">已整理要点</button>
+                  <button type="button" class="ui-filter-pill" data-mem-tier="raw">原始记录</button>
+                </div>
+              </div>
+              <div class="memory-filter-row memory-filter-subrow">
+                <div class="memory-select-group">
+                  <label class="memory-inline-select">
+                    <span class="muted">地点</span>
+                    <select id="memory-node"></select>
+                  </label>
+                  <label class="memory-inline-select">
+                    <span class="muted">作用域</span>
+                    <select id="memory-scope">
+                      <option value="">全部</option>
+                      <option value="group">群</option>
+                      <option value="persona">人格</option>
+                      <option value="group_persona">群+人格</option>
+                      <option value="global">全局</option>
+                      <option value="node">节点</option>
+                    </select>
+                  </label>
+                  <label class="memory-inline-select">
+                    <span class="muted">排序</span>
+                    <select id="memory-sort">
+                      <option value="recent">最新写入</option>
+                      <option value="weight">权重优先</option>
+                      <option value="recall">召回最多</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="memory-batch-row">
+                  <span id="memory-sel-count" class="muted">未选中</span>
+                  <button id="memory-select-all" type="button" class="ghost tiny">全选当前</button>
+                  <button id="memory-delete-selected" type="button" class="ghost danger tiny" disabled>删除选中</button>
+                </div>
+              </div>
+            </div>
+            <div id="memory-list" class="memory-card-list" data-keep-text></div>
+            <div id="memory-pager" class="memory-pager"></div>
+          </div>
+
+          <div id="memory-pane-summaries" class="seg-pane hidden">
+            <div id="memory-summaries-panel" class="memory-sub-panel"></div>
+          </div>
+
+          <div id="memory-pane-knowledge" class="seg-pane hidden">
+            <div id="memory-knowledge-panel" class="memory-sub-panel"></div>
+          </div>
+
+          <div id="memory-pane-rules" class="seg-pane hidden">
+            <div id="memory-rules-panel" class="contacts-rules-panel"></div>
+          </div>
         </section>
 
-        <!-- 日志 -->
+        <!-- 日志：运行时间线与实时事件流 -->
         <section id="tab-logs" class="tab">
-          <div class="page-head">
-            <div class="page-head-left">
+          <div class="contacts-head-bar">
+            <div class="contacts-head-left">
               <label class="field">
                 <span>会话</span>
                 <select id="log-session"></select>
               </label>
-              <label class="field">
-                <span>类型</span>
-                <select id="log-type"></select>
+              <div id="log-summary-pills" class="contacts-status-pills"></div>
+            </div>
+            <div class="contacts-head-actions toolbar">
+              <label class="log-auto-switch" title="开启后每 5 秒静默刷新一次日志列表">
+                <span class="ui-switch">
+                  <input id="log-auto" type="checkbox" checked />
+                  <span class="ui-switch-track"><span class="ui-switch-knob"></span></span>
+                </span>
+                <span class="log-auto-label">自动刷新</span>
               </label>
-              <label class="field grow">
-                <span>关键词</span>
-                <input id="log-keyword" placeholder="搜内容，例如 做饭 / 孤独 / 搜索" />
-              </label>
-              <div class="filter-extra hidden">
-                <!-- 类型筛选只保留上面那一处：同一个 id 出现两次时，
-                     getElementById 拿到的是第一个，第二个永远是个摆设（复核报告 P2-6） -->
-                <label class="field">
-                  <span>条数</span>
-                  <select id="log-limit">
-                    <option value="100">100</option>
-                    <option value="200" selected>200</option>
-                    <option value="500">500</option>
-                    <option value="1000">1000</option>
-                  </select>
-                </label>
+              <button id="log-refresh" type="button" class="ghost">刷新</button>
+              <button id="log-export" type="button" class="ghost">导出 JSON</button>
+              <button id="log-clear" type="button" class="ghost danger">清空</button>
+            </div>
+          </div>
+
+          <div id="log-seg" class="seg" role="tablist">
+            <button type="button" class="seg-item on" data-seg="timeline">运行时间线</button>
+            <button type="button" class="seg-item" data-seg="stream">实时事件流</button>
+          </div>
+
+          <div id="log-pane-timeline" class="seg-pane">
+            <div class="card log-filter-card">
+              <div class="memory-filter-row">
+                <input
+                  id="log-keyword"
+                  class="ui-filter-search"
+                  placeholder="搜索日志内容、原因或工具名（输入即时过滤，回车检索历史）"
+                />
+                <div id="log-cat-pills" class="ui-filter-pills">
+                  <button type="button" class="ui-filter-pill active" data-log-cat="all">全部</button>
+                  <button type="button" class="ui-filter-pill" data-log-cat="chat">对话与决策</button>
+                  <button type="button" class="ui-filter-pill" data-log-cat="action">动作与工具</button>
+                  <button type="button" class="ui-filter-pill" data-log-cat="event">事件剧情</button>
+                  <button type="button" class="ui-filter-pill" data-log-cat="memory">记忆与画像</button>
+                  <button type="button" class="ui-filter-pill" data-log-cat="warn">异常与跳过</button>
+                </div>
+              </div>
+              <div class="memory-filter-row memory-filter-subrow">
+                <div class="memory-select-group">
+                  <label class="memory-inline-select">
+                    <span class="muted">精确类型</span>
+                    <select id="log-type"></select>
+                  </label>
+                  <label class="memory-inline-select">
+                    <span class="muted">单页条数</span>
+                    <select id="log-limit">
+                      <option value="100">100</option>
+                      <option value="200" selected>200</option>
+                      <option value="500">500</option>
+                      <option value="1000">1000</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="memory-batch-row">
+                  <span id="log-sel-count" class="muted">未选中</span>
+                  <button id="log-select-all" type="button" class="ghost tiny">全选当前</button>
+                  <button id="log-delete-selected" type="button" class="ghost danger tiny" disabled>删除选中</button>
+                </div>
               </div>
             </div>
-            <div class="page-head-right">
-              <div class="toolbar">
-                <button id="log-filter-toggle" class="ghost filter-toggle" type="button">更多筛选 ▾</button>
-                <button id="log-refresh" class="ghost">刷新</button>
-                <label class="inline"><input id="log-auto" type="checkbox" /><span>自动刷新</span></label>
+
+            <div class="log-v2-layout">
+              <div class="card log-list-card">
+                <div id="log-list" class="log-list-v2" data-keep-text></div>
+                <div id="log-pager" class="memory-pager"></div>
               </div>
-              <div class="toolbar">
-                <button id="log-select-all" class="ghost">全选</button>
-                <button id="log-delete-selected" class="ghost">删除选中</button>
-                <button id="log-export" class="ghost">导出 JSON</button>
-                <button id="log-clear" class="danger">清空</button>
+              <div class="card log-detail-card">
+                <div class="agent-card-head-row log-detail-card-head">
+                  <h2>日志详情</h2>
+                  <button id="log-detail-copy" type="button" class="ghost tiny" disabled>复制 JSON</button>
+                </div>
+                <div id="log-detail" class="log-detail" data-keep-text>
+                  <p class="ui-empty-note">点击左侧任意日志条目，在此查看结构化执行细节与原始 JSON。</p>
+                </div>
               </div>
             </div>
           </div>
-          <p class="hint-line">
-            这里记录她的每一次决定与动作：为什么这么做（决策原因 / 推理草稿）、做了什么、说了什么、被跳过的动作也在这里。
-          </p>
-          <div class="log-layout">
+
+          <div id="log-pane-stream" class="seg-pane hidden">
             <div class="card">
-              <div id="log-list" class="log-list" data-keep-text></div>
-            </div>
-            <div class="card side">
-              <h2>事件详情</h2>
-              <div id="log-detail" class="log-detail" data-keep-text>
-                <p class="muted">点左侧任意一条，这里会说明发生了什么。</p>
+              <div class="agent-card-head-row">
+                <div>
+                  <h2>实时事件流（最近 60 条文本记录）</h2>
+                  <p class="hint-line">按时间倒序汇总当前会话最近发生的原始事件脉络，方便快速复制到排查工单。</p>
+                </div>
+                <button id="log-stream-copy" type="button" class="ghost small">复制全部</button>
               </div>
+              <pre id="status-logs" class="pre tall log-stream-pre" data-keep-text></pre>
             </div>
-          </div>
-          <div class="card">
-            <details class="collapse">
-              <summary>实时事件流（最近 60 条原始记录）</summary>
-              <pre id="status-logs" class="pre tall" data-keep-text></pre>
-            </details>
           </div>
         </section>
 
         <!-- 全局设置 -->
         <section id="tab-settings" class="tab">
-          <div class="card settings-start">
-            <div class="settings-start-copy">
-              <h2>新手设置</h2>
-              <p class="muted">第一次用，先走一遍设置向导；之后想调她说话和性格，打开「性格与习惯」。</p>
+          <div class="settings-top-bar">
+            <div class="seg settings-mode-seg" role="tablist" aria-label="设置视图切换">
+              <button id="settings-show-common" class="seg-item on" type="button">配置概览</button>
+              <button id="settings-show-advanced" class="seg-item" type="button">详细配置</button>
             </div>
-            <div class="settings-start-actions">
-              <button id="wizard-open" class="primary" type="button">设置向导</button>
-              <button id="handfeel-open" class="ghost" type="button">性格与习惯</button>
-              <button id="reset-defaults-open" class="ghost" type="button">恢复默认…</button>
-              <button id="manual-open" class="ghost" type="button">编辑说明书…</button>
-            </div>
-          </div>
-          <div id="settings-hub" class="settings-hub"></div>
-          <div class="settings-bar">
-            <div class="settings-tabs" id="settings-tabs"></div>
-            <div class="settings-bar-right">
-              <button id="settings-show-common" class="ghost" type="button">常用设置</button>
-              <label class="settings-search-wrap" title="输入关键词（插话 / 记忆 / 天气 / 事件…），点击结果跳到对应的分类">
-                <span class="settings-search-icon">🔍</span>
-                <input
-                  id="settings-search"
-                  class="settings-search"
-                  type="text"
-                  placeholder="搜索设置项"
-                />
-              </label>
-            </div>
+            <label class="settings-search-wrap" title="输入关键词（插话 / 记忆 / 天气 / 事件…），点击结果跳到对应分类与小节">
+              <span class="settings-search-icon">🔍</span>
+              <input
+                id="settings-search"
+                class="settings-search"
+                type="text"
+                placeholder="全局搜索设置项 / 字段 / 说明"
+              />
+            </label>
           </div>
           <div id="settings-search-hits" class="settings-hits hidden"></div>
-          <div id="settings-form" class="form settings"></div>
-          <div class="card" id="settings-password-card">
-            <h2>访问密码</h2>
-            <div class="row">
-              <input id="pwd-old" type="password" placeholder="旧密码（首次设置可留空）" />
-              <input id="pwd-new" type="password" placeholder="新密码（留空表示取消密码保护）" />
-              <button id="pwd-save" class="primary">保存密码</button>
-              <button id="restore-default" class="danger">恢复默认配置</button>
+
+          <div id="settings-overview-canvas" class="settings-overview-canvas" data-bg-canvas data-bg-theme="stargaze">
+            <div id="settings-hero-shell" class="settings-hero-shell">
+              <div class="settings-hero-top">
+                <div id="settings-hero-meta" class="settings-hero-meta"></div>
+                <div id="settings-bg-switcher" class="settings-bg-switcher" role="group" aria-label="看板背景主题">
+                  <button type="button" class="filter-pill" data-bg="aurora">星象微光</button>
+                  <button type="button" class="filter-pill on" data-bg="stargaze">星夜窗景</button>
+                  <button type="button" class="filter-pill" data-bg="minimal">极简纯色</button>
+                  <button id="settings-bg-gallery-open" type="button" class="filter-pill">🖼 背景图库 / 上传</button>
+                </div>
+              </div>
+              <div class="settings-hero-actions">
+                <button id="wizard-open" class="primary small" type="button">设置向导</button>
+                <button id="handfeel-open" class="ghost small" type="button">性格与习惯</button>
+                <button id="manual-open" class="ghost small" type="button">编辑说明书…</button>
+                <button id="reset-defaults-open" class="ghost small" type="button">恢复默认…</button>
+              </div>
             </div>
-            <p class="muted">密码留空时，直接复用 AstrBot WebUI 自身的登录鉴权。</p>
+
+            <div id="settings-hub" class="settings-hub"></div>
+          </div>
+
+          <div id="settings-detail-shell" class="settings-detail-stack hidden">
+            <div class="card settings-detail-nav" aria-label="详细配置分类">
+              <button id="settings-back-overview" class="ghost small settings-back-btn" type="button">
+                ← 返回概览
+              </button>
+              <div class="settings-tabs" id="settings-tabs"></div>
+            </div>
+            <div class="settings-detail-main">
+              <div id="settings-detail-head" class="card settings-detail-head"></div>
+              <div id="settings-form" class="form settings"></div>
+              <div class="card" id="settings-password-card">
+                <h2>访问密码</h2>
+                <div class="row">
+                  <input id="pwd-old" type="password" placeholder="旧密码（首次设置可留空）" />
+                  <input id="pwd-new" type="password" placeholder="新密码（留空表示取消密码保护）" />
+                  <button id="pwd-save" class="primary">保存密码</button>
+                  <button id="restore-default" class="danger">恢复默认配置</button>
+                </div>
+                <p class="muted">密码留空时，直接复用 AstrBot WebUI 自身的登录鉴权。</p>
+              </div>
+            </div>
           </div>
         </section>
 
         <!-- 预设 -->
         <section id="tab-presets" class="tab">
-          <div class="page-head">
-            <div class="page-head-left">
-              <div class="toolbar">
-                <button id="preset-save" class="primary">把当前配置存成预设</button>
-                <button id="preset-new-default" class="ghost">新建默认预设</button>
-                <button id="preset-refresh" class="ghost">刷新</button>
-                <button id="history-open" class="ghost">改动历史</button>
-                <details class="adv-menu">
-                  <summary title="面向高级用户：从一段 JSON 建立预设">高级</summary>
-                  <div class="adv-menu-body">
-                    <button id="preset-import" class="ghost">粘贴 JSON 导入…</button>
-                  </div>
-                </details>
+          <div id="preset-current-card" class="card preset-workspace-card">
+            <div class="preset-workspace-top">
+              <div id="preset-current-summary" class="preset-workspace-main"></div>
+              <div class="preset-workspace-actions">
+                <button id="preset-save" class="primary" type="button">把当前配置存成预设</button>
+                <button id="preset-new-default" class="ghost" type="button">新建默认预设</button>
+                <button id="preset-import" class="ghost" type="button">导入预设…</button>
+                <button id="history-open" class="ghost" type="button">改动历史</button>
               </div>
             </div>
+            <p class="muted preset-workspace-note">
+              应用预设支持按模块（地图 / 动作 / 设置 / 人设 / 日程 / 会话）选择性替换；默认保留会话运行状态，并在应用前自动把当前配置存入「改动历史」。
+            </p>
           </div>
-          <p class="hint-line">
-            一个预设 = 一整套地图 / 动作 / 日程 / 会话白名单，可以随时切换。
-            应用预设会清空所有会话的位置、数值、计划与群聊留档（记忆与日志不受影响），
-            应用前会自动把当前配置存入「改动历史」。
-          </p>
-          <div id="preset-list" class="list" data-keep-text></div>
+
+          <div class="preset-toolbar">
+            <label class="preset-search-wrap" title="按预设名称、ID、世界名称或备注筛选">
+              <span class="preset-search-icon">🔍</span>
+              <input
+                id="preset-search"
+                class="preset-search-input"
+                type="text"
+                placeholder="搜索预设名称 / ID / 世界名 / 说明"
+              />
+            </label>
+            <div class="preset-toolbar-right">
+              <span id="preset-count-summary" class="muted preset-count-summary"></span>
+              <button id="preset-refresh" class="ghost small" type="button">刷新</button>
+            </div>
+          </div>
+
+          <div id="preset-list" class="presets-grid" data-keep-text></div>
         </section>
 
-        <!-- 调试 -->
+        <!-- 调试：提示词追踪与已注册工具 -->
         <section id="tab-debug" class="tab">
           <div id="debug-banner" class="banner hidden"></div>
-          <div class="page-head">
-            <div class="page-head-left">
-              <label class="field grow">
-                <span>会话</span>
-                <select id="debug-session"></select>
-              </label>
+          <div class="contacts-head-bar debug-head-bar">
+            <div class="contacts-head-left">
+              <div class="seg" id="debug-seg" role="tablist">
+                <button type="button" class="seg-item on" data-seg="prompt">提示词与请求追踪</button>
+                <button type="button" class="seg-item" data-seg="tools">已注册工具</button>
+              </div>
+              <span id="debug-head-summary" class="contacts-head-meta"></span>
             </div>
-            <div class="page-head-right">
-              <div class="toolbar">
-                <button id="debug-inject" class="ghost">预览接管请求</button>
-                <button id="debug-auto" class="ghost">预览自主提示词</button>
-                <button id="debug-backup" class="ghost">备份配置</button>
+            <div class="contacts-head-actions toolbar">
+              <select id="debug-session" class="debug-session-select" aria-label="调试会话"></select>
+              <button id="debug-backup" class="ghost small" type="button">备份配置</button>
+            </div>
+          </div>
+
+          <div id="debug-pane-prompt" class="seg-pane">
+            <div class="card debug-mode-card">
+              <div class="debug-mode-head">
+                <div class="debug-mode-actions">
+                  <button id="debug-inject" class="primary small" type="button">接管请求（上一轮实发）</button>
+                  <button id="debug-auto" class="ghost small" type="button">自主提示词（实时模拟）</button>
+                </div>
+                <div class="debug-output-actions">
+                  <span class="muted" id="debug-summary"></span>
+                  <button id="debug-copy" class="ghost small" type="button">复制全文</button>
+                  <button id="debug-expand" class="ghost small" type="button">全部展开</button>
+                </div>
+              </div>
+              <div id="debug-mode-compare" class="debug-mode-compare">
+                <div role="button" tabindex="0" class="debug-mode-option is-active" data-mode="takeover">
+                  <div class="debug-mode-title-row">
+                    <span class="debug-mode-title">接管请求</span>
+                    <span class="debug-mode-badge">被动回复 · 实发快照</span>
+                  </div>
+                  <p class="debug-mode-desc">
+                    用户发消息触发插件接管回复后，展示上一轮实际发给大模型的完整请求（含 system prompt、宿主历史与本轮用户消息）。用于排查重复上下文或提示词注入是否生效。
+                  </p>
+                </div>
+                <div role="button" tabindex="0" class="debug-mode-option" data-mode="autonomous">
+                  <div class="debug-mode-title-row">
+                    <span class="debug-mode-title">自主提示词</span>
+                    <span class="debug-mode-badge">无人对话 · 实时模拟</span>
+                  </div>
+                  <p class="debug-mode-desc">
+                    角色按后台心跳自主决定行动、移动或主动联系时，按当前配置与记忆实时拼装的只读模拟 system prompt。不调用模型、不消耗额度，修改配置后可直接验看结果。
+                  </p>
+                </div>
               </div>
             </div>
-          </div>
-          <div class="card">
-            <h2 class="values-head">
-              <span>预览输出</span>
-              <span class="row-item">
-                <span class="muted" id="debug-summary"></span>
-                <button id="debug-copy" class="ghost small" type="button">复制全文</button>
-                <button id="debug-expand" class="ghost small" type="button">全部展开</button>
-              </span>
-            </h2>
             <div id="debug-output" class="debug-output" data-keep-text></div>
           </div>
-          <div class="card">
-            <h2>AstrBot 已注册工具</h2>
-            <div id="tools-list" class="list" data-keep-text></div>
+
+          <div id="debug-pane-tools" class="seg-pane hidden">
+            <div class="card debug-tools-toolbar">
+              <div class="debug-tools-controls">
+                <input
+                  id="debug-tools-search"
+                  class="ui-filter-search"
+                  type="search"
+                  placeholder="按工具名称、所属插件或说明筛选…"
+                />
+                <div id="debug-tools-source-pills" class="debug-tools-pills"></div>
+              </div>
+              <div class="debug-tools-meta">
+                <span id="debug-tools-count" class="muted"></span>
+                <button id="debug-tools-refresh" class="ghost small" type="button">重新加载</button>
+              </div>
+            </div>
+            <div id="tools-list" class="debug-tools-grid" data-keep-text></div>
           </div>
         </section>
       </main>
@@ -1140,6 +1546,36 @@
       </div>
 
       <div id="toast" class="toast hidden"></div>
+      </div>
+    </div>
+
+    <div id="vw-lockscreen" class="vw-lockscreen hidden" data-bg-canvas data-bg-theme="stargaze" aria-hidden="true">
+      <div class="lock-backdrop-layer" aria-hidden="true"></div>
+      <div class="lock-scrim" aria-hidden="true"></div>
+      <button id="lockscreen-exit-btn" class="lock-exit-corner" type="button" title="返回工作台" aria-label="返回工作台">✕</button>
+      <div class="lock-bottom-dock">
+        <div class="lock-clock-corner">
+          <div id="lock-date" class="lock-date" data-keep-text></div>
+          <div class="lock-clock-wrap" aria-live="off">
+            <span id="lock-hm" class="lock-hm">00:00</span>
+            <span id="lock-sec" class="lock-sec">00</span>
+          </div>
+        </div>
+        <div id="lock-companion" class="lock-companion" data-keep-text>
+          <div class="lock-comp-head">
+            <div id="lock-avatar" class="lock-avatar hero-avatar">她</div>
+            <div class="lock-comp-meta">
+              <div class="lock-comp-name-row">
+                <span id="lock-name" class="lock-comp-name"></span>
+                <span id="lock-state-pill" class="lock-state-pill"></span>
+                <span id="lock-mood" class="lock-mood-pill"></span>
+              </div>
+              <div id="lock-where-doing" class="lock-comp-sub"></div>
+            </div>
+          </div>
+          <p id="lock-thought" class="lock-thought hidden"></p>
+          <div id="lock-next" class="lock-next hidden"></div>
+        </div>
       </div>
     </div>
 

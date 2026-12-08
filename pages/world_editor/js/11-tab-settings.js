@@ -2,24 +2,27 @@
 /* 全局设置                                                            */
 /* ================================================================== */
 
-/** 全局设置的分组：小节标题 → 标签页。标题改了这里要跟着改。 */
+/** 全局设置的分组：小节标题 → 左侧目录分类。 */
 const SETTINGS_TABS = [
   {
     key: "profile",
-    label: "她是谁",
-    hint: "名字、性别、角色卡、声音样例",
+    icon: "✦",
+    label: "角色身份",
+    hint: "名字、性别、角色卡、辅助人设摘要",
     sections: ["persona", "persona_brief"],
   },
   {
     key: "state",
+    icon: "◈",
     label: "状态与外观",
-    hint: "数值怎么变、她的本事、睡觉、群名片",
+    hint: "基础能力、状态变化速度、睡眠打断、群名片",
     sections: ["状态变化速度", "她的本事（能力值）", "睡眠与打断", "群名片同步"],
   },
   {
     key: "talk",
-    label: "说话与决策",
-    hint: "多久开口、说什么、怎么分句",
+    icon: "💬",
+    label: "对话与决策",
+    hint: "主动意愿、发言预算、节奏分句、语义检索",
     sections: [
       "性格与习惯",
       "孤独感与插话",
@@ -29,19 +32,19 @@ const SETTINGS_TABS = [
       "追问",
       "私聊",
       "表达变奏",
+      "拐话头",
       "接龙与复读",
       "热冷路径记账",
       "谈资",
-      // 语义检索（向量索引）属于"怎么翻旧事"，归这一档；以前它不在任何分类里，
-      // 于是被兜底到「基础」页（复核报告 P2-5）。
       "语义检索（向量索引）",
       "boredom_online",
     ],
   },
   {
     key: "world",
+    icon: "🌐",
     label: "世界与生活",
-    hint: "世界规则、初始状态、事件、工具、天气",
+    hint: "世界规则、初始状态、事件、工具、天气、表情包",
     sections: [
       "世界与生活",
       "她的初始状态",
@@ -50,21 +53,18 @@ const SETTINGS_TABS = [
       "干涉与线索",
       "工具",
       "天气",
-      // 表情包总开关与自动收图（用户 m00001）：以前素材页那几块面板保存后会跳到
-      // world 档，而 world 档里根本没有表情包一节 —— 跳过去等于把设置页藏空。
-      // 现在这里真的有一节，跳转目标存在，也顺手把两个总开关放进来看得见。
       "表情包",
     ],
   },
   {
     key: "mind",
+    icon: "🧠",
     label: "记忆与上下文",
-    hint: "记得什么、怎么把信息喂给模型",
+    hint: "长期记忆、知识卡、用户画像、上下文、图片转述",
     sections: [
       "记忆",
-      // 记忆的容量/衰减参数（用户要求挂到设置页）：单独一段，挂在「记忆」下面
+      "记忆与知识",
       "memory_budget",
-      // 知识卡也归这一档（用户 m00001）：它是"记住的东西"，不该另开一级 tab
       "知识卡",
       "dream",
       "用户画像",
@@ -74,26 +74,28 @@ const SETTINGS_TABS = [
   },
   {
     key: "advanced",
-    label: "高级功能",
-    hint: "不常改的：Agent 自主能力、联网搜索、存储",
+    icon: "⚙",
+    label: "高级能力",
+    hint: "Agent 自主能力、联网搜索、存储与清理",
     sections: ["Agent（自主能力）", "联网搜索", "存储"],
   },
   {
     key: "extensions",
-    label: "扩展",
-    hint: "装了哪些扩展包，以及它们各自的配置",
+    icon: "🧩",
+    label: "扩展管理",
+    hint: "已安装的扩展包及其独立配置",
     sections: ["扩展"],
   },
   {
     key: "debug",
+    icon: "🛡",
     label: "调试与安全",
-    hint: "管理员、排查用，以及不许做的事",
+    hint: "管理员、调试输出、内容安全与访问密码",
     sections: ["管理员", "调试输出", "内容安全与隐私"],
   },
 ];
 
 function settingsTabOf(section) {
-  // 按"稳定 key"归口：标题是给人看的（会随性别变成她/他/ta），不能拿它当身份
   const key = typeof section === "string"
     ? section
     : String((section && section.dataset && section.dataset.sectionKey) || "");
@@ -107,8 +109,35 @@ function settingsTabOf(section) {
 }
 
 const SETTINGS_MODE_KEY = "vw-settings-mode";
+const DASHBOARD_THEME_KEY = "vw-settings-bg-theme";
+const DASHBOARD_THEMES = ["aurora", "stargaze", "minimal"];
+const CUSTOM_BG_THEME_RE = /^custom:[A-Za-z0-9][A-Za-z0-9._-]{0,79}\.(png|jpg|jpeg|webp|gif)$/i;
+const dashboardBgCache = new Map();
+let dashboardThemeSeq = 0;
+let settingsRedesignControlsBound = false;
 
-/** 常用 / 全部设置：默认常用，选择记在本机。 */
+const BUILTIN_DASHBOARD_BACKDROPS = [
+  { id: "aurora", name: "星象微光", desc: "蓝紫极光与金色星轨光晕", kind: "jpg" },
+  { id: "stargaze", name: "星夜窗景", desc: "柔和日系星夜书桌氛围图", kind: "jpg" },
+  { id: "minimal", name: "极简纯色", desc: "纯净低对比双色渐变背景", kind: "minimal" },
+];
+
+function isValidDashboardTheme(theme) {
+  const text = String(theme || "").trim();
+  const lower = text.toLowerCase();
+  if (DASHBOARD_THEMES.includes(lower)) return true;
+  return CUSTOM_BG_THEME_RE.test(text) && !text.includes("..");
+}
+
+function normalizeDashboardTheme(theme) {
+  const text = String(theme || "").trim();
+  const lower = text.toLowerCase();
+  if (DASHBOARD_THEMES.includes(lower)) return lower;
+  if (CUSTOM_BG_THEME_RE.test(text) && !text.includes("..")) return text;
+  return "stargaze";
+}
+
+/** 概览 / 详细模式：默认展示配置概览看板，选择记录在本地。 */
 function readSettingsMode() {
   try {
     return window.localStorage.getItem(SETTINGS_MODE_KEY) === "advanced"
@@ -124,23 +153,396 @@ function setSettingsMode(mode) {
   try {
     window.localStorage.setItem(SETTINGS_MODE_KEY, ui.settingsMode);
   } catch (error) {
-    /* 隐私模式记不住就记不住 */
+    /* 隐私模式忽略本地存储错误 */
   }
   renderSettingsMode();
 }
 
+function readDashboardTheme() {
+  const worldTheme =
+    ui.config && ui.config.world && typeof ui.config.world.ui_dashboard_theme === "string"
+      ? ui.config.world.ui_dashboard_theme.trim()
+      : "";
+  if (isValidDashboardTheme(worldTheme)) return normalizeDashboardTheme(worldTheme);
+  try {
+    const cached = String(window.localStorage.getItem(DASHBOARD_THEME_KEY) || "").trim();
+    if (isValidDashboardTheme(cached)) return normalizeDashboardTheme(cached);
+  } catch (error) {
+    /* ignore */
+  }
+  return "stargaze";
+}
+
+function applyDashboardTheme(theme, persist = false) {
+  const next = normalizeDashboardTheme(theme);
+  const seq = ++dashboardThemeSeq;
+  const canvases = Array.from(document.querySelectorAll("[data-bg-canvas]"));
+  if (!canvases.length) {
+    const fallback = $("settings-overview-canvas") || $("settings-hero-shell");
+    if (fallback) canvases.push(fallback);
+  }
+  const isCustom = next.startsWith("custom:");
+
+  const applyProp = (urlVal) => {
+    canvases.forEach((node) => {
+      if (!node || !node.isConnected) return;
+      if (urlVal) {
+        node.dataset.bgTheme = "custom";
+        node.style.setProperty("--hero-custom-bg", `url("${urlVal}")`);
+      } else if (isCustom) {
+        node.dataset.bgTheme = "custom";
+        node.style.removeProperty("--hero-custom-bg");
+      } else {
+        node.dataset.bgTheme = next;
+        node.style.removeProperty("--hero-custom-bg");
+      }
+    });
+  };
+
+  if (canvases.length) {
+    if (isCustom) {
+      const fname = next.slice(7);
+      const cachedUrl = dashboardBgCache.get(fname);
+      if (cachedUrl) {
+        applyProp(cachedUrl);
+      } else {
+        applyProp("");
+        apiGet("ui-backgrounds/file", { name: fname })
+          .then((res) => {
+            if (seq !== dashboardThemeSeq) return;
+            if (res && res.ok && res.data_url) {
+              dashboardBgCache.set(fname, res.data_url);
+              applyProp(res.data_url);
+            } else {
+              applyDashboardTheme("stargaze", persist);
+            }
+          })
+          .catch(() => {
+            if (seq !== dashboardThemeSeq) return;
+            applyDashboardTheme("stargaze", false);
+          });
+      }
+    } else {
+      applyProp("");
+    }
+  }
+
+  const switcher = $("settings-bg-switcher");
+  if (switcher) {
+    Array.from(switcher.querySelectorAll("button[data-bg]")).forEach((btn) => {
+      btn.classList.toggle("on", !isCustom && btn.dataset.bg === next);
+    });
+  }
+  const galleryBtn = $("settings-bg-gallery-open");
+  if (galleryBtn) {
+    galleryBtn.classList.toggle("on", isCustom);
+  }
+
+  try {
+    window.localStorage.setItem(DASHBOARD_THEME_KEY, next);
+  } catch (error) {
+    /* ignore */
+  }
+
+  if (persist) {
+    if (!ui.config) ui.config = {};
+    if (!ui.config.world) ui.config.world = {};
+    if (ui.config.world.ui_dashboard_theme !== next) {
+      ui.config.world.ui_dashboard_theme = next;
+      const rawJson = document.querySelector("#world-json-editor textarea");
+      if (rawJson) rawJson.value = JSON.stringify(ui.config.world, null, 2);
+      markDirty("world");
+      if (ui.settingsMode !== "advanced") renderSettingsHub();
+    }
+  }
+}
+
+function openDashboardBgGalleryModal() {
+  openCustomDialog({
+    title: "看板背景图库",
+    hint: "支持在系统内置背景与自定义上传图片之间一键切换，选中后请点击右上角「保存」写入配置。",
+    confirmText: "完成",
+    hideCancel: true,
+    onSubmit: () => true,
+    build: (body) => {
+      const wrap = el("div", "bg-gallery-modal");
+
+      // 顶部上传区：支持点击选择与文件拖拽
+      const uploadZone = el("div", "bg-upload-zone");
+      const fileInput = document.createElement("input");
+      fileInput.type = "file";
+      fileInput.accept = "image/png,image/jpeg,image/webp,image/gif";
+      fileInput.className = "hidden";
+      const uploadBtn = el("button", "primary small", "📤 上传自定义背景图片");
+      uploadBtn.type = "button";
+      const uploadHint = el(
+        "span",
+        "muted",
+        "或直接将 PNG / JPG / WebP / GIF 拖入此处（单张不超过 12 MB）",
+      );
+      const statusText = el("div", "bg-upload-status muted", "");
+      uploadZone.appendChild(fileInput);
+      uploadZone.appendChild(uploadBtn);
+      uploadZone.appendChild(uploadHint);
+      uploadZone.appendChild(statusText);
+      wrap.appendChild(uploadZone);
+
+      const builtinHost = el("div", "bg-gallery-section");
+      const customHost = el("div", "bg-gallery-section");
+      wrap.appendChild(builtinHost);
+      wrap.appendChild(customHost);
+
+      let customItems = [];
+      let loadingCustom = true;
+
+      const renderGallery = () => {
+        const current = readDashboardTheme();
+
+        // 分区 1：系统内置背景
+        builtinHost.innerHTML = "";
+        builtinHost.appendChild(
+          fieldHead("系统内置背景", "内置主题随界面加载，无需额外存储空间。"),
+        );
+        const builtinGrid = el("div", "bg-gallery-grid");
+        BUILTIN_DASHBOARD_BACKDROPS.forEach((item) => {
+          const active = current === item.id;
+          const card = el("div", `bg-gallery-card${active ? " on" : ""}`);
+          const thumb = el("div", `bg-gallery-thumb is-${item.id}`);
+          if (active) thumb.appendChild(el("span", "bg-current-badge", "当前使用"));
+          card.appendChild(thumb);
+
+          const foot = el("div", "bg-gallery-meta");
+          const textWrap = el("div", "bg-gallery-text");
+          textWrap.appendChild(el("strong", "", item.name));
+          textWrap.appendChild(el("span", "muted", item.desc));
+          foot.appendChild(textWrap);
+          const pickBtn = el("button", `small${active ? " primary" : " ghost"}`, active ? "使用中" : "选用");
+          pickBtn.type = "button";
+          pickBtn.addEventListener("click", () => {
+            applyDashboardTheme(item.id, true);
+            renderGallery();
+          });
+          foot.appendChild(pickBtn);
+          card.appendChild(foot);
+          thumb.addEventListener("click", () => {
+            applyDashboardTheme(item.id, true);
+            renderGallery();
+          });
+          builtinGrid.appendChild(card);
+        });
+        builtinHost.appendChild(builtinGrid);
+
+        // 分区 2：用户上传背景
+        customHost.innerHTML = "";
+        customHost.appendChild(
+          fieldHead("我的上传背景", "保存在插件数据目录 ui_backgrounds/，升级插件不会丢失。"),
+        );
+        if (loadingCustom) {
+          customHost.appendChild(el("p", "muted", "正在读取已上传图片列表…"));
+          return;
+        }
+        if (!customItems.length) {
+          customHost.appendChild(
+            el("p", "muted", "暂未上传自定义背景图片，可通过上方按钮或拖拽本地图片添加。"),
+          );
+          return;
+        }
+        const customGrid = el("div", "bg-gallery-grid");
+        customItems.forEach((item) => {
+          const active = current === item.id;
+          const card = el("div", `bg-gallery-card${active ? " on" : ""}`);
+          const thumb = el("div", "bg-gallery-thumb is-custom");
+          if (item.thumb_url) {
+            thumb.style.backgroundImage = `url("${item.thumb_url}")`;
+          }
+          if (active) thumb.appendChild(el("span", "bg-current-badge", "当前使用"));
+
+          // 两段式内联删除（避免在已打开的 #dialog 中覆盖调用 confirmDialog）
+          const delBtn = el("button", "bg-delete-btn", "删除");
+          delBtn.type = "button";
+          let armed = false;
+          let armTimer = 0;
+          delBtn.addEventListener("click", async (event) => {
+            event.stopPropagation();
+            if (!armed) {
+              armed = true;
+              delBtn.textContent = "确认删除?";
+              delBtn.classList.add("armed");
+              armTimer = window.setTimeout(() => {
+                armed = false;
+                if (delBtn.isConnected) {
+                  delBtn.textContent = "删除";
+                  delBtn.classList.remove("armed");
+                }
+              }, 3000);
+              return;
+            }
+            window.clearTimeout(armTimer);
+            delBtn.disabled = true;
+            try {
+              await apiPost("ui-backgrounds/delete", { name: item.filename });
+              dashboardBgCache.delete(item.filename);
+              customItems = customItems.filter((row) => row.filename !== item.filename);
+              if (readDashboardTheme() === item.id) {
+                applyDashboardTheme("stargaze", true);
+              }
+              toast(`已删除背景图片「${item.name}」`);
+              renderGallery();
+            } catch (error) {
+              toast(`删除失败：${error && error.message ? error.message : error}`, "danger");
+              delBtn.disabled = false;
+            }
+          });
+          thumb.appendChild(delBtn);
+          thumb.addEventListener("click", () => {
+            applyDashboardTheme(item.id, true);
+            renderGallery();
+          });
+          card.appendChild(thumb);
+
+          const foot = el("div", "bg-gallery-meta");
+          const textWrap = el("div", "bg-gallery-text");
+          textWrap.appendChild(el("strong", "", item.name || item.filename));
+          const kb = Math.max(1, Math.round((Number(item.size_bytes) || 0) / 1024));
+          textWrap.appendChild(el("span", "muted", `${kb} KB`));
+          foot.appendChild(textWrap);
+          const pickBtn = el("button", `small${active ? " primary" : " ghost"}`, active ? "使用中" : "选用");
+          pickBtn.type = "button";
+          pickBtn.addEventListener("click", () => {
+            applyDashboardTheme(item.id, true);
+            renderGallery();
+          });
+          foot.appendChild(pickBtn);
+          card.appendChild(foot);
+          customGrid.appendChild(card);
+        });
+        customHost.appendChild(customGrid);
+      };
+
+      const refreshCustomList = async () => {
+        loadingCustom = true;
+        renderGallery();
+        try {
+          const res = await apiGet("ui-backgrounds");
+          customItems = Array.isArray(res && res.items) ? res.items : [];
+        } catch (error) {
+          customItems = [];
+          statusText.textContent = `读取自定义背景列表失败：${error && error.message ? error.message : error}`;
+        } finally {
+          loadingCustom = false;
+          renderGallery();
+        }
+      };
+
+      const handleUploadFile = (file) => {
+        if (!file) return;
+        if (file.size > 12 * 1024 * 1024) {
+          statusText.textContent = "图片体积超过 12 MB 上限，请压缩后再试。";
+          return;
+        }
+        uploadBtn.disabled = true;
+        statusText.textContent = `正在上传「${file.name}」…`;
+        const reader = new FileReader();
+        reader.onload = async () => {
+          try {
+            const res = await apiPost("ui-backgrounds/upload", {
+              data: String(reader.result || ""),
+              name: file.name,
+            });
+            const uploaded = res && res.item;
+            if (uploaded && uploaded.id) {
+              if (uploaded.data_url) {
+                dashboardBgCache.set(uploaded.filename, uploaded.data_url);
+              }
+              customItems = [
+                uploaded,
+                ...customItems.filter((row) => row.filename !== uploaded.filename),
+              ];
+              applyDashboardTheme(uploaded.id, true);
+              statusText.textContent = `已上传并应用「${uploaded.name}」`;
+              toast(`背景「${uploaded.name}」上传成功，记得点击右上角「保存」`);
+            }
+          } catch (error) {
+            statusText.textContent = `上传失败：${error && error.message ? error.message : error}`;
+          } finally {
+            uploadBtn.disabled = false;
+            fileInput.value = "";
+            renderGallery();
+          }
+        };
+        reader.onerror = () => {
+          uploadBtn.disabled = false;
+          statusText.textContent = "读取本地图片失败。";
+        };
+        reader.readAsDataURL(file);
+      };
+
+      uploadBtn.addEventListener("click", () => fileInput.click());
+      fileInput.addEventListener("change", () => {
+        if (fileInput.files && fileInput.files[0]) handleUploadFile(fileInput.files[0]);
+      });
+      uploadZone.addEventListener("dragover", (event) => {
+        event.preventDefault();
+        uploadZone.classList.add("drag-over");
+      });
+      uploadZone.addEventListener("dragleave", (event) => {
+        if (event.relatedTarget && uploadZone.contains(event.relatedTarget)) return;
+        uploadZone.classList.remove("drag-over");
+      });
+      uploadZone.addEventListener("drop", (event) => {
+        event.preventDefault();
+        uploadZone.classList.remove("drag-over");
+        const dropped = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+        if (dropped) handleUploadFile(dropped);
+      });
+
+      body.appendChild(wrap);
+      refreshCustomList();
+    },
+  });
+}
+
+function bindSettingsRedesignControls() {
+  if (settingsRedesignControlsBound) return;
+  settingsRedesignControlsBound = true;
+
+  if ($("settings-show-advanced")) {
+    $("settings-show-advanced").addEventListener("click", () => setSettingsMode("advanced"));
+  }
+  if ($("settings-back-overview")) {
+    $("settings-back-overview").addEventListener("click", () => setSettingsMode("common"));
+  }
+  const switcher = $("settings-bg-switcher");
+  if (switcher) {
+    switcher.addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-bg]");
+      if (!btn) return;
+      applyDashboardTheme(btn.dataset.bg || "stargaze", true);
+    });
+  }
+  if ($("settings-bg-gallery-open")) {
+    $("settings-bg-gallery-open").addEventListener("click", () => openDashboardBgGalleryModal());
+  }
+}
+
 function renderSettingsMode() {
+  bindSettingsRedesignControls();
   const advanced = ui.settingsMode === "advanced";
-  const hub = $("settings-hub");
-  const form = $("settings-form");
-  const passwordCard = $("settings-password-card");
-  const bar = document.querySelector("#tab-settings .settings-bar");
+  const overview = $("settings-overview-canvas");
+  const detailShell = $("settings-detail-shell");
+  const showCommonBtn = $("settings-show-common");
+  const showAdvBtn = $("settings-show-advanced");
   const hits = $("settings-search-hits");
-  if (hub) hub.classList.toggle("hidden", advanced);
-  if (bar) bar.classList.toggle("hidden", !advanced);
-  if (form) form.classList.toggle("hidden", !advanced);
-  if (passwordCard) passwordCard.classList.toggle("hidden", !advanced);
-  if (hits && !advanced) hits.classList.add("hidden");
+
+  if (showCommonBtn) showCommonBtn.classList.toggle("on", !advanced);
+  if (showAdvBtn) showAdvBtn.classList.toggle("on", advanced);
+  if (overview) overview.classList.toggle("hidden", advanced);
+  if (detailShell) detailShell.classList.toggle("hidden", !advanced);
+  if (hits && !advanced && (!$("settings-search") || !$("settings-search").value.trim())) {
+    hits.classList.add("hidden");
+  }
+
+  applyDashboardTheme(readDashboardTheme(), false);
   if (advanced) {
     applySettingsTabs();
   } else {
@@ -148,7 +550,7 @@ function renderSettingsMode() {
   }
 }
 
-/** 点常用卡片的「编辑」：切到全部设置并落到对应分类。 */
+/** 点击概览分类卡：进入详细配置并定位到对应分类。 */
 function openSettingsTab(tab) {
   ui.settingsTab = tab || SETTINGS_TABS[0].key;
   setSettingsMode("advanced");
@@ -158,110 +560,577 @@ function openSettingsTab(tab) {
   }
 }
 
+/** 点击功能开关磁贴：切到详细配置、展开对应小节并高亮定位。 */
+function openSettingsSection(tab, sectionKey) {
+  ui.settingsTab = tab || settingsTabOf(sectionKey);
+  setSettingsMode("advanced");
+  const form = $("settings-form");
+  if (!form) return;
+  const target = Array.from(form.children).find(
+    (section) =>
+      section.classList.contains("card-section") &&
+      (String(section.dataset.sectionKey || "") === String(sectionKey || "") ||
+        String(section.dataset.sectionTitle || "") === String(sectionKey || "")),
+  );
+  if (!target) return;
+  target.classList.add("is-open");
+  const headBtn = target.querySelector(".section-acc-head");
+  if (headBtn) headBtn.setAttribute("aria-expanded", "true");
+  let node = target;
+  while (node && node !== form) {
+    if (node.tagName === "DETAILS") node.open = true;
+    node = node.parentElement;
+  }
+  if (target.scrollIntoView) {
+    target.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+  target.classList.add("settings-hit-target");
+  window.setTimeout(() => target.classList.remove("settings-hit-target"), 2000);
+}
+
+/** 看板「性格与互动」快捷调节卡片（预设档位 + 核心 5 维发光滑块）。 */
+function buildDashHandfeelCard(world) {
+  const presets = typeof KNOB_PRESETS !== "undefined" ? KNOB_PRESETS : [];
+  const knobs = typeof KNOBS !== "undefined" ? KNOBS : [];
+  const coreIds =
+    typeof KNOB_CORE_IDS !== "undefined"
+      ? KNOB_CORE_IDS
+      : ["chat_freq", "group_lively", "clingy", "verbosity", "life_rich"];
+
+  const card = el("div", "card dash-card dash-handfeel-card");
+  const head = el("div", "dash-card-head");
+  head.appendChild(el("h3", "", "性格与互动"));
+  const summaryBadge = el("span", "badge dash-handfeel-badge");
+  const updateSummaryUi = () => {
+    const matchedPreset = presets.find(
+      (preset) => typeof knobPresetMatches === "function" && knobPresetMatches(world, preset),
+    );
+    summaryBadge.textContent = matchedPreset ? matchedPreset.label : "自定义";
+    summaryBadge.className = `badge${matchedPreset ? " on" : ""} dash-handfeel-badge`;
+    const fullText =
+      typeof handfeelSummary === "function"
+        ? handfeelSummary(world).replace(/^当前：/, "")
+        : "标准均衡";
+    const heroSub = document.querySelector("#settings-hero-meta .settings-hero-sub");
+    if (heroSub) heroSub.textContent = `性格与交互基调：${fullText}`;
+  };
+  head.appendChild(summaryBadge);
+  card.appendChild(head);
+
+  const presetRow = el("div", "dash-preset-strip");
+  const presetButtons = [];
+  const syncPresetsUi = () => {
+    presetButtons.forEach(({ preset, btn }) => {
+      const matched = typeof knobPresetMatches === "function" && knobPresetMatches(world, preset);
+      btn.classList.toggle("on", Boolean(matched));
+    });
+  };
+
+  const sliderRows = [];
+  const syncSlidersUi = () => {
+    sliderRows.forEach(({ knob, range, valEl }) => {
+      const lvl = typeof knobLevel === "function" ? knobLevel(world, knob) : 3;
+      range.value = String(lvl);
+      range.style.setProperty("--pct", `${((lvl - 1) / 4) * 100}%`);
+      valEl.textContent =
+        typeof knobLevelName === "function" ? knobLevelName(knob, lvl) : `${lvl}/5`;
+    });
+  };
+
+  presets.forEach((preset) => {
+    const btn = el("button", "filter-pill dash-preset-btn", preset.label);
+    btn.type = "button";
+    btn.title = preset.desc || "";
+    btn.addEventListener("click", () => {
+      if (typeof applyKnobPreset === "function") {
+        applyKnobPreset(world, preset);
+      }
+      syncSlidersUi();
+      syncPresetsUi();
+      updateSummaryUi();
+      const rawJson = document.querySelector("#world-json-editor textarea");
+      if (rawJson) rawJson.value = JSON.stringify(world, null, 2);
+      toast(`已应用「${preset.label}」预设`);
+    });
+    presetButtons.push({ preset, btn });
+    presetRow.appendChild(btn);
+  });
+  card.appendChild(presetRow);
+
+  const sliderList = el("div", "dash-knob-list");
+  coreIds.forEach((id) => {
+    const knob = knobs.find((item) => item.id === id);
+    if (!knob) return;
+    const row = el("div", "dash-knob-row");
+    const rowHead = el("div", "dash-knob-head");
+    const labelWrap = el("span", "dash-knob-label", knob.label || id);
+    if (knob.hint) labelWrap.title = knob.hint;
+    const lvl = typeof knobLevel === "function" ? knobLevel(world, knob) : 3;
+    const valEl = el(
+      "span",
+      "dash-knob-val",
+      typeof knobLevelName === "function" ? knobLevelName(knob, lvl) : `${lvl}/5`,
+    );
+    rowHead.appendChild(labelWrap);
+    rowHead.appendChild(valEl);
+
+    const range = document.createElement("input");
+    range.type = "range";
+    range.min = "1";
+    range.max = "5";
+    range.step = "1";
+    range.className = "dash-knob-range";
+    range.value = String(lvl);
+    range.style.setProperty("--pct", `${((lvl - 1) / 4) * 100}%`);
+    range.setAttribute("aria-label", knob.label || id);
+    range.addEventListener("input", () => {
+      const nextLvl = Math.min(5, Math.max(1, Number(range.value) || 3));
+      world.ui_knobs = world.ui_knobs || {};
+      world.ui_knobs[knob.id] = nextLvl;
+      if (typeof applyKnobLevel === "function") {
+        applyKnobLevel(world, knob, nextLvl);
+      }
+      markDirty("world");
+      range.style.setProperty("--pct", `${((nextLvl - 1) / 4) * 100}%`);
+      valEl.textContent =
+        typeof knobLevelName === "function" ? knobLevelName(knob, nextLvl) : `${nextLvl}/5`;
+      syncPresetsUi();
+      updateSummaryUi();
+      const rawJson = document.querySelector("#world-json-editor textarea");
+      if (rawJson) rawJson.value = JSON.stringify(world, null, 2);
+    });
+
+    row.appendChild(rowHead);
+    row.appendChild(range);
+    sliderRows.push({ knob, range, valEl });
+    sliderList.appendChild(row);
+  });
+  card.appendChild(sliderList);
+
+  const foot = el("div", "dash-card-foot");
+  foot.appendChild(el("span", "muted", "即时生效，点击右上角「保存」写入配置"));
+  const moreBtn = el("button", "ghost small", "调整全部 9 项 →");
+  moreBtn.type = "button";
+  moreBtn.addEventListener("click", () => {
+    if (typeof openHandfeel === "function") openHandfeel();
+  });
+  foot.appendChild(moreBtn);
+  card.appendChild(foot);
+
+  syncPresetsUi();
+  updateSummaryUi();
+  return card;
+}
+
+function settingsSectionStatusLabel(titleOrKey, world) {
+  const w = world || (ui.config && ui.config.world) || {};
+  const key = String(titleOrKey || "");
+  if (key === "persona") {
+    const pMode = { astrbot: "跟随 AstrBot", plugin: "独立人设", append: "双份叠加" }[
+      (w.persona || {}).mode || "astrbot"
+    ];
+    return { text: `${w.bot_name || "未命名"} · ${pMode || "跟随"}`, tone: "info" };
+  }
+  if (key === "她的本事（能力值）") {
+    return w.abilities && w.abilities.enabled !== false
+      ? { text: "已启用", tone: "on" }
+      : { text: "已关闭", tone: "off" };
+  }
+  if (key === "睡眠与打断") {
+    const night = w.night || {};
+    return {
+      text: `${String(night.start_hour ?? 23).padStart(2, "0")}:00–${String(night.end_hour ?? 7).padStart(2, "0")}:00`,
+      tone: "info",
+    };
+  }
+  if (key === "群名片同步") {
+    return w.nickname_sync && w.nickname_sync.enabled === true
+      ? { text: "已启用", tone: "on" }
+      : { text: "已关闭", tone: "off" };
+  }
+  if (key === "表达变奏") {
+    return w.variation && w.variation.enabled === true
+      ? { text: "已启用", tone: "on" }
+      : { text: "已关闭", tone: "off" };
+  }
+  if (key === "拐话头") {
+    return w.topic_steer && w.topic_steer.enabled === true
+      ? { text: "已启用", tone: "on" }
+      : { text: "已关闭", tone: "off" };
+  }
+  if (key === "boredom_online" || key === "无聊了会自己找点事做") {
+    return w.boredom_online && w.boredom_online.enabled !== false
+      ? { text: "已启用", tone: "on" }
+      : { text: "已关闭", tone: "off" };
+  }
+  if (key === "Agent（自主能力）") {
+    return w.agent && w.agent.enabled
+      ? { text: "已启用", tone: "on" }
+      : { text: "已关闭", tone: "off" };
+  }
+  if (key === "联网搜索") {
+    const toolsCount = ((w.search && w.search.tool_names) || []).length;
+    const on = (!w.search || w.search.enabled !== false) && toolsCount > 0;
+    return on
+      ? { text: `已启用（${toolsCount} 工具）`, tone: "on" }
+      : { text: w.search && w.search.enabled === false ? "已关闭" : "待选工具", tone: "off" };
+  }
+  if (key === "天气") {
+    const city = String((w.weather && w.weather.city) || "").trim();
+    const on = (!w.weather || w.weather.enabled !== false) && Boolean(city);
+    return on
+      ? { text: city, tone: "on" }
+      : { text: !city ? "未填城市" : "已关闭", tone: "off" };
+  }
+  if (key === "表情包") {
+    return !w.meme || w.meme.enabled !== false
+      ? { text: "已启用", tone: "on" }
+      : { text: "已关闭", tone: "off" };
+  }
+  if (key === "记忆与知识" || key === "记忆") {
+    return !w.memory || w.memory.dialogue_summary !== false
+      ? { text: "自动总结开", tone: "on" }
+      : { text: "自动总结关", tone: "off" };
+  }
+  if (key === "用户画像") {
+    return !w.profile || w.profile.enabled !== false
+      ? { text: "已启用", tone: "on" }
+      : { text: "已关闭", tone: "off" };
+  }
+  if (key === "图片转述") {
+    return !w.media || w.media.reaction_enabled !== false
+      ? { text: "主动接话开", tone: "on" }
+      : { text: "主动接话关", tone: "off" };
+  }
+  if (key === "调试输出") {
+    const active = Object.keys(w.echo_modes || {}).length;
+    return active > 0
+      ? { text: `${active} 项已开（群可见）`, tone: "warn" }
+      : { text: "已关闭", tone: "off" };
+  }
+  if (key === "内容安全与隐私") {
+    const cnt = [
+      ...((w.content_safety || {}).blocked_words || []),
+      ...((w.content_safety || {}).message_blocklist || []),
+      ...((w.content_safety || {}).session_blocklist || []),
+    ].length;
+    return cnt > 0 ? { text: `${cnt} 条规则`, tone: "on" } : { text: "未配置", tone: "off" };
+  }
+  return null;
+}
+
+function sectionStatusBadge(key, world) {
+  const info = settingsSectionStatusLabel(key, world);
+  if (!info) return null;
+  return el("span", `section-status-pill tone-${info.tone || "info"}`, info.text);
+}
+
 function renderSettingsHub() {
   const box = $("settings-hub");
   if (!box) return;
   const world = ui.config.world || {};
   const gender = (GENDERS.find((item) => item.key === world.gender) || {}).label || "未设置";
   const personaMode =
-    { astrbot: "跟随 AstrBot", plugin: "用插件这份", append: "AstrBot + 插件" }[
+    { astrbot: "跟随 AstrBot", plugin: "独立人设", append: "AstrBot + 插件" }[
       (world.persona || {}).mode || "astrbot"
     ] || "跟随 AstrBot";
-  const model = (ui.config.providers || {}).llm || "跟随插件";
+  const model = (ui.config.providers || {}).llm || "跟随插件默认";
+  const helperModel = (ui.config.providers || {}).helper || "跟随插件默认";
   const safety = [
     ...((world.content_safety || {}).blocked_words || []),
     ...((world.content_safety || {}).message_blocklist || []),
     ...((world.content_safety || {}).session_blocklist || []),
   ].length;
-  const cards = [
+  const handfeelText =
+    typeof handfeelSummary === "function"
+      ? handfeelSummary(world).replace(/^当前：/, "")
+      : "标准均衡";
+
+  // 1. 更新 Hero 身份名片区（只更新动态文本容器，不动静态按钮组）
+  const heroMeta = $("settings-hero-meta");
+  if (heroMeta) {
+    heroMeta.innerHTML = "";
+    const eyebrow = el("div", "settings-hero-eyebrow");
+    eyebrow.appendChild(el("span", "hero-world-pill", `🌐 ${world.name || "小世界"}`));
+    eyebrow.appendChild(el("span", "hero-tz-pill", world.timezone || "Asia/Shanghai"));
+    if (ui.dirtyTabs && ui.dirtyTabs.size > 0) {
+      eyebrow.appendChild(el("span", "hero-dirty-pill", "● 有未保存的全局修改"));
+    }
+    heroMeta.appendChild(eyebrow);
+
+    const titleRow = el("div", "settings-hero-title-row");
+    titleRow.appendChild(
+      el("h2", "settings-hero-name", world.bot_name || `${pronoun()}（未命名角色）`),
+    );
+    titleRow.appendChild(el("span", "badge", gender));
+    titleRow.appendChild(el("span", "badge on", personaMode));
+    heroMeta.appendChild(titleRow);
+
+    heroMeta.appendChild(
+      el("p", "settings-hero-sub", `性格与交互基调：${handfeelText}`),
+    );
+  }
+
+  // 2. 构建核心可视化仪表区（性格互动手感 + 开关矩阵 + 预算健康）
+  box.innerHTML = "";
+  const bento = el("div", "settings-bento-grid");
+
+  // 卡 1：性格与互动（快捷预设 + 5 个常用发光滑块）
+  bento.appendChild(buildDashHandfeelCard(world));
+
+  // 卡 2：核心功能开关矩阵（10 项呼吸灯磁贴）
+  const capCard = el("div", "card dash-card dash-cap-card");
+  const searchTools = (world.search && world.search.tool_names) || [];
+  const echoActiveCount = Object.keys(world.echo_modes || {}).length;
+  const weatherCity = String((world.weather && world.weather.city) || "").trim();
+  const capItems = [
     {
-      title: "她是谁",
-      desc: "名字、性别、角色卡",
-      tab: "profile",
-      values: [
-        ["名字", world.bot_name || "未设置"],
-        ["性别", gender],
-        ["人设", personaMode],
-      ],
+      label: "Agent 自主能力",
+      on: Boolean(world.agent && world.agent.enabled),
+      sub: world.agent && world.agent.enabled ? "已开启" : "已关闭",
+      tab: "advanced",
+      section: "Agent（自主能力）",
     },
     {
-      title: "世界与生活",
-      desc: "世界名称、时区、初始状态",
+      label: "联网搜索",
+      on: (!world.search || world.search.enabled !== false) && searchTools.length > 0,
+      sub:
+        world.search && world.search.enabled === false
+          ? "已关闭"
+          : searchTools.length
+            ? `${searchTools.length} 个工具`
+            : "待选工具",
+      tab: "advanced",
+      section: "联网搜索",
+    },
+    {
+      label: "天气感知",
+      on: (!world.weather || world.weather.enabled !== false) && Boolean(weatherCity),
+      sub:
+        world.weather && world.weather.enabled === false
+          ? "已关闭"
+          : weatherCity || "未填城市",
       tab: "world",
-      values: [
-        ["世界", world.name || "小世界"],
-        ["时区", world.timezone || "Asia/Shanghai"],
-        ["初始状态", "默认"],
-      ],
+      section: "天气",
     },
     {
-      title: "说话与决策",
-      desc: "主动程度、群聊活跃度、自主能力",
+      label: "对话自动总结",
+      on: !world.memory || world.memory.dialogue_summary !== false,
+      sub: !world.memory || world.memory.dialogue_summary !== false ? "已开启" : "已关闭",
+      tab: "mind",
+      section: "记忆与知识",
+    },
+    {
+      label: "表情包系统",
+      on: !world.meme || world.meme.enabled !== false,
+      sub: !world.meme || world.meme.enabled !== false ? "已开启" : "已关闭",
+      tab: "world",
+      section: "表情包",
+    },
+    {
+      label: "用户画像",
+      on: !world.profile || world.profile.enabled !== false,
+      sub: !world.profile || world.profile.enabled !== false ? "已开启" : "已关闭",
+      tab: "mind",
+      section: "用户画像",
+    },
+    {
+      label: "看图主动接话",
+      on: !world.media || world.media.reaction_enabled !== false,
+      sub: !world.media || world.media.reaction_enabled !== false ? "已开启" : "已关闭",
+      tab: "mind",
+      section: "图片转述",
+    },
+    {
+      label: "群名片同步",
+      on: Boolean(world.nickname_sync && world.nickname_sync.enabled === true),
+      sub: world.nickname_sync && world.nickname_sync.enabled === true ? "已开启" : "已关闭",
+      tab: "state",
+      section: "群名片同步",
+    },
+    {
+      label: "表达变奏",
+      on: Boolean(world.variation && world.variation.enabled === true),
+      sub: world.variation && world.variation.enabled === true ? "已开启" : "已关闭",
       tab: "talk",
-      values: [
-        ["性格", handfeelSummary(world).replace(/^当前：/, "")],
-        ["自主能力", world.agent && world.agent.enabled ? "开启" : "关闭"],
-        ["表达变奏", world.variation && world.variation.enabled === false ? "关闭" : "开启"],
-      ],
+      section: "表达变奏",
     },
     {
-      title: "运行与模型",
-      desc: "主模型、辅助模型、工具",
-      tab: "talk",
-      values: [
-        ["主模型", String(model)],
-        ["辅助模型", String((ui.config.providers || {}).helper || "跟随插件")],
-        ["可用工具", `${(ui.tools || []).length} 个`],
-      ],
-    },
-    {
-      title: "安全与调试",
-      desc: "访问密码、内容安全、调试",
+      label: "调试输出",
+      on: echoActiveCount > 0,
+      warn: echoActiveCount > 0,
+      sub: echoActiveCount > 0 ? `已开 ${echoActiveCount} 项（群可见）` : "已关闭",
       tab: "debug",
-      values: [
-        ["访问密码", ui.passwordRequired ? "独立密码" : "跟随 AstrBot"],
-        ["内容安全", safety ? `${safety} 条规则` : "未配置"],
-        ["调试输出", "在全部设置里"],
-      ],
+      section: "调试输出",
     },
   ];
+  const enabledCaps = capItems.filter((item) => item.on && !item.warn).length;
+  const capHead = el("div", "dash-card-head");
+  capHead.appendChild(el("h3", "", "核心功能开关矩阵"));
+  capHead.appendChild(el("span", "badge on", `${enabledCaps} / 9 项已启用`));
+  capCard.appendChild(capHead);
 
-  box.innerHTML = "";
-  const head = el("div", "settings-hub-head");
-  const copy = el("div");
-  copy.appendChild(el("h2", "", "常用设置"));
-  copy.appendChild(
-    el("p", "muted", "只显示最常改的 5 组；完整参数在「全部设置」里，随时可以切回去。"),
-  );
-  head.appendChild(copy);
-  const all = el("button", "ghost", "全部设置");
-  all.type = "button";
-  all.addEventListener("click", () => setSettingsMode("advanced"));
-  head.appendChild(all);
-  box.appendChild(head);
-
-  const grid = el("div", "settings-hub-grid");
-  cards.forEach((item) => {
-    const card = el("div", "card settings-hub-card");
-    const cardHead = el("div", "settings-hub-card-head");
-    cardHead.appendChild(el("h3", "", item.title));
-    cardHead.appendChild(el("span", "muted", item.desc));
-    card.appendChild(cardHead);
-    const values = el("div", "settings-hub-values");
-    item.values.forEach(([key, value]) => {
-      values.appendChild(el("span", "", key));
-      values.appendChild(el("span", "", value));
-    });
-    card.appendChild(values);
-    const foot = el("div", "settings-hub-card-foot");
-    const edit = el("button", "ghost small", "编辑");
-    edit.type = "button";
-    edit.addEventListener("click", () => openSettingsTab(item.tab));
-    foot.appendChild(edit);
-    card.appendChild(foot);
-    grid.appendChild(card);
+  const capGrid = el("div", "cap-matrix");
+  capItems.forEach((item) => {
+    const tile = el(
+      "button",
+      `cap-tile${item.warn ? " is-warn" : item.on ? " is-on" : ""}`,
+    );
+    tile.type = "button";
+    tile.title = `点击直达「${item.label}」配置`;
+    const top = el("div", "cap-tile-top");
+    top.appendChild(
+      el("span", `cap-dot ${item.warn ? "warn" : item.on ? "on" : "off"}`, ""),
+    );
+    top.appendChild(el("span", "cap-tile-name", item.label));
+    tile.appendChild(top);
+    tile.appendChild(el("span", "cap-tile-sub", item.sub));
+    tile.addEventListener("click", () => openSettingsSection(item.tab, item.section));
+    capGrid.appendChild(tile);
   });
-  box.appendChild(grid);
+  capCard.appendChild(capGrid);
+  bento.appendChild(capCard);
+
+  // 卡 3：运行预算与系统健康
+  const budgetCard = el("div", "card dash-card dash-budget-card");
+  const budgetHead = el("div", "dash-card-head");
+  budgetHead.appendChild(el("h3", "", "运行预算与系统健康"));
+  budgetHead.appendChild(
+    el("span", "badge", `${(ui.tools || []).length} 个可用工具`),
+  );
+  budgetCard.appendChild(budgetHead);
+
+  const limits = world.limits || {};
+  const ctx = world.context || {};
+  const mem = world.memory || {};
+  const autoCap = num(limits.max_autonomous_per_hour, 12);
+  const replyCap = num(limits.max_replies_per_hour, 200);
+  const chatMax = num(ctx.chat_history_max, 200);
+  const chatLines = num(ctx.chat_lines, 30);
+  const memLimit = positiveNum(mem.memory_limit, 1000);
+  const dreamOn = !world.dream || world.dream.enabled !== false;
+
+  const meters = el("div", "budget-list");
+  const addMeter = (label, valueText, pct) => {
+    const row = el("div", "budget-meter-row");
+    const rowTop = el("div", "budget-meter-top");
+    rowTop.appendChild(el("span", "", label));
+    rowTop.appendChild(el("strong", "", valueText));
+    row.appendChild(rowTop);
+    const track = el("div", "budget-meter-track");
+    const fill = el("div", "budget-meter-fill");
+    fill.style.width = `${Math.max(8, Math.min(100, pct))}%`;
+    track.appendChild(fill);
+    row.appendChild(track);
+    meters.appendChild(row);
+  };
+  addMeter("主动 / 被动上限", `${autoCap} / ${replyCap} 次·时`, Math.min(100, (replyCap / 200) * 100));
+  addMeter("上下文注入 / 留档", `${chatLines} / ${chatMax} 条`, Math.min(100, (chatLines / Math.max(1, chatMax)) * 100));
+  addMeter("长期记忆容量", `${memLimit} 条 · 梦境${dreamOn ? "开" : "关"}`, Math.min(100, (memLimit / 2000) * 100));
+  budgetCard.appendChild(meters);
+
+  const healthMeta = el("div", "budget-health-meta");
+  [
+    ["主 / 辅模型", `${model} / ${helperModel}`],
+    ["内容安全", safety ? `${safety} 条屏蔽规则` : "未配置拦截词", safety === 0],
+    ["后台鉴权", ui.passwordRequired ? "独立访问密码" : "复用 AstrBot 鉴权"],
+  ].forEach(([k, v, warn]) => {
+    const item = el("div", "budget-health-item");
+    item.appendChild(el("span", "muted", k));
+    item.appendChild(el("span", warn ? "tone-warn-text" : "", v));
+    healthMeta.appendChild(item);
+  });
+  budgetCard.appendChild(healthMeta);
+
+  const budgetFoot = el("div", "dash-card-foot");
+  const jumpTalk = el("button", "ghost small", "调整频率与预算 →");
+  jumpTalk.type = "button";
+  jumpTalk.addEventListener("click", () => openSettingsSection("talk", "说话频率与预算"));
+  const jumpSafety = el("button", "ghost small", "安全与密码 →");
+  jumpSafety.type = "button";
+  jumpSafety.addEventListener("click", () => openSettingsTab("debug"));
+  budgetFoot.appendChild(jumpTalk);
+  budgetFoot.appendChild(jumpSafety);
+  budgetCard.appendChild(budgetFoot);
+  bento.appendChild(budgetCard);
+
+  box.appendChild(bento);
+
+  // 3. 8 大配置域导航卡
+  const catHead = el("div", "dash-cat-head");
+  catHead.appendChild(el("h2", "", "配置分类导航"));
+  catHead.appendChild(
+    el("p", "muted", "按模块进入「详细配置」，每类下均支持折叠收拢与单节直达。"),
+  );
+  box.appendChild(catHead);
+
+  const tabSummaries = {
+    profile: [
+      ["称呼", world.bot_name || "未设置"],
+      ["人设来源", personaMode],
+    ],
+    state: [
+      ["睡眠打断", world.sleep && world.sleep.interrupt_enabled !== false ? "允许叫醒" : "熟睡免打扰"],
+      ["群名片同步", world.nickname_sync && world.nickname_sync.enabled ? "已开启" : "已关闭"],
+    ],
+    talk: [
+      ["自主行动", `${autoCap} 次/小时`],
+      ["话题转向", world.topic_steer && world.topic_steer.enabled ? "已开启" : "已关闭"],
+    ],
+    world: [
+      ["夜晚时段", `${String((world.night || {}).start_hour ?? 23).padStart(2, "0")}:00–${String((world.night || {}).end_hour ?? 7).padStart(2, "0")}:00`],
+      ["天气城市", weatherCity || "未设置"],
+    ],
+    mind: [
+      ["记忆上限", `${memLimit} 条`],
+      ["用户画像", !world.profile || world.profile.enabled !== false ? "已开启" : "已关闭"],
+    ],
+    advanced: [
+      ["Agent", world.agent && world.agent.enabled ? "已开启" : "已关闭"],
+      ["搜索工具", searchTools.length ? `${searchTools.length} 个` : "未配置"],
+    ],
+    extensions: [
+      ["扩展配置", "动态加载已装扩展"],
+      ["数据隔离", "独立保存不污染 world"],
+    ],
+    debug: [
+      ["调试输出", echoActiveCount ? `${echoActiveCount} 项开启` : "全部关闭"],
+      ["内容安全", safety ? `${safety} 条规则` : "未配置"],
+    ],
+  };
+
+  const catGrid = el("div", "dash-categories-grid");
+  SETTINGS_TABS.forEach((tab) => {
+    const card = el("div", "card dash-cat-card");
+    const headRow = el("div", "dash-cat-top");
+    const titleWrap = el("div", "dash-cat-title");
+    titleWrap.appendChild(el("span", "dash-cat-icon", tab.icon || "▸"));
+    titleWrap.appendChild(el("h3", "", tab.label));
+    if (ui.dirtyTabs && ui.dirtyTabs.has(tab.key)) {
+      titleWrap.appendChild(el("i", "dirty-dot", ""));
+    }
+    headRow.appendChild(titleWrap);
+    headRow.appendChild(el("span", "badge", `${tab.sections.length} 节`));
+    card.appendChild(headRow);
+
+    card.appendChild(el("p", "muted dash-cat-hint", tab.hint));
+
+    const kv = el("div", "dash-cat-values");
+    (tabSummaries[tab.key] || []).forEach(([k, v]) => {
+      kv.appendChild(el("span", "", k));
+      kv.appendChild(el("span", "", v));
+    });
+    card.appendChild(kv);
+
+    const foot = el("div", "dash-cat-foot");
+    const btn = el("button", "ghost small", "进入编辑 →");
+    btn.type = "button";
+    btn.addEventListener("click", () => openSettingsTab(tab.key));
+    foot.appendChild(btn);
+    card.appendChild(foot);
+    catGrid.appendChild(card);
+  });
+  box.appendChild(catGrid);
 }
 
 function renderSettingsTabs() {
@@ -273,9 +1142,10 @@ function renderSettingsTabs() {
     const button = el("button", `settings-tab${tab.key === current ? " active" : ""}`);
     button.type = "button";
     button.title = tab.hint;
-    const label = tab.key === "profile" ? `${pronoun()}是谁` : tab.label;
-    button.appendChild(el("span", "", label));
-    if (ui.dirtyTabs.has(tab.key)) {
+    const iconEl = el("span", "settings-tab-icon", tab.icon || "•");
+    button.appendChild(iconEl);
+    button.appendChild(el("span", "settings-tab-label", tab.label));
+    if (ui.dirtyTabs && ui.dirtyTabs.has(tab.key)) {
       button.appendChild(el("i", "dirty-dot", ""));
     }
     button.addEventListener("click", () => {
@@ -286,15 +1156,74 @@ function renderSettingsTabs() {
   });
 }
 
-/** 按当前选中的标签显示/隐藏小节（分类只影响显示，world JSON 一点不动）。 */
+/** 按当前选中分类展示所属折叠卡片，渲染右侧锚点头与「全部展开/收起」。 */
 function applySettingsTabs() {
   const form = $("settings-form");
   if (!form) return;
   const current = ui.settingsTab || SETTINGS_TABS[0].key;
+  const tabMeta = SETTINGS_TABS.find((t) => t.key === current) || SETTINGS_TABS[0];
+  const visibleSections = [];
+
   Array.from(form.children).forEach((section) => {
     if (!section.classList.contains("card-section")) return;
-    section.classList.toggle("hidden", settingsTabOf(section) !== current);
+    const match = settingsTabOf(section) === current;
+    section.classList.toggle("hidden", !match);
+    if (match) visibleSections.push(section);
   });
+
+  // 每个分类首次进入时默认展开前 2 个核心小节，保持可扫描性
+  if (visibleSections.length && !visibleSections.some((sec) => sec.dataset.accTouched === "1")) {
+    visibleSections.forEach((sec, idx) => {
+      const open = idx < 2 || visibleSections.length <= 2;
+      sec.classList.toggle("is-open", open);
+      const head = sec.querySelector(".section-acc-head");
+      if (head) head.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+  }
+
+  // 右侧工作区头部：分类名称 + 说明 + 小节锚点胶囊 + 一键全部展开/收起
+  const detailHead = $("settings-detail-head");
+  if (detailHead) {
+    detailHead.innerHTML = "";
+    const topRow = el("div", "settings-detail-head-top");
+    const info = el("div", "settings-detail-title");
+    info.appendChild(el("h2", "", `${tabMeta.icon || ""} ${tabMeta.label}`.trim()));
+    info.appendChild(el("p", "muted", tabMeta.hint));
+    topRow.appendChild(info);
+
+    if (visibleSections.length > 1) {
+      const toggleAll = el("button", "ghost small", "");
+      toggleAll.type = "button";
+      const allOpen = visibleSections.every((s) => s.classList.contains("is-open"));
+      toggleAll.textContent = allOpen ? "全部收起" : "全部展开";
+      toggleAll.addEventListener("click", () => {
+        const nextOpen = !visibleSections.every((s) => s.classList.contains("is-open"));
+        visibleSections.forEach((sec) => {
+          sec.dataset.accTouched = "1";
+          sec.classList.toggle("is-open", nextOpen);
+          const h = sec.querySelector(".section-acc-head");
+          if (h) h.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+        });
+        toggleAll.textContent = nextOpen ? "全部收起" : "全部展开";
+      });
+      topRow.appendChild(toggleAll);
+    }
+    detailHead.appendChild(topRow);
+
+    if (visibleSections.length > 1) {
+      const pills = el("div", "settings-section-pills");
+      visibleSections.forEach((sec) => {
+        const title = String(sec.dataset.sectionTitle || sec.dataset.sectionKey || "");
+        const key = String(sec.dataset.sectionKey || title);
+        const pill = el("button", "filter-pill", title);
+        pill.type = "button";
+        pill.addEventListener("click", () => openSettingsSection(current, key));
+        pills.appendChild(pill);
+      });
+      detailHead.appendChild(pills);
+    }
+  }
+
   const passwordCard = $("settings-password-card");
   if (passwordCard) {
     passwordCard.classList.toggle(
@@ -304,8 +1233,6 @@ function applySettingsTabs() {
   }
   const rawEditor = $("world-json-editor");
   if (rawEditor) rawEditor.classList.toggle("hidden", current !== "debug");
-  // 「扩展」第一次被点开时才去拉数据（进页面不拉、也不轮询）：装了什么扩展
-  // 跟 world.json 无关，没必要在别的分栏上付这次请求。
   if (current === "extensions") {
     const extensions = form.querySelector('[data-section-key="扩展"]');
     if (extensions && typeof extensions._loadExtensions === "function") {
@@ -315,7 +1242,7 @@ function applySettingsTabs() {
   renderSettingsTabs();
 }
 
-/** 设置搜索：按小节标题、字段名、字段说明找，点结果直接跳到对应标签。 */
+/** 设置搜索：按小节标题、字段名、字段说明检索，点击结果进入详细配置并展开定位。 */
 function searchSettings(keyword) {
   const box = $("settings-search-hits");
   if (!box) return;
@@ -330,6 +1257,7 @@ function searchSettings(keyword) {
   Array.from(form.children).forEach((section) => {
     if (!section.classList.contains("card-section")) return;
     const title = String(section.dataset.sectionTitle || "");
+    const key = String(section.dataset.sectionKey || title);
     const tab = settingsTabOf(section);
     const headMatch = title.toLowerCase().includes(word);
     const fields = Array.from(section.querySelectorAll(".field-head")).map((head) =>
@@ -341,7 +1269,6 @@ function searchSettings(keyword) {
     const fieldHit = fields.find((item) => item.toLowerCase().includes(word));
     const tipHit = tips.find((item) => item.toLowerCase().includes(word));
     if (!headMatch && !fieldHit && !tipHit) return;
-    // 命中的**具体字段**（没命中字段就是整节）：点结果要能落到它身上（P2-4）
     const fieldNode = fieldHit
       ? Array.from(section.querySelectorAll(".field-head")).find(
           (head) => String(head.textContent || "").trim() === fieldHit,
@@ -349,6 +1276,7 @@ function searchSettings(keyword) {
       : null;
     hits.push({
       tab,
+      key,
       title,
       label: headMatch ? title : fieldHit || title,
       tip: tipHit ? tipHit.slice(0, 80) + "…" : "",
@@ -359,7 +1287,7 @@ function searchSettings(keyword) {
   box.innerHTML = "";
   box.classList.remove("hidden");
   if (!hits.length) {
-    box.appendChild(el("span", "muted", "没找到这个设置项"));
+    box.appendChild(el("span", "muted", "未找到匹配的设置项"));
     return;
   }
   hits.slice(0, 12).forEach((hit) => {
@@ -370,13 +1298,18 @@ function searchSettings(keyword) {
     if (hit.tip) item.title = hit.tip;
     item.addEventListener("click", () => {
       ui.settingsTab = hit.tab;
-      applySettingsTabs();
+      setSettingsMode("advanced");
       const form = $("settings-form");
       const target = Array.from(form.children).find(
-        (section) => String(section.dataset.sectionTitle || "") === hit.title,
+        (section) => String(section.dataset.sectionKey || section.dataset.sectionTitle || "") === hit.key,
       );
+      if (target) {
+        target.dataset.accTouched = "1";
+        target.classList.add("is-open");
+        const headBtn = target.querySelector(".section-acc-head");
+        if (headBtn) headBtn.setAttribute("aria-expanded", "true");
+      }
       const focusNode = (hit.node && hit.node.isConnected ? hit.node : target) || target;
-      // 高级字段默认收在 <details> 里：**先把它和所有祖先展开**，否则"定位到了看不见"
       if (focusNode) {
         let node = focusNode;
         while (node && node !== form) {
@@ -386,7 +1319,6 @@ function searchSettings(keyword) {
         if (focusNode.scrollIntoView) {
           focusNode.scrollIntoView({ block: "center", behavior: "smooth" });
         }
-        // 高亮两秒：列表里点完立刻能看出落点
         focusNode.classList.add("settings-hit-target");
         window.setTimeout(() => focusNode.classList.remove("settings-hit-target"), 2000);
         const focusable = focusNode.querySelector("input, select, textarea, button");
@@ -399,17 +1331,45 @@ function searchSettings(keyword) {
 }
 
 function settingsSection(title, note, tipText, key = "") {
-  const section = el("div", "card-section");
-  section.dataset.sectionKey = key || title;
+  const section = el("div", "card-section is-collapsible is-open");
+  const sectionKey = key || title;
+  section.dataset.sectionKey = sectionKey;
   section.dataset.sectionTitle = title;
-  const heading = el("h3");
-  heading.appendChild(el("span", "", title));
+
+  const headBtn = document.createElement("button");
+  headBtn.type = "button";
+  headBtn.className = "section-acc-head";
+  headBtn.setAttribute("aria-expanded", "true");
+
+  const left = el("div", "section-acc-title");
+  left.appendChild(el("h3", "", title));
   const tip = tipBox(tipText);
-  if (tip) heading.appendChild(tip);
-  section.appendChild(heading);
-  if (note) section.appendChild(el("p", "section-note", note));
+  if (tip) {
+    tip.addEventListener("click", (event) => event.stopPropagation());
+    left.appendChild(tip);
+  }
+  headBtn.appendChild(left);
+
+  const right = el("div", "section-acc-right");
+  const statusBadge = sectionStatusBadge(sectionKey, ui.config && ui.config.world);
+  if (statusBadge) right.appendChild(statusBadge);
+  right.appendChild(el("span", "section-acc-caret", "▾"));
+  headBtn.appendChild(right);
+
+  headBtn.addEventListener("click", () => {
+    section.dataset.accTouched = "1";
+    const open = !section.classList.contains("is-open");
+    section.classList.toggle("is-open", open);
+    headBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+
+  section.appendChild(headBtn);
+
+  const body = el("div", "section-acc-body");
+  if (note) body.appendChild(el("p", "section-note", note));
   const fields = el("div", "fields");
-  section.appendChild(fields);
+  body.appendChild(fields);
+  section.appendChild(body);
   section._fields = fields;
   return section;
 }
@@ -477,7 +1437,9 @@ function fieldLabelOf(node) {
 
 function collapseAdvancedFields(form) {
   Array.from(form.querySelectorAll(":scope > .card-section")).forEach((section) => {
-    const fields = section.querySelector(":scope > .fields");
+    const fields =
+      section.querySelector(".section-acc-body > .fields") ||
+      section.querySelector(":scope > .fields");
     if (!fields) return;
     const wanted = new Set(ADVANCED_LABELS[String(section.dataset.sectionTitle || "")] || []);
     const advanced = Array.from(fields.children).filter((node) => {
@@ -942,230 +1904,319 @@ function extensionsCard() {
 
 /* --- 知识卡（记忆与上下文） --- */
 
-const KNOWLEDGE_PAGE_SIZE = 50;
+/* --- 知识卡已迁移至「记忆库 → 知识卡」 --- */
 
-/** 知识卡列表（用户 m00001）：搜索、翻页、多选删除。删卡走 confirmDialog。 */
-function knowledgeCard() {
-  const section = settingsSection(
-    "知识卡",
-    "她查过、记下来的东西：一条一个主题，带摘要和关键词。用之前会先看置信度与新鲜度。",
-    "过期（expired）的卡不会再被翻出来用，但也不会自己消失；确认没用了就删掉。",
-  );
-  const state = { q: "", offset: 0, total: 0, items: [], selected: new Set(), loading: false };
+/* --- 表情包（方案 A：全局设置只留总开关与摘要，细项收归「素材 → 表情包规则」） --- */
 
-  const bar = el("div", "row-item knowledge-bar");
-  const search = document.createElement("input");
-  search.type = "search";
-  search.id = "knowledge-card-search";
-  search.className = "knowledge-search";
-  search.placeholder = "搜主题 / 摘要 / 关键词，回车";
-  search.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter") return;
-    event.preventDefault();
-    state.q = String(search.value || "").trim();
-    state.offset = 0;
-    load();
-  });
-  // `type="search"` 的 ✕ 清空不会触发 keydown：清空了就按空条件重拉一次，
-  // 否则列表还停在旧关键词的结果上，看起来像"清空没生效"。
-  search.addEventListener("input", () => {
-    if (String(search.value || "").trim()) return;
-    if (!state.q) return;
-    state.q = "";
-    state.offset = 0;
-    load();
-  });
-  bar.appendChild(search);
-  const countText = el("span", "section-note", "");
-  bar.appendChild(countText);
-  section._fields.appendChild(bar);
-
-  const list = el("div", "knowledge-list");
-  list.id = "knowledge-card-list";
-  section._fields.appendChild(list);
-
-  const actions = el("div", "row-item");
-  const prev = el("button", "small", "上一页");
-  prev.type = "button";
-  prev.disabled = true;
-  prev.addEventListener("click", () => {
-    if (state.offset <= 0) return;
-    state.offset = Math.max(0, state.offset - KNOWLEDGE_PAGE_SIZE);
-    load();
-  });
-  const next = el("button", "small", "下一页");
-  next.type = "button";
-  next.disabled = true;
-  next.addEventListener("click", () => {
-    if (state.offset + KNOWLEDGE_PAGE_SIZE >= state.total) return;
-    state.offset += KNOWLEDGE_PAGE_SIZE;
-    load();
-  });
-  const remove = el("button", "danger small", "删除选中");
-  remove.type = "button";
-  remove.id = "knowledge-card-delete";
-  remove.disabled = true;
-  remove.addEventListener("click", async () => {
-    const ids = Array.from(state.selected);
-    if (!ids.length) {
-      toast("先勾选要删的知识卡");
-      return;
-    }
-    const sure = await confirmDialog({
-      title: "删除知识卡",
-      message: `删掉这 ${ids.length} 张知识卡？删完她就想不起来了，也不能撤回。`,
-      confirmText: "删除",
-    });
-    if (!sure) return;
-    remove.disabled = true;
-    try {
-      const result = await apiPost("knowledge/cards/delete", { ids });
-      if (!result || result.ok === false) {
-        throw new Error((result && result.error) || "删除没返回 ok");
-      }
-      toast(`删掉了 ${num(result.deleted)} 张知识卡`);
-      state.selected.clear();
-      await load();
-    } catch (error) {
-      toast(`删除失败：${error && error.message ? error.message : error}`);
-    } finally {
-      remove.disabled = state.selected.size === 0;
-    }
-  });
-  actions.appendChild(remove);
-  actions.appendChild(prev);
-  actions.appendChild(next);
-  section._fields.appendChild(actions);
-
-  const renderRows = () => {
-    list.innerHTML = "";
-    prev.disabled = state.offset <= 0;
-    next.disabled = state.offset + KNOWLEDGE_PAGE_SIZE >= state.total;
-    remove.disabled = state.selected.size === 0;
-    countText.textContent = state.total
-      ? `共 ${state.total} 张，这一页 ${state.offset + 1}–`
-        + `${Math.min(state.total, state.offset + state.items.length)} 张`
-      : "";
-    if (!state.items.length) {
-      list.appendChild(el("p", "section-note knowledge-empty", "还没有知识卡。她查到的东西会先落在这里。"));
-      return;
-    }
-    state.items.forEach((item) => {
-      const row = el("div", "knowledge-row");
-      const pick = document.createElement("input");
-      pick.type = "checkbox";
-      pick.className = "knowledge-pick";
-      pick.checked = state.selected.has(item.id);
-      pick.addEventListener("change", () => {
-        if (pick.checked) state.selected.add(item.id);
-        else state.selected.delete(item.id);
-        remove.disabled = state.selected.size === 0;
-      });
-      row.appendChild(pick);
-      const main = el("div", "knowledge-main");
-      const head = el("div", "knowledge-head");
-      head.appendChild(el("span", "knowledge-subject", String(item.subject || "（没有主题）")));
-      head.appendChild(
-        el("span", "knowledge-conf", `置信度 ${Math.round(num(item.confidence) * 100)}%`),
-      );
-      const status = String(item.status || "active");
-      if (status !== "active") head.appendChild(el("span", "knowledge-tag", status));
-      main.appendChild(head);
-      const summary = String(item.summary || "").trim();
-      if (summary) main.appendChild(el("p", "knowledge-summary", summary));
-      const meta = [];
-      const keywords = Array.isArray(item.keywords) ? item.keywords.filter(Boolean) : [];
-      if (keywords.length) meta.push(`关键词：${keywords.join(" / ")}`);
-      const created = num(item.created_at);
-      if (created > 0) meta.push(`记于 ${new Date(created * 1000).toLocaleString()}`);
-      meta.push(`用过 ${num(item.use_count)} 次`);
-      main.appendChild(el("div", "knowledge-meta", meta.join(" · ")));
-      row.appendChild(main);
-      list.appendChild(row);
-    });
-  };
-
-  const load = async () => {
-    if (state.loading) return;
-    state.loading = true;
-    countText.textContent = "正在读…";
-    try {
-      const params = { limit: KNOWLEDGE_PAGE_SIZE, offset: state.offset };
-      if (state.q) params.q = state.q;
-      const data = await apiGet("knowledge/cards", params);
-      if (!data || data.ok === false) {
-        throw new Error((data && data.error) || "接口没返回 ok");
-      }
-      state.items = Array.isArray(data.items) ? data.items : [];
-      state.total = num(data.total);
-      if (!state.items.length && state.offset > 0) {
-        state.offset = 0;
-        state.loading = false;
-        return load();
-      }
-      state.selected.clear();
-      renderRows();
-    } catch (error) {
-      list.innerHTML = "";
-      list.appendChild(
-        el(
-          "p",
-          "section-note",
-          `暂时读不到知识卡：${error && error.message ? error.message : error}`,
-        ),
-      );
-      countText.textContent = "";
-    } finally {
-      state.loading = false;
-    }
-  };
-
-  load();
-  return section;
-}
-
-/* --- 表情包（世界与生活） --- */
-
-/**
- * 表情包总开关（用户 m00001 第 4 条）：素材页那几块面板保存后会 `ui.settingsTab = "world"`，
- * 以前 world 档里根本没有这一节，跳过去等于把设置页的可见小节藏空。
- * 现在 world 档真的有一节，这里放两个总开关 + 一个去素材页挑图的入口。
- */
 function memeSettingsCard(world) {
+  world.meme = world.meme || {};
+  const meme = world.meme;
+  const collect = world.meme_collect || {};
   const section = settingsSection(
     "表情包",
-    "她能不能发表情包、要不要自己收图。挑图、清洗和额度在「素材 → 表情包」里。",
-    "总开关关掉后聊天里不会出现表情包动作；已经收的图和记录都不会被删。",
+    "控制表情包收发总开关；配额、缩放、自动攒图评审与记录清理已移至左侧「素材 → 表情包规则」。",
+    "关闭总开关后聊天内不再发送表情包；已收藏图片与使用记录均保留。",
   );
-  if (!world.meme) world.meme = {};
-  const meme = world.meme;
-  section._fields.appendChild(
-    checkboxField(
-      "打开表情包",
-      meme.enabled !== false,
-      (value) => {
-        meme.enabled = value;
-        memeMasterField();
-        memeMasterBox();
-      },
-      { hint: "关掉之后聊天里不会出现表情包动作；已收的图与记录都不会被删除。" },
+  const bar = el("div", "agent-cfg-bar");
+  bar.style.gridColumn = "1 / -1";
+  const left = el("div", "agent-tool-topbar-left");
+  left.appendChild(el("span", "ui-tool-label", "启用表情包功能"));
+  left.appendChild(
+    uiSwitchControl(meme.enabled !== false, (value) => {
+      meme.enabled = !!value;
+      markDirty();
+      if (typeof memeMasterField === "function") memeMasterField();
+      if (typeof memeMasterBox === "function") memeMasterBox();
+    }),
+  );
+  left.appendChild(
+    el(
+      "span",
+      "agent-count-pill",
+      `每轮最多 ${positiveNum(meme.max_send_per_reply, 1)} 张 · 每日 ${positiveNum(meme.max_send_per_day, 100)} 张 · 自动攒图 ${
+        collect.enabled !== false ? "开" : "关"
+      }`,
     ),
   );
-  // 收图没有"看到就全收"这一档（用户 2026-10-29 拍板）：开关与字段一起删了，
-  // 收图只有一条路——「收图与评审」里攒池、拼图、通过才收藏。
-  const actions = el("div", "row-item");
-  const jump = el("button", "small", "去素材页挑图");
+  bar.appendChild(left);
+
+  const jump = el("button", "agent-link-btn", "前往素材页配置表情包与规则 →");
   jump.type = "button";
   jump.addEventListener("click", () => {
     showTab("materials");
-    showMaterialPane("meme");
+    if (typeof showMaterialPane === "function") showMaterialPane("meme-rules");
   });
-  actions.appendChild(jump);
-  section._fields.appendChild(actions);
+  bar.appendChild(jump);
+  section._fields.appendChild(bar);
   return section;
 }
 
-/* --- Agent 预设与插件工坊三档共享辅助（顶层作用域，供设置页与 Agent 页共用） --- */
+/* --- 通用工具卡片 / 开关 UI 套件 + Agent 共享目录（顶层作用域，供设置页与 Agent 页共用） --- */
+const UI_TOOL_ICONS = {
+  terminal: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+  code: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
+  file_text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>',
+  file_plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg>',
+  file_code: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="m10 13-2 2 2 2"/><path d="m14 17 2-2-2-2"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+  search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>',
+  history: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>',
+  book: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>',
+  map: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>',
+  sparkles: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>',
+  send: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>',
+  upload: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>',
+  download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+  globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
+  wrench: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76Z"/></svg>',
+  package: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m16.5 9.4-9-5.19"/><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.29 7 12 12 20.71 7"/><line x1="12" y1="22" x2="12" y2="12"/></svg>',
+  plug: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>',
+  sliders: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="2" y1="14" x2="6" y2="14"/><line x1="10" y1="8" x2="14" y2="8"/><line x1="18" y1="16" x2="22" y2="16"/></svg>',
+};
+
+function uiToolSvgIcon(iconKey) {
+  const wrap = el("span", "ui-tool-icon");
+  wrap.innerHTML = UI_TOOL_ICONS[iconKey] || UI_TOOL_ICONS.plug;
+  return wrap;
+}
+
+/** 右侧胶囊开关：支持异步 confirmDialog 风险确认（点取消时自动回退关闭）。 */
+function uiSwitchControl(checked, onChange, opts = {}) {
+  const label = document.createElement("label");
+  label.className = `ui-switch${opts.disabled ? " is-disabled" : ""}`;
+  if (opts.title) label.title = opts.title;
+
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.checked = !!checked;
+  input.disabled = !!opts.disabled;
+
+  const track = document.createElement("span");
+  track.className = "ui-switch-track";
+  const knob = document.createElement("span");
+  knob.className = "ui-switch-knob";
+  track.appendChild(knob);
+
+  input.addEventListener("change", async () => {
+    const next = !!input.checked;
+    if (next && opts.confirm) {
+      const ok = await confirmDialog({
+        title: opts.confirmTitle || "确定要开启这项高风险能力吗？",
+        message: opts.confirm,
+        confirmText: "我明白风险，开启",
+        danger: true,
+      });
+      if (!ok) {
+        input.checked = false;
+        return;
+      }
+    }
+    if (typeof onChange === "function") {
+      await onChange(next, input);
+    }
+  });
+
+  label.appendChild(input);
+  label.appendChild(track);
+  return label;
+}
+
+/** 通用工具 / 能力卡片（左图标 + 中文名 (id) + 一行可见说明 + 右开关）。 */
+function uiToolCard(opts = {}) {
+  const card = el("div", "ui-tool-card");
+  const main = el("div", "ui-tool-card-main");
+  const head = el("div", "ui-tool-card-head");
+
+  head.appendChild(uiToolSvgIcon(opts.icon || "plug"));
+  head.appendChild(el("span", "ui-tool-label", opts.label || opts.code || ""));
+  if (opts.code && opts.code !== opts.label) {
+    head.appendChild(el("span", "ui-tool-id", `(${opts.code})`));
+  }
+  if (opts.badge) {
+    const toneClass =
+      opts.badgeTone === "warn"
+        ? " ui-tool-badge-warn"
+        : opts.badgeTone === "accent"
+          ? " ui-tool-badge-accent"
+          : "";
+    head.appendChild(el("span", `ui-tool-badge${toneClass}`, opts.badge));
+  }
+  main.appendChild(head);
+
+  if (opts.desc) {
+    const desc = el("p", "ui-tool-card-desc", opts.desc);
+    if (opts.fullDesc || opts.desc) {
+      desc.title = opts.fullDesc || opts.desc;
+    }
+    main.appendChild(desc);
+  }
+
+  card.appendChild(main);
+  card.appendChild(
+    uiSwitchControl(opts.checked, opts.onChange, {
+      confirm: opts.confirm,
+      confirmTitle: opts.confirmTitle,
+      disabled: opts.disabled,
+    }),
+  );
+  return card;
+}
+
+const FALLBACK_SOLIS_TOOL_CATALOG = [
+  { name: "vw_history_lookup", label: "聊天记录检索", desc: "翻查当前会话或群聊历史留档，回顾之前聊过的内容。", group: "solis", tier: "read", source: "Solis 内置", icon: "history", risk: "normal" },
+  { name: "vw_experience_lookup", label: "经历账本查询", desc: "翻查自己最近做过的任务、动作经历与成败记录。", group: "solis", tier: "read", source: "Solis 内置", icon: "book", risk: "normal" },
+  { name: "vw_world_inspect", label: "查看世界结构", desc: "只读查看当前世界的区域、场景地点、路线与动作清单。", group: "solis", tier: "read", source: "Solis 内置", icon: "map", risk: "normal" },
+  { name: "vw_world_edit", label: "编辑世界内容", desc: "增改删或回滚世界场景、路线与自定义动作（写前自动备份）。", group: "solis", tier: "artifact", source: "Solis 内置", icon: "edit", risk: "normal" },
+  { name: "vw_official_skill_manage", label: "官方技能管理", desc: "查看、新增、修改或启停 AstrBot 官方 SKILL.md 技能文档。", group: "solis", tier: "artifact", source: "Solis 内置", icon: "sparkles", risk: "normal" },
+  { name: "vw_write_artifact", label: "任务产物写入", desc: "将报告、攻略等成品写入当前任务产物目录并登记台账。", group: "solis", tier: "artifact", source: "Solis 内置", icon: "file_plus", risk: "normal" },
+  { name: "vw_send_artifact", label: "产物文件发送", desc: "将当前任务已生成并登记台账的产物文件发送给用户或群聊。", group: "solis", tier: "send", source: "Solis 内置", icon: "send", risk: "normal" },
+  { name: "vw_plugin_read", label: "查看插件草稿", desc: "读取插件工坊 drafts/ 里已有的草稿列表与源码文件。", group: "solis", tier: "read", source: "Solis 内置", icon: "file_code", risk: "normal" },
+  { name: "vw_plugin_draft", label: "编写插件草稿", desc: "生成或修改 Solis 扩展 / AstrBot 插件草稿（仅写草稿，不装入宿主）。", group: "solis", tier: "artifact", source: "Solis 内置", icon: "wrench", risk: "high" },
+  { name: "vw_plugin_install", label: "自动安装插件", desc: "将校验通过的插件草稿直接装入 AstrBot 并热加载生效。", group: "solis", tier: "artifact", source: "Solis 内置", icon: "package", risk: "high" },
+];
+
+const HOST_TOOL_CLIENT_META = {
+  astrbot_execute_shell: { label: "命令执行", desc: "在宿主沙盒中执行 Shell 命令（bash、脚本、工具链等）。", icon: "terminal", risk: "high", tier: "code" },
+  astrbot_shell_session: { label: "交互终端", desc: "开启并操作持久化交互式终端会话。", icon: "terminal", risk: "high", tier: "code" },
+  astrbot_execute_python: { label: "Python 执行", desc: "在宿主沙盒环境中运行 Python 代码并返回输出。", icon: "code", risk: "high", tier: "code" },
+  astrbot_execute_ipython: { label: "IPython 执行", desc: "在持久化 IPython 内核中分步执行脚本与分析。", icon: "code", risk: "high", tier: "code" },
+  astrbot_execute_browser: { label: "浏览器操作", desc: "控制宿主无头浏览器访问网页、点击与提取页面状态。", icon: "globe", risk: "high", tier: "code" },
+  astrbot_execute_browser_batch: { label: "批量浏览器操作", desc: "按脚本批量执行一组网页打开、点击与提取操作。", icon: "globe", risk: "high", tier: "code" },
+  astrbot_run_browser_skill: { label: "浏览器技能", desc: "调用宿主预置的浏览器自动化技能流程。", icon: "globe", risk: "high", tier: "code" },
+  astrbot_file_read_tool: { label: "文件读取", desc: "按路径与行号读取沙盒内文件内容，用于查看日志或代码。", icon: "file_text", risk: "normal", tier: "read" },
+  astrbot_file_write_tool: { label: "文件写入", desc: "在沙盒工作区创建或覆盖文件，用于写入脚本与配置文件。", icon: "file_plus", risk: "high", tier: "artifact" },
+  astrbot_file_edit_tool: { label: "文件编辑", desc: "对沙盒内文件做精确文本替换（比整文件覆盖更安全）。", icon: "edit", risk: "high", tier: "artifact" },
+  astrbot_grep_tool: { label: "内容检索", desc: "按关键词或正则在沙盒文件中搜索匹配行与文件路径。", icon: "search", risk: "normal", tier: "read" },
+  astrbot_get_execution_history: { label: "执行历史", desc: "查看宿主工具最近的代码或命令执行记录。", icon: "history", risk: "normal", tier: "read" },
+  astrbot_upload_file: { label: "文件上传", desc: "把沙盒工作区里的文件上传并发送给当前会话。", icon: "upload", risk: "normal", tier: "send" },
+  astrbot_download_file: { label: "文件下载", desc: "将执行过程中生成的文件生成或获取可下载文件地址。", icon: "download", risk: "normal", tier: "send" },
+  send_message_to_user: { label: "主动发消息", desc: "在后台任务执行期间直接向当前会话或用户发送一条消息。", icon: "send", risk: "normal", tier: "send" },
+};
+
+function agentComputeToolEnabled(agent, item, opts = {}) {
+  const a = agent && typeof agent === "object" ? agent : {};
+  const overrides = a.tool_overrides && typeof a.tool_overrides === "object" ? a.tool_overrides : {};
+  const name = String((item && item.name) || "").trim();
+  const group = String((item && item.group) || "external");
+  const ignoreConnectorGate = opts.ignoreConnectorGate === true;
+  if (group === "external" && !ignoreConnectorGate && a.external_tools_enabled === false) {
+    return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(overrides, name) && typeof overrides[name] === "boolean") {
+    if ((name === "vw_plugin_draft" || name === "vw_plugin_install") && overrides[name]) {
+      return a.plugin_forge_risk_accepted !== false;
+    }
+    return overrides[name];
+  }
+  // 没显式覆盖时，按旧档位开关折算默认值（保证老配置无缝迁移）
+  if (name === "vw_world_inspect") {
+    return a.history_lookup_enabled === true || (a.world_edit_enabled !== false && a.artifact_generation_enabled === true);
+  }
+  if (name === "vw_world_edit" || name === "vw_official_skill_manage") {
+    return a.world_edit_enabled !== false && a.artifact_generation_enabled === true;
+  }
+  if (name === "vw_plugin_read") {
+    return !!(a.plugin_forge_risk_accepted && a.plugin_forge_enabled);
+  }
+  if (name === "vw_plugin_draft") {
+    return !!(a.plugin_forge_risk_accepted && a.plugin_forge_enabled);
+  }
+  if (name === "vw_plugin_install") {
+    return !!(a.plugin_forge_risk_accepted && a.plugin_forge_enabled && a.plugin_forge_auto_install);
+  }
+  if (group === "external" && typeof (item && item.default_enabled) === "boolean") {
+    return item.default_enabled;
+  }
+  const tier = String((item && item.tier) || "");
+  if (tier === "read") return a.history_lookup_enabled === true;
+  if (tier === "artifact") return a.artifact_generation_enabled === true;
+  if (tier === "send") return a.file_send_enabled === true;
+  if (tier === "code") return a.code_execution_enabled === true;
+  return false;
+}
+
+function agentSetSingleToolEnabled(agent, item, value) {
+  if (!agent || !item || !item.name) return;
+  if (!agent.tool_overrides || typeof agent.tool_overrides !== "object") {
+    agent.tool_overrides = {};
+  }
+  const on = value === true;
+  agent.tool_overrides[item.name] = on;
+  if ((item.name === "vw_plugin_draft" || item.name === "vw_plugin_install") && on) {
+    agent.plugin_forge_risk_accepted = true;
+  }
+  markDirty();
+}
+
+function agentEffectiveCatalog(agentInfo) {
+  const info = agentInfo && typeof agentInfo === "object" ? agentInfo : {};
+  const tools = info.tools && typeof info.tools === "object" ? info.tools : {};
+  if (Array.isArray(tools.catalog) && tools.catalog.length) {
+    return tools.catalog;
+  }
+  // 回退：/state 尚未返回 catalog 时，用内置清单 + /tools 拼出基础预览
+  const list = [...FALLBACK_SOLIS_TOOL_CATALOG];
+  (Array.isArray(ui.tools) ? ui.tools : []).forEach((tool) => {
+    const name = String((tool && tool.name) || "").trim();
+    if (!name || FALLBACK_SOLIS_TOOL_CATALOG.some((item) => item.name === name)) return;
+    const hostMeta = HOST_TOOL_CLIENT_META[name];
+    if (hostMeta) {
+      list.push({
+        name,
+        label: hostMeta.label,
+        desc: hostMeta.desc,
+        full_desc: String(tool.description || hostMeta.desc),
+        group: "host",
+        tier: hostMeta.tier,
+        source: "宿主内置",
+        icon: hostMeta.icon,
+        risk: hostMeta.risk,
+      });
+    } else {
+      const low = name.toLowerCase();
+      const isSearch = low.includes("web_search") || low.includes("web_fetch") || low.startsWith("tavily") || low.startsWith("firecrawl");
+      const isKb = low.startsWith("astr_kb_search");
+      list.push({
+        name,
+        label: name,
+        desc: String(tool.description || "宿主或扩展提供的工具").split("\n")[0].slice(0, 84),
+        full_desc: String(tool.description || ""),
+        group: "external",
+        tier: (isSearch || isKb) ? "read" : "external",
+        default_enabled: isSearch || isKb ? undefined : false,
+        source: isKb ? "知识库" : isSearch ? "联网搜索" : tool.source === "official" ? "宿主内置" : "插件",
+        icon: isSearch ? "search" : "plug",
+        risk: "normal",
+      });
+    }
+  });
+  return list;
+}
+
+function agentEnabledSummary(worldData, agentInfo) {
+  const agent = (worldData && worldData.agent) || {};
+  const catalog = agentEffectiveCatalog(agentInfo);
+  let enabledCount = 0;
+  let solisEnabled = 0;
+  let hostEnabled = 0;
+  let externalEnabled = 0;
+  catalog.forEach((item) => {
+    const on = agentComputeToolEnabled(agent, item);
+    if (!on) return;
+    enabledCount += 1;
+    if (item.group === "solis") solisEnabled += 1;
+    else if (item.group === "host") hostEnabled += 1;
+    else externalEnabled += 1;
+  });
+  return {
+    enabledCount,
+    totalCount: catalog.length,
+    solisEnabled,
+    hostEnabled,
+    externalEnabled,
+  };
+}
+
 const PLUGIN_FORGE_MODES = [
   ["off", "关闭（不写也不装插件）"],
   ["draft", "仅生成草稿（人工在 Agent 页审阅后安装）"],
@@ -1266,6 +2317,8 @@ async function applyAgentPreset(agent, presetKey) {
   }
   Object.assign(agent, preset.values);
   applyPluginForgeMode(agent, preset.forge || "off");
+  agent.tool_overrides = {};
+  agent.external_tools_enabled = true;
   return true;
 }
 
@@ -2543,42 +3596,45 @@ function renderSettings() {
   );
   form.appendChild(coldAccounting);
 
-  /* --- 谈资 --- */
+  /* --- 谈资（方案 A：全局设置只留总开关与摘要，细项收归「素材 → 谈资规则」） --- */
   world.topics = world.topics || {};
   const topics = settingsSection(
     "谈资",
-    "她把自己经历过的事、聊天里听到的新消息攒成一条条谈资，聊天时当话题讲出来；" +
-      "同一件事在同一个会话里不会翻来覆去讲第二遍。",
-    "默认开着。开着时她会挑几件跟当前话题搭得上的谈资顺口提起，一轮最多提几条、多要紧才提，" +
-      "都写在下面；要不要开口还是由她自己决定——允许提不等于必须提。" +
-      "效果在「事件」页的「谈资」页签里能看到：每条谈资从哪来、跟谁讲过、发过哪些话。",
+    "控制对话谈资沉淀与分享总开关；占位时长、召回上限与主动提及权重已移至左侧「素材 → 谈资规则」。",
+    "关闭后将停止从经历与对话中新增谈资记录，也不会在回复中主动检索谈资。",
   );
-  topics._fields.appendChild(
-    checkboxField(
-      "允许她攒下自己的谈资",
-      world.topics.enabled === true,
-      (value) => (world.topics.enabled = value),
-      { hint: "打开后，她的经历会变成一条条谈资，聊天时能当话题讲；关掉就不再提，页面也不给用。" },
+  const topicBar = el("div", "agent-cfg-bar");
+  topicBar.style.gridColumn = "1 / -1";
+  const topicLeft = el("div", "agent-tool-topbar-left");
+  topicLeft.appendChild(el("span", "ui-tool-label", "启用谈资沉淀与分享"));
+  topicLeft.appendChild(
+    uiSwitchControl(world.topics.enabled !== false, (value) => {
+      world.topics.enabled = !!value;
+      markDirty();
+      if (typeof renderTopicRulesPane === "function" && ui.materialPane === "topic-rules") {
+        renderTopicRulesPane();
+      }
+      if (typeof topicSyncFlag === "function") topicSyncFlag();
+    }),
+  );
+  const topicEffective = topicSettings(world);
+  topicLeft.appendChild(
+    el(
+      "span",
+      "agent-count-pill",
+      `召回上限 ${topicEffective.values.recall_limit} · 主动提及 ${topicEffective.values.proactive_limit} 条`,
     ),
   );
-  topics._fields.appendChild(
-    inputField(
-      "一件事占住的时长（秒）",
-      num(world.topics.claim_ttl_seconds, 120),
-      (value) => (world.topics.claim_ttl_seconds = num(value, 120)),
-      {
-        hint: "她说要讲某件事时会先占住它；万一中途断了，最多占这么久就会放开。",
-        type: "number",
-        min: 1,
-      },
-    ),
-  );
-  topics._fields.appendChild(topicSettingControl(world, "recall_limit", "一轮最多想起几件"));
-  topics._fields.appendChild(topicSettingControl(world, "proactive_limit", "一轮最多主动提几件"));
-  topics._fields.appendChild(topicSettingControl(world, "proactive_min_importance", "多要紧的事才主动提"));
-  topics._fields.appendChild(topicSettingControl(world, "share_purpose_weight", "分享经历目的软权重"));
-  topics._fields.appendChild(topicSettingControl(world, "experience_willingness", "自然带经历的意愿（不影响明确追问）"));
-  topics._fields.appendChild(topicSettingControl(world, "expression_length", "谈资展开字符建议（不是硬裁剪）"));
+  topicBar.appendChild(topicLeft);
+
+  const topicJump = el("button", "agent-link-btn", "前往素材页配置谈资规则 →");
+  topicJump.type = "button";
+  topicJump.addEventListener("click", () => {
+    showTab("materials");
+    if (typeof showMaterialPane === "function") showMaterialPane("topic-rules");
+  });
+  topicBar.appendChild(topicJump);
+  topics._fields.appendChild(topicBar);
   form.appendChild(topics);
 
   /* --- 语义检索：装配状态与索引清理 --- */
@@ -2838,55 +3894,45 @@ function renderSettings() {
   form.appendChild(retrieval);
   /* B1-WP4-END */
 
-  /* --- Agent（自主能力）：按常用能力 / 高风险扩展 / 审批与上限分组 --- */
+  /* --- Agent（自主能力）：方案 A — 全局设置留总开关 + 主人审批/上限 + 跳转 Agent 页配工具 --- */
   /* B-AGENT-BEGIN */
   world.agent = world.agent || {};
   const agentCard = settingsSection(
     "Agent（自主能力）",
-    "分三档控制她能不能后台查资料、写发文件、编辑世界与扩展插件。",
-    "「开启 Agent 功能」为总开关；下方按常用能力、高风险系统权限与主人审批分组。改动在点右上角「保存」后生效。",
+    "控制 Agent 总开关、主人审批门槛与频率上限；具体单工具权限卡片在「Agent」页集中配置。",
+    "「开启 Agent 功能」为总开关；单工具开关与外部插件/MCP 接入已移至左侧「Agent」页，改动后点右上角「保存」生效。",
   );
   agentCard._fields.appendChild(
-    el("p", "hint agent-cfg-intro", "Agent 使用的模型在 AstrBot 插件配置里选；改动后点右上角「保存」生效。"),
+    el("p", "hint agent-cfg-intro", "Agent 使用的模型在 AstrBot 插件配置里选；工具与能力细项已收归左侧「Agent」页，改动后点右上角「保存」生效。"),
   );
 
-  const AGENT_COMMON_FIELDS = [
-    ["history_lookup_enabled", "查聊天历史", "允许查阅群聊留档、每日经历账与记忆找线索。"],
-    ["research_enabled", "办不成先查资料", "某一步没做成时，允许用搜索/知识库查资料再试。"],
-    ["artifact_generation_enabled", "生成文件", "允许把结果写成任务产物文档（表格、报告、笔记等）。"],
-    ["file_send_enabled", "发送文件", "允许把生成的产物文件直接发送到当前会话或私聊主人。"],
-    ["world_edit_enabled", "编辑世界与官方技能", "允许通过 vw_world_edit 增改删回滚世界内容，及读写官方 SKILL.md。"],
-    ["ask_user_enabled", "缺信息时问一句", "拿不准时追问一句；这类追问不占正常说话额度。"],
-    ["inspect_capability_enabled", "允许查看动作说明", "允许只读查看某个动作的完整说明与使用条件。"],
-  ];
-
+  const summary = agentEnabledSummary(world, (ui.status && ui.status.agent) || ui.lastAgentInfo);
   const topBar = el("div", "agent-cfg-bar");
-  topBar.appendChild(
-    checkboxField(
-      "开启 Agent 功能",
-      !!world.agent.enabled,
-      (value) => {
-        world.agent.enabled = !!value;
-        markDirty();
-        groupsWrap.classList.toggle("is-disabled", !world.agent.enabled);
-      },
-      { hint: "总开关：关闭时下方所有后台能力均不会启用。" },
+  const topLeft = el("div", "agent-tool-topbar-left");
+  topLeft.appendChild(el("span", "ui-tool-label", "开启 Agent 功能"));
+  topLeft.appendChild(
+    uiSwitchControl(!!world.agent.enabled, (value) => {
+      world.agent.enabled = !!value;
+      markDirty();
+      groupsWrap.classList.toggle("is-disabled", !world.agent.enabled);
+    }),
+  );
+  topLeft.appendChild(
+    el(
+      "span",
+      "agent-count-pill",
+      `当前已启用 ${summary.enabledCount} / ${summary.totalCount} 个工具`,
     ),
   );
-  const presetBar = el("div", "agent-preset-bar");
-  presetBar.appendChild(el("span", "muted", "一键预设："));
-  Object.entries(AGENT_PRESETS).forEach(([key, preset]) => {
-    const btn = el("button", "agent-preset-btn", preset.label);
-    btn.type = "button";
-    btn.title = preset.hint;
-    btn.addEventListener("click", async () => {
-      if (!(await applyAgentPreset(world.agent, key))) return;
-      markDirty();
-      renderSettings();
-    });
-    presetBar.appendChild(btn);
+  topBar.appendChild(topLeft);
+
+  const jumpBtn = el("button", "agent-link-btn", "前往 Agent 页配置工具 →");
+  jumpBtn.type = "button";
+  jumpBtn.addEventListener("click", () => {
+    showTab("agent");
+    if (typeof showAgentPane === "function") showAgentPane("tools");
   });
-  topBar.appendChild(presetBar);
+  topBar.appendChild(jumpBtn);
   agentCard._fields.appendChild(topBar);
 
   const groupsWrap = el(
@@ -2894,69 +3940,7 @@ function renderSettings() {
     world.agent.enabled ? "agent-cfg-groups" : "agent-cfg-groups is-disabled",
   );
 
-  // 分组 1：常用能力与世界编辑
-  const commonGroup = el("div", "agent-cfg-group");
-  commonGroup.appendChild(el("div", "agent-cfg-group-title", "常用能力与世界编辑"));
-  const commonGrid = el("div", "agent-cfg-grid");
-  AGENT_COMMON_FIELDS.forEach(([name, label, hint]) => {
-    const checked =
-      name === "world_edit_enabled"
-        ? world.agent.world_edit_enabled !== false
-        : !!world.agent[name];
-    commonGrid.appendChild(
-      checkboxField(
-        label,
-        checked,
-        (value) => {
-          world.agent[name] = !!value;
-          markDirty();
-        },
-        {
-          hint,
-          confirm: name === "artifact_generation_enabled" ? AGENT_FILE_POWER_WARNING : "",
-        },
-      ),
-    );
-  });
-  commonGroup.appendChild(commonGrid);
-  groupsWrap.appendChild(commonGroup);
-
-  // 分组 2：高风险系统扩展
-  const riskGroup = el("div", "agent-cfg-group agent-cfg-group-warn");
-  riskGroup.appendChild(el("div", "agent-cfg-group-title", "⚠️ 高风险系统扩展"));
-  riskGroup.appendChild(
-    el("p", "hint", "涉及代码执行或自动安装扩展插件，请仅在隔离环境或确认安全后开启。"),
-  );
-  const riskRow = el("div", "agent-cfg-row");
-  let forgeSelectWrap = null;
-  forgeSelectWrap = selectField(
-    "插件工坊模式",
-    pluginForgeModeOf(world.agent),
-    PLUGIN_FORGE_MODES,
-    async (value) => {
-      await confirmPluginForgeChange(world.agent, value, forgeSelectWrap);
-    },
-    { hint: "关闭 / 仅生成草稿供人工点装 / 允许直接装入 AstrBot。" },
-  );
-  riskRow.appendChild(forgeSelectWrap);
-  riskRow.appendChild(
-    checkboxField(
-      "允许执行代码",
-      !!world.agent.code_execution_enabled,
-      (value) => {
-        world.agent.code_execution_enabled = !!value;
-        markDirty();
-      },
-      {
-        hint: "允许在宿主机环境直接执行代码或命令行。",
-        confirm: AGENT_FILE_POWER_WARNING,
-      },
-    ),
-  );
-  riskGroup.appendChild(riskRow);
-  groupsWrap.appendChild(riskGroup);
-
-  // 分组 3：主人审批与频率控制
+  // 主人审批与频率控制
   const govGroup = el("div", "agent-cfg-group");
   govGroup.appendChild(el("div", "agent-cfg-group-title", "主人审批与频率控制"));
   const govRow = el("div", "agent-cfg-row");
@@ -3584,148 +4568,52 @@ function renderSettings() {
   );
   form.appendChild(sleep);
 
-  /* --- 记忆 --- */
-  const memory = settingsSection(
-    "记忆",
-    "记忆什么时候能被想起来。",
-    "记忆始终绑定「会话 + 人格 + 地点 + 人」，默认不会跨群泄露。",
-  );
-  memory._fields.appendChild(
-    pillsField(
-      "记忆作用域",
-      world.memory_scope_mode || "group_persona",
-      SCOPE_MODES_MEMORY,
-      (value) => {
-        world.memory_scope_mode = value;
-        renderSettings();
-      },
-      {},
-    ),
-  );
-  memory._fields.appendChild(
-    selectField(
-      "记忆冲突时",
-      world.memory_conflict_policy || "newest",
-      [
-        { key: "newest", label: "以新记忆为准" },
-        { key: "highest_weight", label: "保留权重更高的" },
-        { key: "skip_conflict", label: "冲突时保留旧的" },
-      ],
-      (value) => (world.memory_conflict_policy = value),
-      { hint: "同一地点出现互相矛盾的两条记忆（例如「他喜欢我」和「他不喜欢我」）时怎么处理。" },
-    ),
-  );
+  /* --- 记忆与知识（方案 A：全局设置只留总开关与概览，细项、知识卡与做梦收归「记忆库 → 记忆规则 / 知识卡」） --- */
   world.memory = world.memory || {};
-  memory._fields.appendChild(
-    checkboxField(
-      "把对话总结成记忆",
-      world.memory.dialogue_summary !== false,
-      (value) => (world.memory.dialogue_summary = value),
-      {
-        hint: "开启后把一段对话攒起来交给大模型，压成一句以她视角写的记忆；关闭则聊天内容不进记忆。",
-      },
-    ),
-  );
-  memory._fields.appendChild(
-    inputField(
-      "攒够多少条总结一次",
-      num(world.memory.summary_trigger_messages, 10),
-      (value) => (world.memory.summary_trigger_messages = num(value, 10)),
-      {
-        hint: "同一段对话累计到这个条数（含她自己说的话）就总结一次。调小 = 更细碎，调大 = 更省调用。",
-        type: "number",
-      },
-    ),
-  );
-  memory._fields.appendChild(
-    inputField(
-      "聊完多久算一段（分钟）",
-      num(world.memory.summary_idle_minutes, 30),
-      (value) => (world.memory.summary_idle_minutes = num(value, 30)),
-      {
-        hint: "安静超过这么久就当作这段聊完了，触发一次总结。填 0 表示不按时间触发。",
-        type: "number",
-      },
-    ),
-  );
-  memory._fields.appendChild(
-    checkboxField(
-      "她换地点时也总结一次",
-      world.memory.summary_on_move !== false,
-      (value) => (world.memory.summary_on_move = value),
-      {
-        hint: "她走开时把该地点聊过的内容总结成一条记忆，挂在那里，下次回去能想起来。",
-      },
-    ),
-  );
-  memory._fields.appendChild(
-    inputField(
-      "记忆一句话最长多少字",
-      num(world.memory.summary_max_chars, 60),
-      (value) => (world.memory.summary_max_chars = num(value, 60)),
-      { hint: "写进提示词里的长度约束，太长会挤占别的上下文。", type: "number" },
-    ),
-  );
-  form.appendChild(memory);
-
-  /* --- 记忆上限与淘汰 --- */
-  const memoryBudget = settingsSection(
-    "记忆上限与淘汰",
-    "留多少条、满了先删谁、多久开始变淡。保存后下一轮对话就按新值算。",
-    "容量到顶时按「重复 → 动作噪声 → 久未召回」的顺序淘汰，" +
-      "最近被想起过的和钉住的都不会被删；衰减只把权重压下去，不删记录。" +
-      "这几项填 0 或留空都按默认值处理。",
-    "memory_budget",
-  );
-  memoryBudget._fields.appendChild(
-    inputField(
-      "记忆上限（每个会话最多几条）",
-      positiveNum(world.memory.memory_limit, 1000),
-      (value) => (world.memory.memory_limit = positiveNum(value, 1000)),
-      {
-        hint: "每个会话最多留多少条记忆；到顶按 重复→噪声→久未召回 淘汰。默认 1000。",
-        type: "number",
-        min: 1,
-        step: 1,
-      },
-    ),
-  );
-  form.appendChild(memoryBudget);
-  form.appendChild(knowledgeCard());
-  /* --- 做梦 --- */
   world.dream = world.dream || {};
-  const dreamCard = settingsSection(
-    "做梦",
-    "她睡觉（小睡或整夜）时会一并整理记忆；本项决定整理时是否同时生成一条梦。",
-    "默认开着。梦是单独一类素材：不算事实、不做关系证据、不会把现实改写掉，" +
-      "只是低权重的记忆，可能出现在她「想起」的那一段里。梦的要紧程度是 0.4，" +
-      "低于「多要紧的事才主动提」的默认门槛，所以她不会自己把梦当谈资讲出来。" +
-      "关掉就只整理、不做梦。",
-    "dream",
+  const memorySection = settingsSection(
+    "记忆与知识",
+    "控制对话自动总结总开关；作用域、冲突策略、容量上限、知识卡管理与睡眠梦境已移至左侧「记忆库」。",
+    "关闭对话总结后聊天内容不再自动归纳进长期记忆；所有细项参数可在记忆库页签统一配置。",
   );
-  dreamCard._fields.appendChild(
-    checkboxField(
-      "睡觉时做一条梦",
-      world.dream.enabled === true,
-      (value) => (world.dream.enabled = value),
-      { hint: "关掉后小睡和整夜整理照跑，只是不再生成梦。" },
+  const memBar = el("div", "agent-cfg-bar");
+  memBar.style.gridColumn = "1 / -1";
+  const memLeft = el("div", "agent-tool-topbar-left");
+  memLeft.appendChild(el("span", "ui-tool-label", "启用对话自动总结"));
+  const memScopeObj =
+    typeof SCOPE_MODES_MEMORY !== "undefined"
+      ? SCOPE_MODES_MEMORY.find((s) => s.key === (world.memory_scope_mode || "group_persona"))
+      : null;
+  const memScopeText = memScopeObj ? memScopeObj.label : world.memory_scope_mode || "group_persona";
+  memLeft.appendChild(
+    uiSwitchControl(world.memory.dialogue_summary !== false, (value) => {
+      world.memory.dialogue_summary = !!value;
+      markDirty();
+      if (typeof renderMemoryRulesPanel === "function" && ui.memoryPane === "rules") {
+        renderMemoryRulesPanel();
+      }
+    }),
+  );
+  memLeft.appendChild(
+    el(
+      "span",
+      "agent-count-pill",
+      `${memScopeText} · 上限 ${positiveNum(world.memory.memory_limit, 1000)} 条 · 梦境 ${
+        world.dream.enabled !== false ? "开" : "关"
+      }`,
     ),
   );
-  dreamCard._fields.appendChild(
-    inputField(
-      "每次小睡做梦的概率",
-      num(world.dream.chance, 0.3),
-      (value) => (world.dream.chance = num(value, 0.3)),
-      {
-        hint: "0~1（默认 0.3）：掷不中就只整理、不做梦。",
-        type: "number",
-        step: "0.05",
-        min: 0,
-        max: 1,
-      },
-    ),
-  );
-  form.appendChild(dreamCard);
+  memBar.appendChild(memLeft);
+
+  const memJump = el("button", "agent-link-btn", "前往记忆库配置规则与知识卡 →");
+  memJump.type = "button";
+  memJump.addEventListener("click", () => {
+    showTab("memories");
+    if (typeof showMemoryPane === "function") showMemoryPane("rules");
+  });
+  memBar.appendChild(memJump);
+  memorySection._fields.appendChild(memBar);
+  form.appendChild(memorySection);
 
   /* --- 工具 --- */
   const toolsSection = settingsSection(
@@ -3750,179 +4638,46 @@ function renderSettings() {
   );
   form.appendChild(toolsSection);
 
-  /* --- 事件 --- */
+  /* --- 事件（方案 A：全局设置只留总开关与概览，细项与题材权重收归「事件 → 题材与规则」） --- */
   world.events = world.events || {};
   const eventSection = settingsSection(
     "事件",
-    "她一个人待着的时候会不会遇上点事。频率用「每小时大约几次」表示，不是定时器。",
-    "微事件只改她自己的状态和记忆；小事件要她做选择、会掷骰；大事件会说，也可能找人商量。",
+    "控制随机事件系统总开关；发生频率、播报程度与题材权重已移至左侧「事件 → 题材与规则」。",
+    "关掉总开关后她只按动作和日程生活，不会再有随机事件；详细参数可在事件页调整，改完点右上角「保存」生效。",
   );
-  eventSection._fields.appendChild(
-    checkboxField(
-      "启用事件系统",
-      world.events.enabled !== false,
-      (value) => (world.events.enabled = value),
-      { hint: "关掉之后她只按动作和日程生活，不会再有随机事件。" },
+  const evtBar = el("div", "agent-cfg-bar");
+  const evtLeft = el("div", "agent-tool-topbar-left");
+  evtLeft.appendChild(el("span", "ui-tool-label", "启用事件系统"));
+  evtLeft.appendChild(
+    uiSwitchControl(world.events.enabled !== false, (value) => {
+      world.events.enabled = !!value;
+      markDirty();
+      if (typeof renderEventRulesPanel === "function") renderEventRulesPanel();
+    }),
+  );
+  const evtMatched =
+    typeof EVENT_GENRE_STYLE_PRESETS !== "undefined" &&
+    typeof genreStyleMatches === "function"
+      ? EVENT_GENRE_STYLE_PRESETS.find((p) => genreStyleMatches(world.events.genres, p))
+      : null;
+  const evtGenreCount = Array.isArray(world.events.genres) ? world.events.genres.length : 0;
+  evtLeft.appendChild(
+    el(
+      "span",
+      "agent-count-pill",
+      evtMatched ? `风格：${evtMatched.label}（${evtGenreCount} 题材）` : `自定义权重（${evtGenreCount} 题材）`,
     ),
   );
-  // 显示兜底不再就地写死：缺键时先看已加载的世界配置，再看「生活丰富度」标准档
-  // （KNOBS 里那一档本来就是后端默认 1 / 0.3 / 0.028，同一个数不必抄第三份）。
-  const lifeRichLevel = (() => {
-    const knob = KNOBS.find((item) => item.id === "life_rich");
-    return (knob && knob.levels && knob.levels[2]) || {};
-  })();
-  [
-    ["micro_per_hour", "微事件：每小时几次", "只影响她自己的状态和记忆，群里不主动说。默认 1 次/小时。"],
-    ["small_per_hour", "小事件：每小时几次", "她要做个选择、会掷骰。默认 0.3 次/小时（约三个小时一次）。"],
-    ["big_per_hour", "大事件：每小时几次", "会说、可能需要找人商量。默认 0.028 次/小时（约一天半一件）。"],
-  ].forEach(([key, label, hint]) => {
-    eventSection._fields.appendChild(
-      inputField(
-        label,
-        world.events[key] ?? lifeRichLevel[`events.${key}`] ?? 0,
-        (value) => (world.events[key] = Number(value) || 0),
-        { hint, type: "number", min: "0", max: "12", step: "0.01" },
-      ),
-    );
+  evtBar.appendChild(evtLeft);
+
+  const evtJump = el("button", "agent-link-btn", "前往事件页配置题材与规则 →");
+  evtJump.type = "button";
+  evtJump.addEventListener("click", () => {
+    showTab("events");
+    if (typeof showEventPane === "function") showEventPane("rules");
   });
-  eventSection._fields.appendChild(
-    checkboxField(
-      "做持续动作时也能出事",
-      world.events.while_busy !== false,
-      (value) => (world.events.while_busy = value),
-      { hint: "做饭、看书、发呆期间也会遇上事；关掉就只在她闲下来时才有。" },
-    ),
-  );
-  eventSection._fields.appendChild(
-    checkboxField(
-      "睡觉时也出事",
-      world.events.in_sleep === true,
-      (value) => (world.events.in_sleep = value),
-      { hint: "默认关闭：睡着还出事很出戏。" },
-    ),
-  );
-  // 可选值只有三个（后端 events.share_* 的枚举），用下拉而不是文本框：
-  // 以前能随手打错一个字母，配置存下去就成了"哪一幕都不说"。
-  const EVENT_SHARE_CHOICES = [
-    ["silent", "从不说（silent）"],
-    ["nodes", "只在开场 / 收尾说（nodes）"],
-    ["always", "每一幕都能说（always）"],
-  ];
-  [
-    ["share_micro", "微事件", "silent", "默认 silent：只进状态和记忆，不出声。"],
-    ["share_small", "小事件", "nodes", "默认 nodes：只在开场和收尾那两幕说。"],
-    ["share_big", "大事件", "always", "默认 always：大事件每一幕都可以说。"],
-  ].forEach(([key, label, fallback, hint]) => {
-    const current = String(world.events[key] || fallback);
-    const known = EVENT_SHARE_CHOICES.some(([value]) => value === current);
-    eventSection._fields.appendChild(
-      selectField(
-        `${label}：要不要说出来`,
-        known ? current : fallback,
-        EVENT_SHARE_CHOICES,
-        (value) => (world.events[key] = value),
-        { hint },
-      ),
-    );
-  });
-  eventSection._fields.appendChild(
-    checkboxField(
-      "事件结果写进聊天留档",
-      world.events.event_into_chat_log !== false,
-      (value) => (world.events.event_into_chat_log = value),
-      { hint: "写成「她自己身上发生的事」——不是她说的，但以后聊天时能自然提起。默认开。" },
-    ),
-  );
-  eventSection._fields.appendChild(
-    inputField(
-      "谁能用 /vw event 投递事件",
-      world.events.event_actor || "admin",
-      (value) => (world.events.event_actor = value === "all" ? "all" : "admin"),
-      { hint: "admin = 只有管理员（默认）；all = 群里所有人都可以给她安排事情。", placeholder: "admin / all" },
-    ),
-  );
-  eventSection._fields.appendChild(
-    inputField(
-      "每一幕出图的概率",
-      num(world.events.photo_tendency ?? world.events.photo_chance, 0.3),
-      (value) => (world.events.photo_tendency = num(value, 0.3)),
-      {
-        hint:
-          "事件每推进一幕或完结时各掷一次：同一幕最多一张，" +
-          "总张数由下面那项兜着。默认 0.3；填 0 = 关闭。",
-        type: "number",
-        min: "0",
-        max: "1",
-        step: "0.05",
-      },
-    ),
-  );
-  eventSection._fields.appendChild(
-    inputField(
-      "一件事最多拍几张",
-      num(world.events.photo_max_per_event, 3),
-      (value) => (world.events.photo_max_per_event = num(value, 3)),
-      {
-        hint:
-          "同一件事里出图的总张数上限，管着「这件事演太长会不会一路拍下去」。默认 3；填 0 = 不限。",
-        type: "number",
-        min: "0",
-        max: "20",
-        step: "1",
-      },
-    ),
-  );
-  eventSection._fields.appendChild(
-    inputField(
-      "事件出图用哪些动作",
-      (world.events.photo_actions || []).join(", "),
-      (value) =>
-        (world.events.photo_actions = String(value)
-          .split(",")
-          .map((item) => item.trim())
-          .filter(Boolean)),
-      {
-        hint: "按顺序挑第一个启用的动作，写动作 id，用逗号分隔。默认 selfie, take_photo。",
-        placeholder: "selfie, take_photo",
-      },
-    ),
-  );
-  eventSection._fields.appendChild(
-    checkboxField(
-      "判定结果影响情绪",
-      world.events.result_emotion !== false,
-      (value) => (world.events.result_emotion = value),
-      {
-        hint:
-          "大成功 / 成功轻微抬高兴致，失败往下压一点（心潮与效价，保守幅度）。" +
-          "关掉 = 判定只改能力值，不改情绪。",
-      },
-    ),
-  );
-  eventSection._fields.appendChild(genreEditor(world));
-  const scaleFull = el("div", "full");
-  scaleFull.appendChild(
-    textareaField(
-      "题材的尺度边界（可留空）",
-      world.events.genre_scale || "",
-      (value) => (world.events.genre_scale = value),
-      {
-        hint: "留空不额外限制。例如「不要写受伤」。与「不生成哪些事件」一正一反，都写进生成提示词。",
-        rows: 2,
-      },
-    ),
-  );
-  eventSection._fields.appendChild(scaleFull);
-  eventSection._fields.appendChild(
-    checkboxField(
-      "日程到点先问她一下（日程闸门）",
-      world.events.schedule_gate !== false,
-      (value) => (world.events.schedule_gate = value),
-      {
-        hint: "她正处理一件事时，睡觉 / 小睡 / 换地方这三类日程会先问她照做、推迟还是算了；其他日程照常执行。",
-      },
-    ),
-  );
+  evtBar.appendChild(evtJump);
+  eventSection._fields.appendChild(evtBar);
   form.appendChild(eventSection);
   form.appendChild(memeSettingsCard(world));
 
@@ -4247,362 +5002,44 @@ function renderSettings() {
   );
   form.appendChild(contextSection);
 
-  /* --- 用户画像与睡眠整理 --- */
+  /* --- 用户画像（方案 A：全局设置只留总开关与概览，细项与关系表收归「通讯录 → 画像规则」） --- */
+  world.profile = world.profile || {};
   const profileSection = settingsSection(
     "用户画像",
-    "她认识的人：画像、关系、好感度，以及睡着时怎么整理记忆。",
-    "画像会在每一轮提示词里给出「你在跟谁说话」；睡眠整理把这段时间的经历消化成记忆与画像，" +
-      "一段睡眠最多两次（睡下 20 分钟一次、睡满 5 小时补一次）。",
+    "控制用户画像系统总开关；睡眠整理、想念、主动询问、负面记录、关系表与亲密度分级已移至左侧「通讯录 → 画像规则」。",
+    "关闭总开关后将不再记录联系人画像、关系与好感度；所有详细规则可在通讯录页签中统一配置，修改后点击右上角「保存」生效。",
   );
-  profileSection._fields.appendChild(
-    pillsField(
-      "用户画像",
-      world.profile && world.profile.enabled === false ? "off" : "on",
-      [
-        { key: "on", label: "开", hint: "记画像、记关系与好感度，并写进提示词。" },
-        { key: "off", label: "关", hint: "完全不记，也不往提示词里带。" },
-      ],
-      (value) => {
-        world.profile = world.profile || {};
-        world.profile.enabled = value === "on";
-        renderSettings();
-      },
-      {},
+  const profileBar = el("div", "agent-cfg-bar");
+  profileBar.style.gridColumn = "1 / -1";
+  const profileLeft = el("div", "agent-tool-topbar-left");
+  profileLeft.appendChild(el("span", "ui-tool-label", "启用用户画像"));
+  const bondCount = Array.isArray(world.profile.bonds) ? world.profile.bonds.length : 0;
+  const levelCount = Array.isArray(world.profile.levels) ? world.profile.levels.length : 0;
+  const sleepLabel = world.profile.consolidate_enabled === false ? "关闭" : "启用";
+  profileLeft.appendChild(
+    uiSwitchControl(world.profile.enabled !== false, (value) => {
+      world.profile.enabled = !!value;
+      markDirty();
+      if (typeof renderContactsRulesPanel === "function") renderContactsRulesPanel();
+    }),
+  );
+  profileLeft.appendChild(
+    el(
+      "span",
+      "agent-count-pill",
+      `睡眠整理：${sleepLabel} · 关系 ${bondCount} 种 · 分级 ${levelCount} 档`,
     ),
   );
-  profileSection._fields.appendChild(
-    pillsField(
-      "睡眠整理",
-      world.profile && world.profile.consolidate_enabled === false ? "off" : "on",
-      [
-        { key: "on", label: "开", hint: "她睡着时消化这段时间的经历（记忆 + 画像）。" },
-        { key: "off", label: "关", hint: "不整理；记忆只按日常节奏累积。" },
-      ],
-      (value) => {
-        world.profile = world.profile || {};
-        world.profile.consolidate_enabled = value === "on";
-        renderSettings();
-      },
-      {},
-    ),
-  );
-  profileSection._fields.appendChild(
-    inputField(
-      "睡下多久开始整理（分钟）",
-      num(world.profile && world.profile.sleep_consolidate_minutes, 20),
-      (value) => {
-        world.profile = world.profile || {};
-        world.profile.sleep_consolidate_minutes = Math.max(
-          1,
-          Math.round(num(value, 20)),
-        );
-      },
-      {
-        hint: "睡沉了再整理：一段睡眠的第一次整理在这里。",
-        type: "number",
-        min: 1,
-      },
-    ),
-  );
-  profileSection._fields.appendChild(
-    inputField(
-      "睡满多久补一次（分钟，0 = 只整理一次）",
-      num(world.profile && world.profile.sleep_consolidate_late_minutes, 300),
-      (value) => {
-        world.profile = world.profile || {};
-        world.profile.sleep_consolidate_late_minutes = Math.max(
-          0,
-          Math.round(num(value, 300)),
-        );
-      },
-      {
-        hint: "睡到后半段补一次；一段睡眠最多两次。",
-        type: "number",
-        min: 0,
-      },
-    ),
-  );
-  profileSection._fields.appendChild(
-    pillsField(
-      "小睡也轻整理",
-      world.profile && world.profile.nap_consolidate === false ? "off" : "on",
-      [
-        { key: "on", label: "开", hint: "小睡做要点化 + 刷新缩略版，不碰关系与事实；梦另有一个开关管着（默认开着）。" },
-        { key: "off", label: "关", hint: "小睡完全不整理。" },
-      ],
-      (value) => {
-        world.profile = world.profile || {};
-        world.profile.nap_consolidate = value === "on";
-        renderSettings();
-      },
-      {},
-    ),
-  );
-  profileSection._fields.appendChild(
-    inputField(
-      "提示词里最多带几个其他人",
-      num(world.profile && world.profile.digest_limit, 5),
-      (value) => {
-        world.profile = world.profile || {};
-        world.profile.digest_limit = Math.max(1, Math.round(num(value, 5)));
-      },
-      { hint: "当前说话人永远是全文；群里其他人各给一行缩略版。", type: "number", min: 1 },
-    ),
-  );
-  profileSection._fields.appendChild(el("div", "sub-title", "想念"));
-  [
-    [
-      "想念增长/分钟",
-      "miss_growth_per_min",
-      0.0006,
-      "只在她没跟这个人说话时才涨；越大越容易想起某个人。",
-      "0.0001",
-    ],
-    [
-      "孤独加成",
-      "miss_loneliness_weight",
-      0.8,
-      "越孤独涨得越快：系数 = 1 + 这个值 × 孤独感（默认 0.8，最多快 1.8 倍）。",
-      "0.1",
-    ],
-    [
-      "多少开始想他",
-      "miss_threshold",
-      0.6,
-      "想念超过这个值才写进提示词（「你有点想他们了」）。",
-      "0.05",
-    ],
-    [
-      "提示词里最多写几个人",
-      "miss_limit",
-      3,
-      "超过阈值的按想念程度取前几名。",
-      "1",
-    ],
-    [
-      "熟到哪一档才会想他",
-      "miss_min_level",
-      3,
-      "关系档位下标，3 = 熟人（默认）：还停在「客气」的人不会出现在想念里；0 = 不限。",
-      "1",
-    ],
-    [
-      "聊完多久才会再想他（最短/最长，分钟）",
-      "miss_cooldown_min_minutes",
-      45,
-      "刚聊过（或刚去找过他）之后先等一段，在这两个值之间随机取。",
-      "5",
-    ],
-  ].forEach(([label, key, fallback, hint, step]) => {
-    profileSection._fields.appendChild(
-      inputField(
-        label,
-        num(world.profile && world.profile[key], fallback),
-        (value) => {
-          world.profile = world.profile || {};
-          world.profile[key] = Math.max(0, num(value, fallback));
-        },
-        { hint, type: "number", step },
-      ),
-    );
+  profileBar.appendChild(profileLeft);
+
+  const profileJump = el("button", "agent-link-btn", "前往通讯录配置画像规则 →");
+  profileJump.type = "button";
+  profileJump.addEventListener("click", () => {
+    showTab("contacts");
+    if (typeof showContactsPane === "function") showContactsPane("rules");
   });
-  profileSection._fields.appendChild(
-    inputField(
-      "想念冷却上限（分钟）",
-      num(world.profile && world.profile.miss_cooldown_max_minutes, 240),
-      (value) => {
-        world.profile = world.profile || {};
-        world.profile.miss_cooldown_max_minutes = Math.max(0, Math.round(num(value, 240)));
-      },
-      { hint: "和上面那个「最短」一起组成随机区间，上限不会小于下限。", type: "number", step: "5" },
-    ),
-  );
-  profileSection._fields.appendChild(
-    pillsField(
-      "想他想得不行就主动找他",
-      world.profile && world.profile.miss_push_enabled === false ? "off" : "on",
-      [
-        { key: "on", label: "开", hint: "想念到「软推」阈值时，她自己决定去哪说（私聊或群里）。" },
-        { key: "off", label: "关", hint: "只在提示词里提一句，不主动找。" },
-      ],
-      (value) => {
-        world.profile = world.profile || {};
-        world.profile.miss_push_enabled = value === "on";
-        renderSettings();
-      },
-      {},
-    ),
-  );
-  profileSection._fields.appendChild(el("div", "sub-title", "主动问"));
-  profileSection._fields.appendChild(
-    pillsField(
-      "主动问还不知道的事",
-      world.profile && world.profile.ask_about_enabled === false ? "off" : "on",
-      [
-        {
-          key: "on",
-          label: "开",
-          hint: "关系够熟、好奇心又高的时候，她自己找机会问一句对方的事。",
-        },
-        { key: "off", label: "关", hint: "永远不问，画像只能靠她平时的观察。" },
-      ],
-      (value) => {
-        world.profile = world.profile || {};
-        world.profile.ask_about_enabled = value === "on";
-        renderSettings();
-      },
-      {},
-    ),
-  );
-  [
-    [
-      "熟到第几档才问",
-      "ask_about_min_level",
-      3,
-      "分级表的下标（0 起）：不够熟就不打听，免得像查户口。",
-      "1",
-    ],
-    [
-      "每天最多问几件",
-      "ask_about_daily_max",
-      3,
-      "整个会话组一天的总数上限。",
-      "1",
-    ],
-    [
-      "对同一个人隔多久再问（小时）",
-      "ask_about_person_gap_hours",
-      24,
-      "同一个人一次只提一件，免得一晚上把生日年龄挨个问一遍。",
-      "1",
-    ],
-    [
-      "同一件隔几天才能再问",
-      "ask_about_cooldown_days",
-      7,
-      "问过的记一笔，这段时间里不再重复提。",
-      "1",
-    ],
-  ].forEach(([label, key, fallback, hint, step]) => {
-    profileSection._fields.appendChild(
-      inputField(
-        label,
-        num(world.profile && world.profile[key], fallback),
-        (value) => {
-          world.profile = world.profile || {};
-          world.profile[key] = Math.max(0, Math.round(num(value, fallback)));
-        },
-        { hint, type: "number", step },
-      ),
-    );
-  });
-  profileSection._fields.appendChild(
-    textareaField(
-      "想打听的事（一行一个）",
-      (
-        (world.profile && world.profile.ask_about_fields) || [
-          "性别",
-          "生日",
-          "年龄",
-          "爱吃的东西",
-          "所在地",
-        ]
-      ).join("\n"),
-      (value) => {
-        world.profile = world.profile || {};
-        world.profile.ask_about_fields = value
-          .split("\n")
-          .map((item) => item.trim())
-          .filter(Boolean);
-      },
-      {
-        rows: 4,
-        hint: "留空 = 不问；已经记进画像的那件不会再问。",
-      },
-    ),
-  );
-  profileSection._fields.appendChild(el("div", "sub-title", "记仇"));
-  profileSection._fields.appendChild(
-    pillsField(
-      "会不会记着他一笔账",
-      world.profile && world.profile.grudge_enabled === false ? "off" : "on",
-      [
-        { key: "on", label: "开", hint: "他做了让你生气的事（未兑现承诺、失约等），记录一条。" },
-        { key: "off", label: "关", hint: "不记，什么都当场过去。" },
-      ],
-      (value) => {
-        world.profile = world.profile || {};
-        world.profile.grudge_enabled = value === "on";
-        renderSettings();
-      },
-      {},
-    ),
-  );
-  [
-    ["一笔账记几天", "grudge_days", 7, "到期自己就淡了，并写进记忆。", "1"],
-    ["同时最多记几笔", "grudge_max", 2, "整个会话组算一份；同一个人最多一笔。", "1"],
-    ["一天最多记几笔", "grudge_daily_max", 1, "不让它变成天天记仇。", "1"],
-    ["气着时降几档亲密", "grudge_level_drop", 1, "只在这一档的判定上降，关系与好感数值都不动。", "1"],
-  ].forEach(([label, key, fallback, hint, step]) => {
-    profileSection._fields.appendChild(
-      inputField(
-        label,
-        num(world.profile && world.profile[key], fallback),
-        (value) => {
-          world.profile = world.profile || {};
-          world.profile[key] = Math.max(0, Math.round(num(value, fallback)));
-        },
-        { hint, type: "number", step },
-      ),
-    );
-  });
-  profileSection._fields.appendChild(el("div", "sub-title", "她自己的事"));
-  profileSection._fields.appendChild(
-    checkboxField(
-      "记她自己答应过、想做的事",
-      !(world.state_dynamics && world.state_dynamics.own_topic_enabled === false),
-      (value) => {
-        world.state_dynamics = world.state_dynamics || {};
-        world.state_dynamics.own_topic_enabled = value;
-      },
-      { hint: "「答应给他看照片」这种她自己还没做的事，她会记着并找机会做掉。" },
-    ),
-  );
-  [
-    ["同时最多记几件", "own_topic_max", 2, "多了她会变成一个待办清单。", "1"],
-    ["一件记几天", "own_topic_days", 3, "到期后清除：要么早已完成，要么她并不在意。", "1"],
-  ].forEach(([label, key, fallback, hint, step]) => {
-    profileSection._fields.appendChild(
-      inputField(
-        label,
-        num(world.state_dynamics && world.state_dynamics[key], fallback),
-        (value) => {
-          world.state_dynamics = world.state_dynamics || {};
-          world.state_dynamics[key] = Math.max(0, Math.round(num(value, fallback)));
-        },
-        { hint, type: "number", step },
-      ),
-    );
-  });
-  profileSection._fields.appendChild(
-    textareaField(
-      "称呼黑名单（一行一个）",
-      ((world.profile && world.profile.call_name_blacklist) || []).join("\n"),
-      (value) => {
-        world.profile = world.profile || {};
-        world.profile.call_name_blacklist = value
-          .split("\n")
-          .map((item) => item.trim())
-          .filter(Boolean);
-      },
-      {
-        rows: 3,
-        hint: "命中的称呼直接拒绝，她不会这么叫他。",
-      },
-    ),
-  );
-  profileSection._fields.appendChild(bondsEditor(world));
-  profileSection._fields.appendChild(levelsEditor(world));
+  profileBar.appendChild(profileJump);
+  profileSection._fields.appendChild(profileBar);
   form.appendChild(profileSection);
 
   /* --- 图片转述 --- */

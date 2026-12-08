@@ -624,13 +624,7 @@ function bindHistory() {
 }
 
 function openEventModal(focusId = "") {
-  const modal = $("event-modal");
-  if (!modal) return;
-  ui.eventModalOpen = true;
-  ui.eventModalFocus = focusId || "";
-  ui.eventModalOpenRows = new Set(focusId ? [focusId] : []);
-  modal.classList.remove("hidden");
-  renderEventModal(true);
+  openEventArchiveItem(focusId);
 }
 
 function closeEventModal() {
@@ -639,94 +633,603 @@ function closeEventModal() {
   ui.eventModalOpen = false;
 }
 
-function renderEventModal(force = false) {
-  const body = $("event-modal-body");
-  const hint = $("event-modal-hint");
-  if (!body) return;
-  const data = ui.events || {};
-  const threads = data.threads || [];
-  const sessionId = $("status-session") ? $("status-session").value : "";
-  const sig = `${sessionId}|${threads
-    .map((item) => `${item.id}:${item.status}:${item.step_count}:${item.updated_at}`)
-    .join(",")}`;
-  if (force && ui.renderSigs) ui.renderSigs.modal = "";
-  // 刷新时内容没变就不重画：不然滚动位置会跳回顶部、入场动画也会重放一遍
-  if (!renderOnce("modal", sig)) return;
-  const now = num(data.now, Date.now() / 1000);
-  const opened = ui.eventModalOpenRows || new Set();
-  body.innerHTML = "";
-  if (hint) {
-    hint.textContent = threads.length
-      ? "点一条展开看每一幕：她选了什么、判定如何、结果怎样。没完结的可以在这里手动推进或直接完结。"
-      : "还没有经历过什么事。上面「给她安排一件事」可以主动投递一件。";
-  }
-  threads.forEach((thread) => {
-    const meta = eventStatusMeta(thread);
-    const card = el("div", `event-history-row${opened.has(thread.id) ? " open" : ""}`);
-    const head = el("button", "event-history-head");
-    head.type = "button";
-    head.appendChild(el("span", "event-chevron", "▸"));
-    head.appendChild(el("span", "event-history-title", thread.title || "一件事"));
-    head.appendChild(eventBadge(meta.label, `status ${meta.cls}`));
-    if (thread.tier_label) head.appendChild(eventBadge(thread.tier_label, "tier"));
-    head.appendChild(
-      el(
-        "span",
-        "event-history-meta muted",
-        [thread.place_name, `${thread.step_count || 0} 幕`, eventClockText(thread.opened_at)]
-          .filter(Boolean)
-          .join(" · "),
-      ),
-    );
-    head.addEventListener("click", () => {
-      if (opened.has(thread.id)) opened.delete(thread.id);
-      else opened.add(thread.id);
-      ui.eventModalOpenRows = opened;
-      card.classList.toggle("open", opened.has(thread.id));
-      if (opened.has(thread.id) && head.scrollIntoView) {
-        // 展开后把它滚进可见区域：内容多的时候不至于"展开了一屏外的东西"
-        head.scrollIntoView({ block: "nearest" });
-      }
-    });
-    card.appendChild(head);
+function renderEventModal() {
+  renderEventArchive(ui.events || {});
+}
 
-    const wrap = el("div", "event-history-panel");
-    const inner = el("div", "event-history-inner");
-    if (thread.hook) inner.appendChild(el("p", "event-hook", thread.hook));
-    inner.appendChild(eventTimeline(thread.steps));
-    if (thread.line) inner.appendChild(el("p", "event-history-line", `她自己的账：${thread.line}`));
-    if (thread.pending_followup) {
-      inner.appendChild(
+/** 切事件页的四个页签：当前动态 / 事件档案 / 能力底子 / 题材与规则。 */
+function showEventPane(name) {
+  const keys = ["live", "archive", "abilities", "rules"];
+  const key = keys.includes(name) ? name : "live";
+  ui.eventPane = key;
+  const seg = $("event-seg");
+  if (seg && typeof seg.querySelectorAll === "function") {
+    Array.from(seg.querySelectorAll("button[data-seg]")).forEach((button) => {
+      button.classList.toggle("on", button.dataset.seg === key);
+    });
+  }
+  keys.forEach((item) => {
+    const pane = $(`event-pane-${item}`);
+    if (pane) pane.classList.toggle("hidden", item !== key);
+  });
+  if (key === "abilities") {
+    const data = ui.events || {};
+    const abilityBox = $("status-abilities");
+    const barsBox = $("event-ability-bars");
+    if (abilityBox) {
+      let barCtrl = null;
+      const radarCtrl = renderAbilityRadar(abilityBox, data.abilities || {}, {
+        animateFromZero: true,
+        onHover: (k) => {
+          if (barCtrl && typeof barCtrl.highlight === "function") barCtrl.highlight(k);
+        },
+      });
+      if (barsBox) barCtrl = renderAbilityBars(barsBox, data, radarCtrl);
+    }
+  } else if (key === "rules") {
+    renderEventRulesPanel();
+  }
+  return key;
+}
+
+/** 点击近期线索或跳转事件档案，自动切到「事件档案」并展开对应条目。 */
+function openEventArchiveItem(threadId = "") {
+  const opened = (ui.eventArchiveOpenRows = ui.eventArchiveOpenRows || new Set());
+  if (threadId) opened.add(threadId);
+  showEventPane("archive");
+  renderEventArchive(ui.events || {});
+  if (threadId) {
+    const target = document.querySelector(`.event-archive-card[data-thread-id="${threadId}"]`);
+    if (target && target.scrollIntoView) {
+      target.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }
+}
+
+/** 事件页顶部状态条（系统开关 / 进行中状态 / 现实后遗症计数）。 */
+function renderEventHead(data) {
+  const head = $("event-head");
+  if (!head) return;
+  const info = data && typeof data === "object" ? data : {};
+  const threads = Array.isArray(info.threads) ? info.threads : [];
+  const active = threads.find((item) => item.is_active && item.status === "open") || null;
+  const aftermaths = Array.isArray(info.aftermaths) ? info.aftermaths : [];
+  const worldEvents = (ui.config && ui.config.world && ui.config.world.events) || {};
+  const enabled = info.enabled !== undefined ? info.enabled !== false : worldEvents.enabled !== false;
+
+  head.innerHTML = "";
+  head.appendChild(el("span", "chip", enabled ? "事件系统：已开启" : "事件系统：已关闭"));
+  head.appendChild(
+    el("span", "chip", active ? `正在发生：${active.title || "一件事"}` : "当前状态：风平浪静"),
+  );
+  if (aftermaths.length) {
+    head.appendChild(el("span", "chip", `现实后遗症：${aftermaths.length} 条生效中`));
+  }
+}
+
+/** 渲染现实后遗症卡片（没有生效条目时整张隐藏）。 */
+function renderEventAftermaths(data) {
+  const card = $("event-aftermaths-card");
+  const box = $("event-aftermaths");
+  if (!card || !box) return;
+  const info = data && typeof data === "object" ? data : {};
+  const now = num(info.now, Date.now() / 1000);
+  const items = Array.isArray(info.aftermaths) ? info.aftermaths : [];
+  card.classList.toggle("hidden", !items.length);
+  box.innerHTML = "";
+  items.forEach((item) => {
+    const chip = el("div", "event-aftermath-chip");
+    chip.appendChild(el("span", "", String(item.label || "")));
+    if (num(item.expires_at, 0) > now) {
+      chip.appendChild(
+        el("span", "event-aftermath-ttl", `余 ${eventWaitText(item.expires_at, now)}`),
+      );
+    }
+    box.appendChild(chip);
+  });
+}
+
+/** 渲染右侧能力明细进度条（支持与左侧雷达图双向悬浮联动）。 */
+function renderAbilityBars(box, data, radarCtrl) {
+  if (!box) return { highlight: () => {} };
+  const abilities = (data && data.abilities) || {};
+  const spent = (data && data.ability_spent_today) || {};
+  const dayNote = $("event-ability-day-note");
+  if (dayNote) {
+    const dayStr = String((data && data.ability_day) || "").trim();
+    dayNote.textContent = dayStr ? `统计日：${dayStr}` : "";
+  }
+  box.innerHTML = "";
+  const rowMap = {};
+  RADAR_KEYS.forEach((key) => {
+    const item = abilities[key] || {};
+    const val = Math.max(0, Math.min(1, num(item.value, 0)));
+    const row = el("div", "event-ability-bar-row");
+    row.dataset.abilityKey = key;
+
+    const head = el("div", "event-ability-bar-head");
+    head.appendChild(el("span", "event-ability-bar-title", item.label || key));
+    head.appendChild(el("span", "event-ability-bar-num", val.toFixed(2)));
+    row.appendChild(head);
+
+    const track = el("div", "event-ability-track");
+    const fill = el("div", "event-ability-fill");
+    fill.style.width = `${Math.round(val * 100)}%`;
+    track.appendChild(fill);
+    row.appendChild(track);
+
+    const subBits = [];
+    if (item.hint) subBits.push(item.hint);
+    const usedToday = num(spent[key], 0);
+    if (usedToday > 0) subBits.push(`今日事件消耗 ${usedToday}`);
+    if (subBits.length) {
+      row.appendChild(el("div", "event-ability-hint", subBits.join(" · ")));
+    }
+
+    row.addEventListener("mouseenter", () => {
+      if (radarCtrl && typeof radarCtrl.highlight === "function") radarCtrl.highlight(key);
+    });
+    row.addEventListener("mouseleave", () => {
+      if (radarCtrl && typeof radarCtrl.highlight === "function") radarCtrl.highlight(null);
+    });
+
+    box.appendChild(row);
+    rowMap[key] = row;
+  });
+  return {
+    highlight: (activeKey) => {
+      Object.entries(rowMap).forEach(([k, node]) => {
+        node.classList.toggle("is-active", k === activeKey);
+      });
+    },
+  };
+}
+
+/** 渲染「事件档案」页签：搜索框（保持焦点） + 状态筛选胶囊 + 可展开时间线卡片。 */
+function renderEventArchive(data) {
+  const host = $("event-archive-panel");
+  if (!host) return;
+  const info = data && typeof data === "object" ? data : {};
+  const threads = Array.isArray(info.threads) ? info.threads : [];
+  const now = num(info.now, Date.now() / 1000);
+  const filter = (ui.eventArchiveFilter = ui.eventArchiveFilter || { query: "", filter: "all" });
+  const opened = (ui.eventArchiveOpenRows = ui.eventArchiveOpenRows || new Set());
+
+  // 首次构建搜索栏 + 容器（不销毁 input，防止输入中文时失焦）
+  let listHost = host.querySelector(".event-archive-list");
+  let pillsWrap = host.querySelector(".ui-filter-pills");
+  if (!listHost) {
+    host.innerHTML = "";
+    const filterBar = el("div", "ui-filter-bar");
+    const searchInput = document.createElement("input");
+    searchInput.type = "search";
+    searchInput.className = "ui-filter-search";
+    searchInput.placeholder = "搜索事件标题、起因、地点或题材…";
+    searchInput.value = filter.query || "";
+    searchInput.addEventListener("input", () => {
+      filter.query = searchInput.value;
+      paintArchiveList();
+    });
+    filterBar.appendChild(searchInput);
+
+    pillsWrap = el("div", "ui-filter-pills");
+    [
+      ["all", "全部"],
+      ["open", "进行中"],
+      ["closed", "已完结"],
+      ["big", "大事件"],
+    ].forEach(([key, label]) => {
+      const btn = el("button", "ui-filter-pill", label);
+      btn.type = "button";
+      btn.dataset.filter = key;
+      btn.addEventListener("click", () => {
+        filter.filter = key;
+        paintArchiveList();
+      });
+      pillsWrap.appendChild(btn);
+    });
+    filterBar.appendChild(pillsWrap);
+    host.appendChild(filterBar);
+
+    listHost = el("div", "event-archive-list");
+    host.appendChild(listHost);
+  }
+
+  function paintArchiveList() {
+    const counts = {
+      all: threads.length,
+      open: threads.filter((t) => t.status === "open").length,
+      closed: threads.filter((t) => t.status === "closed").length,
+      big: threads.filter((t) => t.tier === "big" || t.critical).length,
+    };
+    const labels = { all: "全部", open: "进行中", closed: "已完结", big: "大事件" };
+    if (pillsWrap) {
+      Array.from(pillsWrap.querySelectorAll("button")).forEach((btn) => {
+        const k = btn.dataset.filter;
+        btn.classList.toggle("on", filter.filter === k);
+        btn.textContent = `${labels[k] || k} (${counts[k] ?? 0})`;
+      });
+    }
+
+    const kw = String(filter.query || "").trim().toLowerCase();
+    const matched = threads.filter((thread) => {
+      if (filter.filter === "open" && thread.status !== "open") return false;
+      if (filter.filter === "closed" && thread.status !== "closed") return false;
+      if (filter.filter === "big" && thread.tier !== "big" && !thread.critical) return false;
+      if (!kw) return true;
+      const stepTxt = (thread.steps || []).map((s) => `${s.desc || ""} ${s.result || ""}`).join(" ");
+      const hay = `${thread.title || ""} ${thread.hook || ""} ${thread.place_name || ""} ${thread.genre || ""} ${stepTxt}`.toLowerCase();
+      return hay.includes(kw);
+    });
+
+    listHost.innerHTML = "";
+    if (!threads.length) {
+      listHost.appendChild(
+        el("div", "ui-empty-note", "还没有经历过什么事；在「当前动态」顶部可直接投递一件。"),
+      );
+      return;
+    }
+    if (!matched.length) {
+      listHost.appendChild(el("div", "ui-empty-note", "没有符合筛选条件的事件。"));
+      return;
+    }
+
+    matched.forEach((thread) => {
+      const meta = eventStatusMeta(thread);
+      const card = document.createElement("details");
+      card.className = "event-archive-card";
+      card.dataset.threadId = String(thread.id || "");
+      card.open = opened.has(thread.id);
+      card.addEventListener("toggle", () => {
+        if (card.open) opened.add(thread.id);
+        else opened.delete(thread.id);
+      });
+
+      const head = document.createElement("summary");
+      head.className = "event-archive-head";
+      const left = el("div", "agent-item-title-row");
+      left.appendChild(el("span", `agent-dot ${meta.cls === "ok" ? "ok" : meta.cls === "warn" ? "warn" : meta.cls === "run" ? "run" : ""}`));
+      left.appendChild(el("span", "agent-item-title", thread.title || "一件事"));
+      left.appendChild(eventBadge(meta.label, `status ${meta.cls}`));
+      if (thread.tier_label) left.appendChild(eventBadge(thread.tier_label, "tier"));
+      if (thread.critical) left.appendChild(eventBadge("危险", "danger"));
+      head.appendChild(left);
+
+      head.appendChild(
         el(
-          "p",
-          "event-history-note muted",
-          `还没完的是「${thread.pending_followup}」· 下一幕 ${eventWaitText(thread.next_step_at, now)}后`,
+          "span",
+          "agent-item-meta",
+          [thread.place_name, `${thread.step_count || 0} 幕`, eventClockText(thread.opened_at)]
+            .filter(Boolean)
+            .join(" · "),
         ),
       );
-    }
-    if (thread.status === "closed") {
-      inner.appendChild(
-        el("p", "event-history-note muted", `完结于 ${eventClockText(thread.closed_at || thread.updated_at)}`),
-      );
-    }
-    const actions = el("div", "event-history-actions");
-    if (thread.can_advance) {
-      const advance = el("button", "ghost small", "立即推进一幕");
-      advance.type = "button";
-      advance.addEventListener("click", () => eventAction("advance_event", thread.id));
-      actions.appendChild(advance);
-    }
-    if (thread.can_close) {
-      const close = el("button", "danger small", "立刻完结");
-      close.type = "button";
-      close.addEventListener("click", () => closeEventThread(thread));
-      actions.appendChild(close);
-    }
-    if (actions.childNodes.length) inner.appendChild(actions);
-    wrap.appendChild(inner);
-    card.appendChild(wrap);
-    body.appendChild(card);
+      card.appendChild(head);
+
+      const body = el("div", "event-archive-body");
+      if (thread.hook) body.appendChild(el("p", "event-hook event-hook-quote", thread.hook));
+      body.appendChild(eventTimeline(thread.steps));
+      if (thread.line) body.appendChild(el("p", "event-history-line", `事件小结：${thread.line}`));
+      if (thread.pending_followup) {
+        body.appendChild(
+          el(
+            "p",
+            "event-history-note muted",
+            `待续线索：「${thread.pending_followup}」· 下一幕 ${eventWaitText(thread.next_step_at, now)}后`,
+          ),
+        );
+      }
+      if (thread.status === "closed") {
+        body.appendChild(
+          el("p", "event-history-note muted", `完结于 ${eventClockText(thread.closed_at || thread.updated_at)}`),
+        );
+      }
+      const actions = el("div", "event-history-actions");
+      if (thread.can_advance) {
+        const advance = el("button", "ghost small", "立即推进一幕");
+        advance.type = "button";
+        advance.addEventListener("click", () => eventAction("advance_event", thread.id));
+        actions.appendChild(advance);
+      }
+      if (thread.can_close) {
+        const close = el("button", "danger small", "立刻完结");
+        close.type = "button";
+        close.addEventListener("click", () => closeEventThread(thread));
+        actions.appendChild(close);
+      }
+      if (actions.childNodes.length) body.appendChild(actions);
+      card.appendChild(body);
+      listHost.appendChild(card);
+    });
+  }
+
+  paintArchiveList();
+}
+
+/** 将「每小时次数」实时折算为易懂的时间间隔文本。 */
+function formatEventFreqInterval(perHour) {
+  const v = Number(perHour);
+  if (!Number.isFinite(v) || v <= 0) return "已关闭随机触发";
+  if (v === 1) return "约每 1 小时 1 次";
+  if (v > 1) return `约每 ${Math.max(1, Math.round(60 / v))} 分钟 1 次`;
+  const hours = 1 / v;
+  if (hours < 24) return `约每 ${hours.toFixed(1).replace(/\.0$/, "")} 小时 1 次`;
+  return `约每 ${(hours / 24).toFixed(1).replace(/\.0$/, "")} 天 1 次`;
+}
+
+/** 渲染「题材与规则」页签：把原本塞在全局设置里的事件开关/频率/题材权重整洁迁入。 */
+function renderEventRulesPanel() {
+  const host = $("event-rules-panel");
+  if (!host || !ui.config || !ui.config.world) return;
+  const world = ui.config.world;
+  world.events = world.events || {};
+  host.innerHTML = "";
+
+  const card = el("div", "card agent-card agent-card-wide");
+  card.appendChild(el("h2", "", "题材与触发规则"));
+
+  const syncAll = () => {
+    markDirty();
+    renderEventHead(ui.events || {});
+    if (typeof renderSettings === "function") renderSettings();
+  };
+
+  // 顶部总开关 + 当前风格徽章
+  const bar = el("div", "agent-cfg-bar");
+  const barLeft = el("div", "agent-tool-topbar-left");
+  barLeft.appendChild(el("span", "ui-tool-label", "启用事件系统"));
+  barLeft.appendChild(
+    uiSwitchControl(world.events.enabled !== false, (value) => {
+      world.events.enabled = !!value;
+      groups.classList.toggle("is-disabled", world.events.enabled === false);
+      syncAll();
+    }),
+  );
+  const matchedPreset = EVENT_GENRE_STYLE_PRESETS.find((p) =>
+    genreStyleMatches(world.events.genres, p),
+  );
+  barLeft.appendChild(
+    el(
+      "span",
+      "agent-count-pill",
+      matchedPreset ? `风格：${matchedPreset.label}` : "风格：自定义权重",
+    ),
+  );
+  bar.appendChild(barLeft);
+
+  const presetWrap = el("div", "agent-preset-bar");
+  presetWrap.appendChild(el("span", "muted", "一键风格："));
+  EVENT_GENRE_STYLE_PRESETS.forEach((preset) => {
+    const btn = el("button", "agent-preset-btn", preset.label);
+    btn.type = "button";
+    btn.title = preset.desc;
+    btn.addEventListener("click", () => {
+      applyGenreStyle(world, preset);
+      syncAll();
+      renderEventRulesPanel();
+      toast(`已切换为「${preset.label}」事件权重（自定义题材已保留）`);
+    });
+    presetWrap.appendChild(btn);
   });
+  bar.appendChild(presetWrap);
+  card.appendChild(bar);
+
+  const groups = el(
+    "div",
+    world.events.enabled === false ? "agent-cfg-groups is-disabled" : "agent-cfg-groups",
+  );
+
+  // ① 核心规则卡片网格
+  const ruleSec = el("div", "ui-tool-section");
+  ruleSec.appendChild(el("h3", "ui-tool-section-title", "触发与互动规则"));
+  const ruleGrid = el("div", "ui-tool-grid");
+  [
+    ["while_busy", "持续动作期间允许触发", "book", "进行看书、做饭、发呆等持续动作时也可触发事件；关闭后仅在空闲时触发。", true],
+    ["in_sleep", "睡眠期间允许触发", "history", "默认关闭，避免睡眠状态下触发事件造成违和。", false],
+    ["event_into_chat_log", "事件记录写入上下文", "file_text", "将已发生的事件摘要写入上下文，便于后续对话自然提及。", true],
+    ["result_emotion", "判定结果影响情绪", "sparkles", "成功与大成功小幅提升情绪，失败则轻微下调情绪。", true],
+    ["schedule_gate", "日程冲突时优先权衡事件", "map", "处理事件期间遇到睡眠或移动类日程时，由角色权衡照常执行或推迟。", true],
+    ["intervene_enabled", "允许向群聊发起求助", "send", "遇到需决策的重大事件时向群聊征求意见，超时后自行决策。", true],
+    ["suggest_tools", "群友建议影响事件判定", "wrench", "群友提供的建议与思路会影响事件走向及判定成功率。", true],
+  ].forEach(([key, label, icon, desc, defVal]) => {
+    const checked = defVal ? world.events[key] !== false : world.events[key] === true;
+    ruleGrid.appendChild(
+      uiToolCard({
+        icon,
+        label,
+        desc,
+        checked,
+        onChange: (val) => {
+          world.events[key] = !!val;
+          syncAll();
+        },
+      }),
+    );
+  });
+  ruleSec.appendChild(ruleGrid);
+  groups.appendChild(ruleSec);
+
+  // ② 触发频率与播报策略（三档清晰卡片 + 实时频率折算）
+  const freqSec = el("div", "ui-tool-section");
+  freqSec.appendChild(el("h3", "ui-tool-section-title", "触发频率与播报策略"));
+  freqSec.appendChild(
+    el(
+      "p",
+      "ui-tool-section-sub",
+      "按「微事件 / 小事件 / 大事件」三档分别控制平均每小时触发期望与群聊播报时机，填 0 表示关闭该档随机触发。",
+    ),
+  );
+  const lifeRichLevel = (() => {
+    const knob = typeof KNOBS !== "undefined" ? KNOBS.find((item) => item.id === "life_rich") : null;
+    return (knob && knob.levels && knob.levels[2]) || {};
+  })();
+  const SHARE_CHOICES = [
+    ["silent", "静默记录（不发言）"],
+    ["nodes", "仅开场与结案发言"],
+    ["always", "每幕均发言"],
+  ];
+
+  const tierGrid = el("div", "event-rules-grid-3");
+  [
+    {
+      title: "微事件",
+      desc: "仅更新内部状态与记忆，轻量记录日常细节。",
+      freqKey: "micro_per_hour",
+      shareKey: "share_micro",
+      shareFallback: "silent",
+    },
+    {
+      title: "小事件",
+      desc: "触发单次决策与能力判定，影响情绪与记忆。",
+      freqKey: "small_per_hour",
+      shareKey: "share_small",
+      shareFallback: "nodes",
+    },
+    {
+      title: "大事件",
+      desc: "多幕持续推进，可主动播报或向群聊求助。",
+      freqKey: "big_per_hour",
+      shareKey: "share_big",
+      shareFallback: "always",
+    },
+  ].forEach((tier) => {
+    const tierCard = el("div", "event-tier-card");
+    const initFreq = world.events[tier.freqKey] ?? lifeRichLevel[`events.${tier.freqKey}`] ?? 0;
+
+    const tierHead = el("div", "event-tier-head");
+    tierHead.appendChild(el("strong", "", tier.title));
+    const freqPill = el("span", "event-freq-pill", formatEventFreqInterval(initFreq));
+    tierHead.appendChild(freqPill);
+    tierCard.appendChild(tierHead);
+    tierCard.appendChild(el("p", "ui-tool-section-sub", tier.desc));
+
+    const freqFieldWrap = inputField(
+      "触发频率（次/小时）",
+      initFreq,
+      (value) => {
+        const next = Math.max(0, Math.min(12, Number(value) || 0));
+        world.events[tier.freqKey] = next;
+        freqPill.textContent = formatEventFreqInterval(next);
+        syncAll();
+      },
+      { type: "number", min: "0", max: "12", step: "0.01" },
+    );
+    const freqInput = freqFieldWrap.querySelector("input");
+    if (freqInput) {
+      freqInput.addEventListener("input", () => {
+        freqPill.textContent = formatEventFreqInterval(freqInput.value);
+      });
+    }
+    tierCard.appendChild(freqFieldWrap);
+
+    const curShare = String(world.events[tier.shareKey] || tier.shareFallback);
+    const knownShare = SHARE_CHOICES.some(([v]) => v === curShare);
+    tierCard.appendChild(
+      selectField(
+        "群聊播报策略",
+        knownShare ? curShare : tier.shareFallback,
+        SHARE_CHOICES,
+        (value) => {
+          world.events[tier.shareKey] = value;
+          syncAll();
+        },
+        {},
+      ),
+    );
+    tierGrid.appendChild(tierCard);
+  });
+  freqSec.appendChild(tierGrid);
+  groups.appendChild(freqSec);
+
+  // ③ 题材权重与尺度红线
+  const genreSec = el("div", "ui-tool-section");
+  genreSec.appendChild(el("h3", "ui-tool-section-title", "题材权重与边界"));
+  const genreWrap = el("div", "agent-cfg-group");
+  genreWrap.appendChild(genreEditor(world));
+  const boundsRow = el("div", "agent-cfg-row");
+  boundsRow.style.marginTop = "10px";
+  boundsRow.appendChild(
+    textareaField(
+      "题材尺度边界（可选）",
+      world.events.genre_scale || "",
+      (value) => {
+        world.events.genre_scale = value;
+        syncAll();
+      },
+      { hint: "例如「不要写受伤」，会写入生成提示词。", rows: 2 },
+    ),
+  );
+  boundsRow.appendChild(
+    textareaField(
+      "禁止生成的事件红线（每行一条）",
+      (world.events.red_lines || []).join("\n"),
+      (value) => {
+        world.events.red_lines = value
+          .split("\n")
+          .map((item) => item.trim())
+          .filter(Boolean);
+        syncAll();
+      },
+      { hint: "例如「不写自伤」「不写违法的事」。", rows: 2 },
+    ),
+  );
+  genreWrap.appendChild(boundsRow);
+  genreSec.appendChild(genreWrap);
+  groups.appendChild(genreSec);
+
+  // ④ 配图与投递权限（折叠高级参数）
+  const adv = document.createElement("details");
+  adv.className = "agent-tech-details";
+  const advSum = document.createElement("summary");
+  advSum.textContent = "配图概率与投递权限（高级参数）";
+  adv.appendChild(advSum);
+  const advGrid = el("div", "agent-cfg-row");
+  advGrid.style.marginTop = "10px";
+  advGrid.appendChild(
+    selectField(
+      "指令投递事件权限（/vw event）",
+      world.events.event_actor === "all" ? "all" : "admin",
+      [
+        ["admin", "仅管理员（默认）"],
+        ["all", "所有群成员"],
+      ],
+      (value) => {
+        world.events.event_actor = value === "all" ? "all" : "admin";
+        syncAll();
+      },
+      {},
+    ),
+  );
+  advGrid.appendChild(
+    inputField(
+      "单幕配图概率（0 ~ 1）",
+      num(world.events.photo_tendency ?? world.events.photo_chance, 0.3),
+      (value) => {
+        world.events.photo_tendency = num(value, 0.3);
+        syncAll();
+      },
+      { type: "number", min: "0", max: "1", step: "0.05" },
+    ),
+  );
+  advGrid.appendChild(
+    inputField(
+      "单事件配图上限（张）",
+      num(world.events.photo_max_per_event, 3),
+      (value) => {
+        world.events.photo_max_per_event = num(value, 3);
+        syncAll();
+      },
+      { type: "number", min: "0", max: "20", step: "1" },
+    ),
+  );
+  adv.appendChild(advGrid);
+  groups.appendChild(adv);
+
+  card.appendChild(groups);
+  card.appendChild(
+    el("p", "ui-tool-section-sub", "改动会在点击右上角「保存」后写入配置并热重载。"),
+  );
+  host.appendChild(card);
 }
 
 async function closeEventThread(thread) {
@@ -798,17 +1301,32 @@ async function loadEvents() {
 function renderEventsPanel() {
   const data = ui.events || {};
   const abilityBox = $("status-abilities");
+  const barsBox = $("event-ability-bars");
   const listBox = $("status-events");
   const hintBox = $("event-hint");
-  if (!abilityBox || !listBox) return;
+  if (!listBox) return;
   const sessionId = $("status-session") ? $("status-session").value : "";
   const threads = data.threads || [];
   const threadSig = threads
     .map((item) => `${item.id}:${item.status}:${item.step_count}:${item.updated_at}`)
     .join(",");
 
+  renderEventHead(data);
+  renderEventAftermaths(data);
+
   const radarSig = `${sessionId}|${RADAR_KEYS.map((key) => num((data.abilities || {})[key]?.value, 0)).join(",")}`;
-  if (renderOnce("radar", radarSig)) renderAbilityRadar(abilityBox, data.abilities || {});
+  if (abilityBox && renderOnce("radar", radarSig)) {
+    let barCtrl = null;
+    const radarCtrl = renderAbilityRadar(abilityBox, data.abilities || {}, {
+      onHover: (k) => {
+        if (barCtrl && typeof barCtrl.highlight === "function") barCtrl.highlight(k);
+      },
+    });
+    if (barsBox) barCtrl = renderAbilityBars(barsBox, data, radarCtrl);
+  } else if (barsBox && !barsBox.childElementCount) {
+    renderAbilityBars(barsBox, data, null);
+  }
+
   const active = threads.find((item) => item.is_active && item.status === "open") || null;
   const currentSig = active
     ? [
@@ -827,30 +1345,27 @@ function renderEventsPanel() {
   if (renderOnce("current", currentSig)) {
     renderCurrentEvent($("event-current"), $("event-current-badge"), data);
   } else if (active && ui.eventNoteNode) {
-    // 结构没变、只有"还有多久"在走：只改那一行字，不重画整块
     ui.eventNoteNode.textContent = currentEventNote(
       active,
       data.pending_help || {},
       num(data.now, Date.now() / 1000),
     );
   }
-  if (renderOnce("recent", `${sessionId}|${threadSig}`)) {
-    renderRecentThreads(listBox, data);
-  }
+  renderRecentThreads(listBox, data);
+  renderEventArchive(data);
+  renderEventRulesPanel();
+
   const countBox = $("event-history-count");
   if (countBox) countBox.textContent = String(threads.length);
-  const historyButton = $("event-history");
-  if (historyButton) historyButton.disabled = !threads.length;
-  if (ui.eventModalOpen) renderEventModal();
-
-  renderRecentThreads(listBox, data);
+  const archiveBtn = $("event-goto-archive");
+  if (archiveBtn) archiveBtn.disabled = !threads.length;
 
   if (hintBox) {
     hintBox.textContent = data.enabled === false
-      ? "事件系统关着（在「全局设置 → 世界与事件 → 事件」里打开）。"
-      : "她遇上的事都是按当前场景现编的；投递的事件会立刻发生，也会进日志。" +
-        "雷达图是她的底子（只有事件结果会改它），每一幕的细节在上面的「现在这件事」和历史事件里。";
+      ? "事件系统当前已关闭，可在「题材与规则」页签开启。"
+      : "投递的事件会立即发生并写入记忆；详细分幕、搜索筛选在「事件档案」，能力雷达与明细在「能力底子」。";
   }
+  showEventPane(ui.eventPane || "live");
 }
 
 function formatCountdown(until) {
