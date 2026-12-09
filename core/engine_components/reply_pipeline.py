@@ -1954,6 +1954,7 @@ class ReplySubsystem(EngineComponent):
                     include_superseded=memory_supersede.wants_history(
                         str(getattr(ctx, "text", "") or "")
                     ),
+                    source="reply",
                 )
                 # 「你查过的事」（用户：「查了某个梗什么意思……聊天记录刷掉她就不记得」）：
                 # 用这一句用户消息去认，命中了才附加那一段（没命中它整段不存在）。
@@ -2032,25 +2033,19 @@ class ReplySubsystem(EngineComponent):
                     max_messages=say_limit,
                     reasoning=True,
                     style_block=style_text,
-                    hidden_actions=blocked_actions,
-                    session_directory=self.session_directory(
-                        state, current=ctx.session_id
+                    **self._stable_prompt_kwargs(
+                        state,
+                        current_session=ctx.session_id,
+                        blocked_actions=blocked_actions,
                     ),
                     current_session=ctx.session_id,
                     session_labels=self.session_labels(state),
                     chat_images=dict(ctx.image_marks or {}),
                     meme_images=list(ctx.meme_images or []),
-                    # M3：只广告"这一轮真会认"的表情包动作（总开关关着 = 空集，
-                    # 于是第 4 层与"系统没有这套东西"逐字节一致）
-                    meme_actions=self._meme_prompt_action_ids(blocked_actions),
-                    # B3：`agent_task` 同一套口径（总开关关着 / 一个工具都没放出来
-                    # = 空集，那一行一个字都不出现）
-                    agent_actions=self._agent_prompt_action_ids(blocked_actions),
                     profile_text=self.profile_block(state, ctx),
                     samples=self.voice_sample_lines(
                         state, ctx.session_id, signal=self.tone_signal(state, ctx.text)
                     ),
-                    json_fields=self.extensions.json_fields(),
                     # 用户 m21391：第 5 层（时间/天气/地点/手上/心情/记忆/最近的事）挪到
                     # user 消息最前面——每轮都变的东西留在 system 里，等于把最贵的部分
                     # 放在最容易失效的位置，还会连带废掉别的插件注入的 system 前缀。

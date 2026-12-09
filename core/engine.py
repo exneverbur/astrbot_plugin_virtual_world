@@ -2491,6 +2491,15 @@ class VirtualWorldEngine:
     def session_directory(self, state: WorldState, current: str='') -> str:
         return subsystems_for(self).sessions.session_directory(state, current)
 
+    def session_directory_static(self, state: WorldState) -> str:
+        return subsystems_for(self).sessions.session_directory_static(state)
+
+    def session_directory_runtime(self, state: WorldState, current: str='') -> str:
+        return subsystems_for(self).sessions.session_directory_runtime(state, current)
+
+    def _stable_prompt_kwargs(self, state: WorldState, *, current_session: str='', blocked_actions: set[str] | None=None, include_meme: bool=True, agent_actions_override: set[str] | None=None) -> dict[str, Any]:
+        return subsystems_for(self).topic_pipeline._stable_prompt_kwargs(state, current_session=current_session, blocked_actions=blocked_actions, include_meme=include_meme, agent_actions_override=agent_actions_override)
+
     def _dm_people_line(self, state: WorldState) -> str:
         return subsystems_for(self).sessions._dm_people_line(state)
 
@@ -3670,8 +3679,14 @@ class VirtualWorldEngine:
         queue = getattr(self, 'memory_index_queue', None)
         return await queue.drain(limit=limit) if queue is not None else 0
 
-    async def recall_memories_for_reply(self, *, session_id: str, persona_id: str='', node_id: str='', focus_user: str='', query: str='', limit: int=5, exclude_action_scenes: bool=True, include_superseded: bool=False, now: float | None=None) -> tuple[list[Any], str]:
-        return await subsystems_for(self).topic_pipeline.recall_memories_for_reply(session_id=session_id, persona_id=persona_id, node_id=node_id, focus_user=focus_user, query=query, limit=limit, exclude_action_scenes=exclude_action_scenes, include_superseded=include_superseded, now=now)
+    async def recall_memories_for_reply(self, *, session_id: str, persona_id: str='', node_id: str='', focus_user: str='', query: str='', limit: int=5, exclude_action_scenes: bool=True, include_superseded: bool=False, now: float | None=None, source: str='') -> tuple[list[Any], str]:
+        return await subsystems_for(self).topic_pipeline.recall_memories_for_reply(session_id=session_id, persona_id=persona_id, node_id=node_id, focus_user=focus_user, query=query, limit=limit, exclude_action_scenes=exclude_action_scenes, include_superseded=include_superseded, now=now, source=source)
+
+    def memory_recall_traces(self, *, session_ids: list[str] | tuple[str, ...] | None=None, limit: int=30) -> list[dict[str, Any]]:
+        return subsystems_for(self).topic_pipeline.memory_recall_traces(session_ids=session_ids, limit=limit)
+
+    def clear_memory_recall_traces(self, *, session_ids: list[str] | tuple[str, ...] | None=None) -> int:
+        return subsystems_for(self).topic_pipeline.clear_memory_recall_traces(session_ids=session_ids)
 
     def memory_warm_state(self) -> dict[str, Any]:
         return subsystems_for(self).topic_pipeline.memory_warm_state()

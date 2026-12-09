@@ -204,6 +204,40 @@ class MemoryController(BaseController):
             imported += 1
         return json_response({"ok": True, "imported": imported})
 
+    async def api_memory_recall_traces(self):
+        guard = self._guard()
+        if guard is not None:
+            return guard
+        session_raw = request.query.get("session", "") or ""
+        session_ids = self._memory_sessions(session_raw) or None
+        try:
+            limit = int(request.query.get("limit", 30) or 30)
+        except (TypeError, ValueError):
+            limit = 30
+        limit = max(1, min(limit, 80))
+        reader = getattr(self.engine, "memory_recall_traces", None)
+        traces = reader(session_ids=session_ids, limit=limit) if callable(reader) else []
+        ready_fn = getattr(self.engine, "_memory_semantic_ready", None)
+        semantic_ready = bool(ready_fn()) if callable(ready_fn) else False
+        return json_response(
+            {
+                "ok": True,
+                "traces": traces,
+                "semantic_ready": semantic_ready,
+            }
+        )
+
+    async def api_memory_recall_traces_clear(self):
+        payload = await request.json(default={}) or {}
+        guard = self._guard(payload)
+        if guard is not None:
+            return guard
+        session_raw = str(payload.get("session") or request.query.get("session", "") or "")
+        session_ids = self._memory_sessions(session_raw) or None
+        clear_fn = getattr(self.engine, "clear_memory_recall_traces", None)
+        removed = int(clear_fn(session_ids=session_ids) or 0) if callable(clear_fn) else 0
+        return json_response({"ok": True, "removed": removed})
+
     async def api_prompt(self):
         guard = self._guard()
         if guard is not None:

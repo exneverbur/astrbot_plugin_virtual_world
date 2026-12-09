@@ -80,7 +80,7 @@ const ui = {
   contactDetailTab: "facts", // "facts" | "fields" | "grudge"
   contactFactFilter: "all", // "all" | 具体 kind
   // 记忆库：子页签、缓存列表、筛选与分页状态
-  memoryPane: "list", // "list" | "summaries" | "knowledge" | "rules"
+  memoryPane: "list", // "list" | "summaries" | "knowledge" | "rules" | "trace"
   memoryItems: [],
   memoryStats: null,
   memoryTierFilter: "all", // "all" | "gist" | "raw"
@@ -88,6 +88,10 @@ const ui = {
   memoryShown: 30,
   memoryServerQuery: "",
   memoryLastConsolidate: "",
+  memoryTraceItems: [],
+  memoryTraceSemanticReady: false,
+  memoryTraceSelectedId: 0,
+  memoryTraceSourceFilter: "all",
   // 日志页：子页签、已加载列表、分类过滤、游标分页与当前选中条目
   logPane: "timeline", // "timeline" | "stream"
   logItems: [],

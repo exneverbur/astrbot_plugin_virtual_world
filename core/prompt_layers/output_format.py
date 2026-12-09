@@ -503,7 +503,9 @@ class OutputFormatLayer(PromptLayerComponent):
                 if answering
                 else ""
             )
-            + f"- say：只填 messages，是发到群聊的文本，最多 {max_messages} 条。\n"
+            # 缓存前缀稳定性（审计 #1）：不在此处写死随心情格子变化的 {max_messages}，
+            # 实际条数上限已在 user 侧「表达方式」中动态给出，解析层仍按 say_limit 截断。
+            + "- say：只填 messages，是发到群聊的文本（条数上限见本轮「表达方式」说明，别超）。\n"
             "  有人逗你、撒娇、开玩笑时**要接梗**：回敬一句、嘴上嫌弃手上配合、"
             "顺手做个小动作都行。\n"
             "  别像客服一样只把问题答完就完事——那样看着很呆，也不像你自己。\n"

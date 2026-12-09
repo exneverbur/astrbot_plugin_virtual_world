@@ -4562,6 +4562,12 @@ class VirtualWorldPlugin(Star):
     async def api_memory_import(self):
         return await web_for(self).memory.api_memory_import()
 
+    async def api_memory_recall_traces(self):
+        return await web_for(self).memory.api_memory_recall_traces()
+
+    async def api_memory_recall_traces_clear(self):
+        return await web_for(self).memory.api_memory_recall_traces_clear()
+
     def _growth_store(self):
         return web_for(self).agent_growth._growth_store()
 

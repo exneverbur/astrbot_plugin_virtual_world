@@ -1954,12 +1954,13 @@ function refreshMemoriesPage() {
   if (pane === "summaries") loadMemorySummaries();
   else if (pane === "knowledge") renderMemoryKnowledgePanel(true);
   else if (pane === "rules") renderMemoryRulesPanel();
+  else if (pane === "trace") loadMemoryRecallTraces();
   else loadMemories();
 }
 
-/** 切换记忆库子页签：记忆档案 / 会话摘要 / 知识卡 / 记忆规则。 */
+/** 切换记忆库子页签：记忆档案 / 会话摘要 / 知识卡 / 记忆规则 / 召回追踪。 */
 function showMemoryPane(name, forceRefresh = false) {
-  const allowed = ["list", "summaries", "knowledge", "rules"];
+  const allowed = ["list", "summaries", "knowledge", "rules", "trace"];
   const pane = allowed.includes(name) ? name : "list";
   ui.memoryPane = pane;
   document.querySelectorAll("#memory-seg button[data-seg]").forEach((btn) => {
@@ -1972,6 +1973,16 @@ function showMemoryPane(name, forceRefresh = false) {
   if (pane === "summaries") loadMemorySummaries();
   else if (pane === "knowledge") renderMemoryKnowledgePanel(forceRefresh);
   else if (pane === "rules") renderMemoryRulesPanel();
+  else if (pane === "trace") {
+    if (forceRefresh || !Array.isArray(ui.memoryTraceItems) || !ui.memoryTraceItems.length) {
+      loadMemoryRecallTraces();
+    } else {
+      renderMemoryRecallTraces({
+        traces: ui.memoryTraceItems,
+        semantic_ready: ui.memoryTraceSemanticReady,
+      });
+    }
+  }
   else if (forceRefresh || !ui.memoryStats) loadMemories();
 }
 
@@ -2770,5 +2781,411 @@ function renderMemoryRulesPanel() {
   bento.appendChild(dreamCard);
 
   host.appendChild(bento);
+}
+
+/* ---------------- 记忆召回追踪（双路 + 2跳联想 + 聚类 + 最终 Prompt） ---------------- */
+
+const MEMORY_TRACE_SOURCE_META = {
+  reply: { label: "被动回复", cls: "is-reply" },
+  followup: { label: "续说追问", cls: "is-followup" },
+  proactive: { label: "主动开口", cls: "is-proactive" },
+  plan: { label: "自主计划", cls: "is-plan" },
+  reminisce: { label: "主动回忆", cls: "is-reminisce" },
+};
+
+const MEMORY_TRACE_ORIGIN_META = {
+  hop1: { label: "1跳锚点", cls: "is-hop1" },
+  hop2: { label: "2跳联想", cls: "is-hop2" },
+  path_a: { label: "路A补位", cls: "is-path-a" },
+};
+
+const MEMORY_TRACE_MODE_META = {
+  assoc_2hop: { label: "双路 + 2跳联想", cls: "is-ok" },
+  sql_only: { label: "仅 SQL 路径 A", cls: "is-muted" },
+  empty_scope: { label: "作用域为空", cls: "is-muted" },
+  fallback: { label: "异常降级路径 A", cls: "is-warn" },
+};
+
+function traceSourceMeta(src) {
+  const key = String(src || "").trim().toLowerCase();
+  return MEMORY_TRACE_SOURCE_META[key] || { label: key || "其他调用", cls: "is-other" };
+}
+
+function traceNodeDisplay(nodeId) {
+  const nid = String(nodeId || "").trim();
+  if (!nid) return "未知地点";
+  const found = (typeof nodes === "function" ? nodes() : []).find((n) => n && n.id === nid);
+  return (found && (found.name || found.id)) || nid;
+}
+
+async function loadMemoryRecallTraces() {
+  const host = $("memory-trace-panel");
+  if (!host) return;
+  host.innerHTML = "<p class='muted'>正在加载记忆召回追踪…</p>";
+  try {
+    const session = ($("memory-session") && $("memory-session").value) || "";
+    const data = await apiGet("memories/recall-traces", { session, limit: 40 });
+    ui.memoryTraceItems = Array.isArray(data && data.traces) ? data.traces : [];
+    ui.memoryTraceSemanticReady = Boolean(data && data.semantic_ready);
+    renderMemoryRecallTraces(data);
+  } catch (error) {
+    host.innerHTML = "";
+    host.appendChild(el("p", "muted", error.message || "加载召回追踪失败"));
+  }
+}
+
+function renderMemoryRecallTraces(data) {
+  const host = $("memory-trace-panel");
+  if (!host) return;
+  const traces = Array.isArray(data && data.traces)
+    ? data.traces
+    : Array.isArray(ui.memoryTraceItems)
+      ? ui.memoryTraceItems
+      : [];
+  const semanticReady = Boolean(
+    data && "semantic_ready" in data ? data.semantic_ready : ui.memoryTraceSemanticReady,
+  );
+  const srcFilter = ui.memoryTraceSourceFilter || "all";
+  const filtered =
+    srcFilter === "all"
+      ? traces
+      : traces.filter((row) => String((row && row.source) || "").trim().toLowerCase() === srcFilter);
+
+  host.innerHTML = "";
+
+  // 顶部状态条 + 来源筛选 + 操作
+  const bar = el("div", "card mem-trace-toolbar");
+  const topRow = el("div", "mem-trace-toolbar-top");
+  const statusGroup = el("div", "mem-trace-status-group");
+  statusGroup.appendChild(
+    el(
+      "span",
+      `agent-count-pill ${semanticReady ? "is-ok" : "is-off"}`,
+      semanticReady ? "双路 + 2跳联想就绪" : "当前仅 SQL 路径 A（未启用向量）",
+    ),
+  );
+  statusGroup.appendChild(
+    el("span", "agent-count-pill", `已记录 ${traces.length} 轮（仅当前进程内存）`),
+  );
+  topRow.appendChild(statusGroup);
+
+  const actions = el("div", "toolbar");
+  const refreshBtn = el("button", "ghost tiny", "刷新追踪");
+  refreshBtn.type = "button";
+  refreshBtn.addEventListener("click", () => loadMemoryRecallTraces());
+  const clearBtn = el("button", "ghost danger tiny", "清空追踪");
+  clearBtn.type = "button";
+  clearBtn.disabled = traces.length === 0;
+  clearBtn.addEventListener("click", async () => {
+    const session = ($("memory-session") && $("memory-session").value) || "";
+    const ok = await confirmDialog({
+      title: "清空记忆召回追踪",
+      message: session
+        ? `仅清空会话「${session}」的内存追踪记录（不影响已存记忆）。`
+        : "将清空所有会话的内存追踪记录（不影响已存记忆）。",
+      confirmText: "确认清空",
+    });
+    if (!ok) return;
+    await apiPost("memories/recall-traces/clear", { session });
+    ui.memoryTraceItems = [];
+    ui.memoryTraceSelectedId = 0;
+    toast("已清空召回追踪");
+    loadMemoryRecallTraces();
+  });
+  actions.append(refreshBtn, clearBtn);
+  topRow.appendChild(actions);
+  bar.appendChild(topRow);
+
+  const filterPills = el("div", "ui-filter-pills mem-trace-filters");
+  [
+    { id: "all", label: `全部 (${traces.length})` },
+    { id: "reply", label: "被动回复" },
+    { id: "followup", label: "续说追问" },
+    { id: "proactive", label: "主动开口" },
+    { id: "plan", label: "自主计划" },
+    { id: "reminisce", label: "主动回忆" },
+  ].forEach((opt) => {
+    const btn = el("button", `ui-filter-pill${srcFilter === opt.id ? " active" : ""}`, opt.label);
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      ui.memoryTraceSourceFilter = opt.id;
+      renderMemoryRecallTraces({ traces, semantic_ready: semanticReady });
+    });
+    filterPills.appendChild(btn);
+  });
+  bar.appendChild(filterPills);
+  host.appendChild(bar);
+
+  if (!filtered.length) {
+    const empty = el("div", "card mem-trace-empty");
+    empty.appendChild(el("h3", "", traces.length ? "当前筛选下暂无召回记录" : "还没有捕获到记忆召回记录"));
+    empty.appendChild(
+      el(
+        "p",
+        "muted",
+        "当角色进行回复、续说、主动开口或执行自主计划时，每轮的路径 A（SQL）、第 1 跳语义锚点、第 2 跳橡皮筋扩散以及最终送入大模型的记忆文本都会实时记录在这里。",
+      ),
+    );
+    host.appendChild(empty);
+    return;
+  }
+
+  let selected = filtered.find((row) => Number(row.id) === Number(ui.memoryTraceSelectedId));
+  if (!selected) {
+    selected = filtered[0];
+    ui.memoryTraceSelectedId = Number(selected.id || 0);
+  }
+
+  const grid = el("div", "mem-trace-grid");
+  const listCol = el("div", "card mem-trace-list");
+  filtered.forEach((row) => {
+    const itemBtn = el(
+      "button",
+      `mem-trace-list-item${Number(row.id) === Number(selected.id) ? " on" : ""}`,
+    );
+    itemBtn.type = "button";
+    itemBtn.addEventListener("click", () => {
+      ui.memoryTraceSelectedId = Number(row.id || 0);
+      renderMemoryRecallTraces({ traces, semantic_ready: semanticReady });
+    });
+    const head = el("div", "mem-trace-item-head");
+    const smeta = traceSourceMeta(row.source);
+    head.appendChild(el("span", `mem-trace-badge ${smeta.cls}`, smeta.label));
+    head.appendChild(el("span", "muted", formatClock(row.ts) || `#${row.id}`));
+    itemBtn.appendChild(head);
+
+    const qText = String(row.query || "").trim() || "（无检索词 · 仅规则路召回）";
+    itemBtn.appendChild(el("div", "mem-trace-item-query", qText));
+
+    const pathALen = (row.path_a || []).length;
+    const hop1Pass = (row.hop1 || []).filter((x) => x && x.passed_threshold).length;
+    const hop2Len = (row.hop2 || []).length;
+    const finalLen = (row.final_items || []).length;
+    itemBtn.appendChild(
+      el(
+        "div",
+        "mem-trace-item-funnel",
+        `路A ${pathALen} · 1跳过阈 ${hop1Pass} · 2跳拉回 ${hop2Len} · 最终 ${finalLen}`,
+      ),
+    );
+    listCol.appendChild(itemBtn);
+  });
+
+  const detailCol = el("div", "mem-trace-detail");
+  detailCol.appendChild(buildMemoryTraceDetail(selected));
+  grid.append(listCol, detailCol);
+  host.appendChild(grid);
+}
+
+function buildMemoryTraceDetail(trace) {
+  const wrap = el("div", "mem-trace-detail-stack");
+  const smeta = traceSourceMeta(trace.source);
+  const mmeta = MEMORY_TRACE_MODE_META[trace.mode] || { label: trace.mode || "未知", cls: "is-muted" };
+
+  // 1. 上下文概览
+  const ctxCard = el("div", "card mem-trace-card");
+  const ctxHead = el("div", "mem-trace-card-head");
+  const titleWrap = el("div", "mem-trace-card-title");
+  titleWrap.appendChild(el("span", `mem-trace-badge ${smeta.cls}`, smeta.label));
+  titleWrap.appendChild(el("span", `mem-trace-mode-pill ${mmeta.cls}`, mmeta.label));
+  if (trace.fallback_reason) {
+    titleWrap.appendChild(el("span", "muted", `(${trace.fallback_reason})`));
+  }
+  ctxHead.appendChild(titleWrap);
+  ctxHead.appendChild(el("span", "muted", `${formatClock(trace.ts)} · 轮次 #${trace.id}`));
+  ctxCard.appendChild(ctxHead);
+
+  const metaGrid = el("div", "mem-trace-meta-grid");
+  [
+    ["会话", trace.session_id || "—"],
+    ["所在地点", traceNodeDisplay(trace.node_id)],
+    ["关注对象", trace.focus_user || "（无指定）"],
+    ["召回配额", `limit=${trace.limit || 5} · 候选池 ${trace.pool_size || 0} 条`],
+  ].forEach(([label, val]) => {
+    const box = el("div", "mem-trace-meta-cell");
+    box.appendChild(el("span", "muted", label));
+    box.appendChild(el("strong", "", String(val)));
+    metaGrid.appendChild(box);
+  });
+  ctxCard.appendChild(metaGrid);
+
+  const queryBox = el("div", "mem-trace-query-box");
+  queryBox.appendChild(el("span", "muted", "检索 Query："));
+  queryBox.appendChild(el("code", "", trace.query || "（空）"));
+  ctxCard.appendChild(queryBox);
+  wrap.appendChild(ctxCard);
+
+  // 2. 最终给大模型的记忆原文
+  const promptCard = el("div", "card mem-trace-card mem-trace-prompt-card");
+  const promptHead = el("div", "mem-trace-card-head");
+  promptHead.appendChild(el("h3", "", `最终送入大模型的记忆（${(trace.final_items || []).length} 条）`));
+  const copyBtn = el("button", "ghost tiny", "复制原文");
+  copyBtn.type = "button";
+  copyBtn.addEventListener("click", () => copyText(trace.prompt_text || ""));
+  promptHead.appendChild(copyBtn);
+  promptCard.appendChild(promptHead);
+
+  const finalTags = el("div", "mem-trace-final-tags");
+  (trace.final_items || []).forEach((item) => {
+    const ometa = MEMORY_TRACE_ORIGIN_META[item.origin] || MEMORY_TRACE_ORIGIN_META.path_a;
+    const chip = el("div", "mem-trace-final-chip");
+    chip.appendChild(el("span", `mem-trace-origin ${ometa.cls}`, ometa.label));
+    if (item.latest_in_chain) {
+      chip.appendChild(el("span", "mem-trace-latest-pill", "最新进展"));
+    }
+    const stamp = memoryStamp(item.created_at);
+    chip.appendChild(
+      el(
+        "span",
+        "mem-trace-chip-text",
+        `#${item.id}${stamp ? ` [${stamp}]` : ""} ${item.content}`,
+      ),
+    );
+    finalTags.appendChild(chip);
+  });
+  if ((trace.final_items || []).length) {
+    promptCard.appendChild(finalTags);
+  }
+  const pre = el("pre", "mem-trace-pre", trace.prompt_text || "");
+  promptCard.appendChild(pre);
+  wrap.appendChild(promptCard);
+
+  // 3. 路径 A（SQL 规则路）
+  const pathACard = el("div", "card mem-trace-card");
+  const pathARows = Array.isArray(trace.path_a) ? trace.path_a : [];
+  const pathAHead = el("div", "mem-trace-card-head");
+  pathAHead.appendChild(el("h3", "", `路径 A · SQL 规则/权重路（${pathARows.length} 条）`));
+  pathAHead.appendChild(el("span", "muted", "按地点 + 人物 + 权重 + 衰减打分"));
+  pathACard.appendChild(pathAHead);
+  if (!pathARows.length) {
+    pathACard.appendChild(el("p", "muted", "路径 A 本轮未命中候选记忆。"));
+  } else {
+    const list = el("div", "mem-trace-rows");
+    pathARows.forEach((item) => {
+      const row = el("div", "mem-trace-row");
+      const meta = el("div", "mem-trace-row-meta");
+      meta.appendChild(el("span", "mem-trace-id", `#${item.id}`));
+      meta.appendChild(el("span", "pill tiny", `分 ${Number(item.score || 0).toFixed(3)}`));
+      meta.appendChild(el("span", "pill tiny", `重 ${Number(item.weight || 0).toFixed(2)}`));
+      if (item.node_id) meta.appendChild(el("span", "muted", traceNodeDisplay(item.node_id)));
+      const st = memoryStamp(item.created_at);
+      if (st) meta.appendChild(el("span", "muted", st));
+      row.appendChild(meta);
+      row.appendChild(el("div", "mem-trace-row-text", item.content || ""));
+      list.appendChild(row);
+    });
+    pathACard.appendChild(list);
+  }
+  wrap.appendChild(pathACard);
+
+  // 4. 第 1 跳（语义锚点）
+  const hop1Card = el("div", "card mem-trace-card");
+  const hop1Rows = Array.isArray(trace.hop1) ? trace.hop1 : [];
+  const hop1Head = el("div", "mem-trace-card-head");
+  hop1Head.appendChild(el("h3", "", `第 1 跳 · 语义锚点打分（展示 ${hop1Rows.length} 条）`));
+  hop1Head.appendChild(el("span", "muted", "sim_q ≥ 0.38 过阈，前 3 条作 Seed 种子"));
+  hop1Card.appendChild(hop1Head);
+  if (!hop1Rows.length) {
+    hop1Card.appendChild(el("p", "muted", "本轮未执行向量第 1 跳（无检索词或向量未就绪）。"));
+  } else {
+    const list = el("div", "mem-trace-rows");
+    hop1Rows.forEach((item) => {
+      const row = el("div", `mem-trace-row${item.is_seed ? " is-seed" : ""}`);
+      const meta = el("div", "mem-trace-row-meta");
+      meta.appendChild(el("span", "mem-trace-id", `#${item.id}`));
+      if (item.is_seed) meta.appendChild(el("span", "mem-trace-badge is-seed", "Seed 锚点"));
+      else if (item.passed_threshold) meta.appendChild(el("span", "mem-trace-badge is-pass", "过阈"));
+      else meta.appendChild(el("span", "mem-trace-badge is-muted", "未过阈"));
+      meta.appendChild(el("span", "pill tiny", `sim_q=${Number(item.sim_q || 0).toFixed(3)}`));
+      meta.appendChild(el("span", "pill tiny", `综合=${Number(item.hop1_score || 0).toFixed(3)}`));
+      meta.appendChild(
+        el(
+          "span",
+          "muted",
+          `新鲜度 ${Number(item.recency || 0).toFixed(2)} · 上下文 ${Number(item.ctx_bonus || 0).toFixed(2)}${item.in_path_a ? " · 含于路A" : " · 跨房捞回"}`,
+        ),
+      );
+      row.appendChild(meta);
+      row.appendChild(el("div", "mem-trace-row-text", item.content || ""));
+      list.appendChild(row);
+    });
+    hop1Card.appendChild(list);
+  }
+  wrap.appendChild(hop1Card);
+
+  // 5. 第 2 跳（橡皮筋联想扩散） + 时间线聚类
+  const hop2Card = el("div", "card mem-trace-card");
+  const hop2Rows = Array.isArray(trace.hop2) ? trace.hop2 : [];
+  const nearRows = Array.isArray(trace.hop2_near_miss) ? trace.hop2_near_miss : [];
+  const clusters = Array.isArray(trace.clusters) ? trace.clusters : [];
+  const hop2Head = el("div", "mem-trace-card-head");
+  hop2Head.appendChild(el("h3", "", `第 2 跳 · 橡皮筋联想扩散（命中 ${hop2Rows.length} 条）`));
+  hop2Head.appendChild(el("span", "muted", "与 Seed s_sim ≥ 0.55 且被原 query q_sim ≥ 0.35 拉住"));
+  hop2Card.appendChild(hop2Head);
+  if (!hop2Rows.length) {
+    hop2Card.appendChild(el("p", "muted", "第 2 跳未拉回新的关联记忆。"));
+  } else {
+    const list = el("div", "mem-trace-rows");
+    hop2Rows.forEach((edge) => {
+      const row = el("div", "mem-trace-row is-hop2");
+      const meta = el("div", "mem-trace-row-meta");
+      meta.appendChild(el("span", "mem-trace-origin is-hop2", `Seed #${edge.seed_id} → #${edge.target_id}`));
+      meta.appendChild(el("span", "pill tiny", `s_sim=${Number(edge.s_sim || 0).toFixed(3)}`));
+      meta.appendChild(el("span", "pill tiny", `q_sim=${Number(edge.q_sim || 0).toFixed(3)}`));
+      meta.appendChild(el("span", "pill tiny", `关联分=${Number(edge.assoc_score || 0).toFixed(3)}`));
+      row.appendChild(meta);
+      row.appendChild(el("div", "mem-trace-row-sub muted", `种子：${edge.seed_content || ""}`));
+      row.appendChild(el("div", "mem-trace-row-text", `拉回：${edge.target_content || ""}`));
+      list.appendChild(row);
+    });
+    hop2Card.appendChild(list);
+  }
+
+  if (nearRows.length) {
+    const det = document.createElement("details");
+    det.className = "mem-trace-near-miss";
+    det.appendChild(el("summary", "", `差一点被 2 跳阈值挡住的近邻（${nearRows.length} 条，供调参参考）`));
+    const nearList = el("div", "mem-trace-rows");
+    nearRows.forEach((edge) => {
+      const row = el("div", "mem-trace-row");
+      const meta = el("div", "mem-trace-row-meta");
+      meta.appendChild(el("span", "mem-trace-badge is-muted", `未入选：${edge.reason || ""}`));
+      meta.appendChild(el("span", "pill tiny", `Seed #${edge.seed_id} → #${edge.target_id}`));
+      meta.appendChild(el("span", "pill tiny", `s_sim=${Number(edge.s_sim || 0).toFixed(3)}`));
+      meta.appendChild(el("span", "pill tiny", `q_sim=${Number(edge.q_sim || 0).toFixed(3)}`));
+      row.appendChild(meta);
+      row.appendChild(el("div", "mem-trace-row-text", edge.target_content || ""));
+      nearList.appendChild(row);
+    });
+    det.appendChild(nearList);
+    hop2Card.appendChild(det);
+  }
+
+  if (clusters.length) {
+    const clusWrap = el("div", "mem-trace-clusters");
+    clusWrap.appendChild(el("h4", "", `时间线聚类分组（共 ${clusters.length} 组 · 聚类阈值 0.55）`));
+    clusters.forEach((grp, idx) => {
+      const box = el("div", "mem-trace-cluster-group");
+      box.appendChild(el("div", "mem-trace-cluster-title muted", `时间线簇 ${idx + 1}（${grp.length} 条）`));
+      grp.forEach((item) => {
+        const line = el("div", "mem-trace-cluster-line");
+        const ometa = MEMORY_TRACE_ORIGIN_META[item.origin] || MEMORY_TRACE_ORIGIN_META.path_a;
+        line.appendChild(el("span", `mem-trace-origin ${ometa.cls}`, ometa.label));
+        const st = memoryStamp(item.created_at);
+        line.appendChild(
+          el("span", "", `#${item.id}${st ? ` [${st}]` : ""} ${item.content || ""}`),
+        );
+        if (item.latest_in_chain) {
+          line.appendChild(el("span", "mem-trace-latest-pill", "最新进展"));
+        }
+        box.appendChild(line);
+      });
+      clusWrap.appendChild(box);
+    });
+    hop2Card.appendChild(clusWrap);
+  }
+
+  wrap.appendChild(hop2Card);
+  return wrap;
 }
 

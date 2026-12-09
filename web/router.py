@@ -108,6 +108,8 @@ def _register_web_apis(self) -> None:
     register(f"/{p}/memories/stats", self.api_memory_stats, ["GET"], "记忆统计")
     register(f"/{p}/memories/export", self.api_memory_export, ["GET"], "导出记忆")
     register(f"/{p}/memories/import", self.api_memory_import, ["POST"], "导入记忆")
+    register(f"/{p}/memories/recall-traces", self.api_memory_recall_traces, ["GET"], "记忆召回追踪")
+    register(f"/{p}/memories/recall-traces/clear", self.api_memory_recall_traces_clear, ["POST"], "清空召回追踪")
     register(f"/{p}/prompt", self.api_prompt, ["GET"], "预览提示词")
     register(f"/{p}/growth/assets", self.api_growth_assets, ["GET"], "成长资产与所有权")
     register(f"/{p}/skills", self.api_skills, ["GET"], "Skill 清单（内置 + 提炼的）")

@@ -301,6 +301,7 @@ class PromptBuilder:
         group_block: str = "",
         situation_block: str = "",
         session_directory: str = "",
+        session_directory_runtime: str = "",
         current_session: str = "",
         session_labels: dict[str, str] | None = None,
         chat_images: dict[str, str] | None = None,
@@ -416,6 +417,7 @@ class PromptBuilder:
                 meme_images=meme_images,
                 meme_actions=meme_actions,
                 profile_text=profile_text,
+                session_directory_runtime=session_directory_runtime,
             )
         )
         self.last_runtime_block = runtime_text
@@ -526,8 +528,8 @@ class PromptBuilder:
     def _action_line(self, action: Any, tools: dict[str, str] | None=None, *, compact: bool=False) -> str:
         return layers_for(self).identity_scene._action_line(action, tools, compact=compact)
 
-    def _meme_action_line(self, meme_images: list[dict[str, Any]] | None) -> str:
-        return layers_for(self).identity_scene._meme_action_line(meme_images)
+    def _meme_action_line(self, meme_images: list[dict[str, Any]] | None, *, always_show: bool=False) -> str:
+        return layers_for(self).identity_scene._meme_action_line(meme_images, always_show=always_show)
 
     def _meme_search_line(self) -> str:
         return layers_for(self).identity_scene._meme_search_line()
@@ -553,8 +555,8 @@ class PromptBuilder:
     def global_tool_lines(self, available_tools: dict[str, str]) -> str:
         return layers_for(self).identity_scene.global_tool_lines(available_tools)
 
-    def runtime_layer(self, state: WorldState, *, node: NodeDef | None, memories: list[RecalledMemory] | None=None, engagement_hint: str='', other_context: str='', extra_notes: list[str] | None=None, generic_memories: list[str] | None=None, focus_user: str='', recent_chat: list[dict[str, Any]] | None=None, style_block: str='', weather: str='', recent_search: str='', abilities_line: str='', aftermath_block: str='', pending_event: str='', event_journal: str='', daily_overview: str='', experiences_block: str='', skills_block: str='', manual_block: str='', group_norms: str='', group_block: str='', situation_block: str='', hidden_actions: set[str] | None=None, current_session: str='', session_labels: dict[str, str] | None=None, chat_images: dict[str, str] | None=None, meme_images: list[dict[str, Any]] | None=None, meme_actions: set[str] | None=None, profile_text: str='') -> str:
-        return layers_for(self).runtime_context.runtime_layer(state, node=node, memories=memories, engagement_hint=engagement_hint, other_context=other_context, extra_notes=extra_notes, generic_memories=generic_memories, focus_user=focus_user, recent_chat=recent_chat, style_block=style_block, weather=weather, recent_search=recent_search, abilities_line=abilities_line, aftermath_block=aftermath_block, pending_event=pending_event, event_journal=event_journal, daily_overview=daily_overview, experiences_block=experiences_block, skills_block=skills_block, manual_block=manual_block, group_norms=group_norms, group_block=group_block, situation_block=situation_block, hidden_actions=hidden_actions, current_session=current_session, session_labels=session_labels, chat_images=chat_images, meme_images=meme_images, meme_actions=meme_actions, profile_text=profile_text)
+    def runtime_layer(self, state: WorldState, *, node: NodeDef | None, memories: list[RecalledMemory] | None=None, engagement_hint: str='', other_context: str='', extra_notes: list[str] | None=None, generic_memories: list[str] | None=None, focus_user: str='', recent_chat: list[dict[str, Any]] | None=None, style_block: str='', weather: str='', recent_search: str='', abilities_line: str='', aftermath_block: str='', pending_event: str='', event_journal: str='', daily_overview: str='', experiences_block: str='', skills_block: str='', manual_block: str='', group_norms: str='', group_block: str='', situation_block: str='', hidden_actions: set[str] | None=None, current_session: str='', session_labels: dict[str, str] | None=None, chat_images: dict[str, str] | None=None, meme_images: list[dict[str, Any]] | None=None, meme_actions: set[str] | None=None, profile_text: str='', session_directory_runtime: str='') -> str:
+        return layers_for(self).runtime_context.runtime_layer(state, node=node, memories=memories, engagement_hint=engagement_hint, other_context=other_context, extra_notes=extra_notes, generic_memories=generic_memories, focus_user=focus_user, recent_chat=recent_chat, style_block=style_block, weather=weather, recent_search=recent_search, abilities_line=abilities_line, aftermath_block=aftermath_block, pending_event=pending_event, event_journal=event_journal, daily_overview=daily_overview, experiences_block=experiences_block, skills_block=skills_block, manual_block=manual_block, group_norms=group_norms, group_block=group_block, situation_block=situation_block, hidden_actions=hidden_actions, current_session=current_session, session_labels=session_labels, chat_images=chat_images, meme_images=meme_images, meme_actions=meme_actions, profile_text=profile_text, session_directory_runtime=session_directory_runtime)
 
     def _due_open_topics(self, state: WorldState, session_key: str, *, focus_user: str='') -> list[dict[str, Any]]:
         return layers_for(self).runtime_context._due_open_topics(state, session_key, focus_user=focus_user)

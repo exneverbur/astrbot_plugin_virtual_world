@@ -1774,6 +1774,84 @@ class SessionSubsystem(EngineComponent):
         names = "、".join(f"{row['name']}（{row['user_id']}）" for row in people)
         return f"\n通讯录里有过往来、可以直接私聊的人：{names}"
 
+    def session_directory_static(self, state: WorldState) -> str:
+        """系统前缀用的「你能说话的地方」静态部分（无当前会话与 N 分钟前动态时间）。"""
+
+        group = self.group_of(state.session_id)
+        if group is None:
+            return ""
+        members = [str(item) for item in (group.sessions or [])] if group else [
+            str(state.session_id)
+        ]
+        if not members:
+            members = [str(state.session_id)]
+        lines: list[str] = []
+        for session_id in members:
+            if not self.is_enabled(session_id):
+                continue
+            lines.append(f"- {self.session_label(session_id, state)}")
+        if not lines:
+            return ""
+        return (
+            "# 你能说话的地方\n"
+            + "\n".join(lines)
+            + "\n这些都是你，只是说话的地方不同。除了回别人的话（在哪儿被问就在哪儿答），"
+            "你想主动说什么就说给谁；各会话近期活动与通讯录见下方现场「当前会话与联络情况」，怎么挑由你自己决定。"
+            "**位置、心情、日程、记忆、你和每个人的关系只有一份**，换个地方说话不会变成另一个你。"
+            "同一件事可以一次给两处各写一句（比如群里应付一句、私聊里再吐槽一句）——"
+            "把两条 say 分别写上 send_to 就行。\n"
+            "**私聊一个不在上面名单里的人也是可以的**：通讯录里有过往来的人，"
+            "在 say 的 send_to 里写他的名字或号码，系统会替你拼出跟他的私聊。"
+            "发不出去（没加好友、平台不让陌生人私聊）的时候，**那句话根本到不了他那儿**："
+            "系统只会悄悄告诉你一声「刚才那话没送到」，说不说、怎么说由你自己决定，"
+            "不会替你补一句——所以答应别人私聊之前，"
+            "先确认那人真在通讯录里；不在就别答应，用你自己的口气说明白。"
+        )
+
+    def session_directory_runtime(self, state: WorldState, current: str = "") -> str:
+        """user 现场块用的会话动态部分：当前说话位置、各会话 N 分钟前活跃与通讯录。"""
+
+        here = str(current or state.session_id or "")
+        home = str(state.session_id or "")
+        group = self.group_of(state.session_id)
+        if group is None:
+            return ""
+        members = [str(item) for item in (group.sessions or [])] if group else [
+            str(state.session_id)
+        ]
+        if not members:
+            members = [str(state.session_id)]
+        now = self._now()
+        activity = dict(getattr(state, "session_activity", None) or {})
+        lines: list[str] = []
+        for session_id in members:
+            if not self.is_enabled(session_id):
+                continue
+            info = activity.get(session_id) or {}
+            at = float(info.get("at") or 0.0)
+            who = " ".join(str(info.get("user_name") or "").split())[:12]
+            if at <= 0:
+                when = "还没有人跟你说过话"
+            else:
+                minutes = max(0, int((now - at) // 60))
+                when = (
+                    f"{who or '有人'}最近跟你说话是 "
+                    + ("刚刚" if minutes < 1 else f"{minutes} 分钟前" if minutes < 60 else f"{minutes // 60} 小时前")
+                )
+            lines.append(f"- {self.session_label(session_id, state)}：{when}")
+        if not lines:
+            return ""
+        people = self._dm_people_line(state)
+        here_label = self.session_label(here, state)
+        home_label = self.session_label(home, state)
+        where = f"你现在在【{here_label}】里说话。\n"
+        if here != home:
+            where += f"（你的位置、心情和记忆都记在【{home_label}】里。）\n"
+        came_from = self.reply_place(state, here)
+        if came_from and here != home:
+            where += f"（这一条是从【{came_from}】过来的）\n"
+        return "# 当前会话与联络情况\n" + where + "\n".join(lines) + people
+
     def resolve_send_to(
         self, state: WorldState, value: Any, *, fallback: str, here: str = ""
     ) -> str:

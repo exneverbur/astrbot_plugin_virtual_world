@@ -3331,6 +3331,7 @@ class ActionAgentSubsystem(EngineComponent):
                         exclude_action_scenes=True,
                         include_superseded=wants_hist,
                         now=self._now(),
+                        source="reminisce",
                     )
                     if assoc_memories:
                         seen_ids = {int(getattr(item, "id", 0) or 0) for item in assoc_memories}
@@ -8994,10 +8995,9 @@ class ActionAgentSubsystem(EngineComponent):
             extra_notes=[
                 note for note in [self.extra_reminders(state, autonomy=autonomy)] if note
             ],
-            session_directory=self.session_directory(state),
+            **self._stable_prompt_kwargs(state, current_session=current),
             current_session=current,
             session_labels=self.session_labels(state),
-            hidden_actions=self.exhausted_actions(state),
             samples=self.voice_sample_lines(state, state.session_id),
             **await self.runtime_notes(
                 state.session_id,

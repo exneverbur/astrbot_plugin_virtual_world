@@ -6543,6 +6543,7 @@ class TickScheduleSubsystem(EngineComponent):
             exclude_action_scenes=True,
             include_superseded=memory_supersede.wants_history(proactive_q),
             now=self._now(),
+            source="followup",
         )
         return self.prompts.build_autonomous_system_prompt(
             persona_text=persona_text,
@@ -6558,24 +6559,17 @@ class TickScheduleSubsystem(EngineComponent):
             recent_chat=recent_chat,
             reasoning=True,
             style_block=style_text,
-            hidden_actions=blocked_actions,
-            session_directory=self.session_directory(state),
+            **self._stable_prompt_kwargs(
+                state,
+                current_session=home,
+                blocked_actions=blocked_actions,
+                agent_actions_override=agent_actions_override,
+            ),
             # 她此刻是在哪个会话里说话：这里/别处的划分、水位线都按它算
             current_session=home,
             session_labels=self.session_labels(state),
             profile_text=self.profile_block(state),
-            # 表情包动作（M3）：续接这一轮也要能写 send_meme——她刚 `find_meme`
-            # 拿到候选、或者刚收下新编号，正要在这**第二次调用**里发出去。
-            # 不广告的话，「这一轮你能写的 type 只有…」会与候选块教她写的话自相矛盾。
-            meme_actions=self._meme_prompt_action_ids(blocked_actions),
-            # B3：续接这一轮同样要能写 agent_task（总开关关着就是空集，一个字不留）
-            agent_actions=(
-                agent_actions_override
-                if agent_actions_override is not None
-                else self._agent_prompt_action_ids(blocked_actions)
-            ),
             extra_notes=notes,
-            json_fields=self.extensions.json_fields(),
             # 用户 m21391：续说/追问也是每拍都在变的调用，处境放 user，
             # system 里只留不动的部分；调用方把 last_runtime_block 拼到 user 前。
             runtime_in_user=True,
@@ -8633,8 +8627,15 @@ class TickScheduleSubsystem(EngineComponent):
             limit=4,
             exclude_action_scenes=False,
             now=self._now(),
+            source="plan",
         )
-        agent_actions = self._agent_prompt_action_ids(blocked_actions)
+        stable_kw = self._stable_prompt_kwargs(
+            state,
+            current_session=state.session_id,
+            blocked_actions=blocked_actions,
+            include_meme=False,
+        )
+        agent_actions = stable_kw["agent_actions"]
         system_prompt = self.prompts.build_autonomous_system_prompt(
             persona_text=persona_text,
             state=state,
@@ -8650,9 +8651,7 @@ class TickScheduleSubsystem(EngineComponent):
             mode="plan",
             reasoning=True,
             style_block=style_text,
-            hidden_actions=blocked_actions,
-            agent_actions=agent_actions,
-            session_directory=self.session_directory(state),
+            **stable_kw,
             current_session=state.session_id,
             session_labels=self.session_labels(state),
             profile_text=self.profile_block(state),
@@ -8968,6 +8967,7 @@ class TickScheduleSubsystem(EngineComponent):
                 exclude_action_scenes=True,
                 include_superseded=memory_supersede.wants_history(proactive_q),
                 now=self._now(),
+                source="proactive",
             )
         except Exception:
             remembered = []

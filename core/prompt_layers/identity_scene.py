@@ -327,7 +327,9 @@ class IdentitySceneLayer(PromptLayerComponent):
         if COLLECT_ACTION_ID not in hidden and (
             allowed is None or COLLECT_ACTION_ID in allowed
         ):
-            collect_line = self._meme_action_line(meme_images)
+            collect_line = self._meme_action_line(
+                meme_images, always_show=(allowed is not None)
+            )
             if collect_line:
                 extra_lines.append(collect_line)
                 added_ids.append(COLLECT_ACTION_ID)
@@ -596,20 +598,27 @@ class IdentitySceneLayer(PromptLayerComponent):
         return text
 
     def _meme_action_line(
-        self, meme_images: list[dict[str, Any]] | None
+        self,
+        meme_images: list[dict[str, Any]] | None,
+        *,
+        always_show: bool = False,
     ) -> str:
-        """``collect_meme`` 的动作行；这一轮没有带编号的图时返回空串。
+        """``collect_meme`` 的动作行。
 
-        风格对齐 :meth:`_action_line`（``- id：说明``），参数照 ``remember`` 那样写在
-        说明里（``params`` 字典）。注意它**不是**世界动作表里的动作，所以格式校验、
-        执行、可用性都由插件自己兜（见 ``engine._meme_action_ids`` / ``_run_collect_meme``）。
+        旧调用（``always_show=False``，即未显式传入 ``meme_actions``）沿用「这一轮有带编号
+        的图才补行」；引擎显式开放该动作（``always_show=True``）时固定出现在 L4，由正文约定
+        「仅当本轮下方出现【本轮图片】时才能用」，避免L4前缀因某轮有无图片频繁失效。
         """
 
-        if not any(str(item.get("label") or "").strip() for item in list(meme_images or ())):
+        has_images = any(
+            str(item.get("label") or "").strip() for item in list(meme_images or ())
+        )
+        if not always_show and not has_images:
             return ""
         return (
-            f"- {COLLECT_ACTION_ID}：把这一轮某张图收进你自己的表情包库，"
-            "以后可以拿出来用。image_ref 照抄下面【本轮图片】里的「图N」；"
+            f"- {COLLECT_ACTION_ID}：把【本轮图片】里的某张图收进你自己的表情包库，"
+            "以后可以拿出来用（**仅当本轮下方出现【本轮图片】时才能用**）。"
+            "image_ref 照抄下面【本轮图片】里的「图N」；"
             "名称 / 表达什么 / 什么时候用 / 什么时候别用都由你写，参数写在 params 里"
             '（{"type":"collect_meme","params":{"image_ref":"图1","name":"…",'
             '"meaning":"…","use_when":"…","avoid_when":"…"}}）。'

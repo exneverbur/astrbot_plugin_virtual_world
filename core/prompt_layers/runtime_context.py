@@ -78,6 +78,7 @@ class RuntimeContextLayer(PromptLayerComponent):
         meme_images: list[dict[str, Any]] | None = None,
         meme_actions: set[str] | None = None,
         profile_text: str = "",
+        session_directory_runtime: str = "",
     ) -> str:
         now = self._now()
         # 这次是在哪个会话里说话：水位线、来源标签都按它算
@@ -132,45 +133,46 @@ class RuntimeContextLayer(PromptLayerComponent):
         event_text = "\n".join(lines[-5:]) or "（没什么特别的事）"
         thought_text = self._inner_voice(state)
 
-        blocks = [
-            "# 你的状态\n"
-            + self._state_block(
-                state,
-                dwell_minutes=self._dwell_minutes(state),
-                tick_seconds=self.tick_seconds,
-            ),
-            f"# 当前动作：{action_desc}",
-            f"# 当前位置：{node.name if node else '未知'}",
-            f"# 最近活跃的用户：{user_text}",
-        ]
-        if situation_block:
-            # 「你的处境」放最前：她先知道自己在哪、能做什么，再看状态与记忆
-            blocks.insert(0, situation_block)
+        blocks: list[str] = []
         if manual_block:
             # 用户 m36545：这段是静态清单，放在**最靠前**（进缓存前缀），
             # 把近因留给她的状态与聊天记录；写在第 4 层末尾等于每轮最后提醒她是台机器。
-            blocks.insert(0, manual_block)
+            blocks.append(manual_block)
         if group_block or group_norms:
             # 群聊是怎么运转的（用户 2026-11-14）：静态文本，只跟"这一段是不是群"有关。
             # 插在说明书之后、处境之前——它和说明书一样是"世界怎么运转"的一部分，
             # 但不该盖过"她此刻在哪"。
             norms = str(group_norms or "").strip() or GROUP_NORMS_DEFAULT
-            position = 1 if manual_block else 0
-            blocks.insert(position, norms)
+            blocks.append(norms)
+        if situation_block:
+            # 「你的处境」紧随静态规则：先知道自己在哪、能做什么，再看状态与记忆
+            blocks.append(situation_block)
+        if node is not None:
+            # 缓存前缀优化（审计 #6）：可达表只跟当前地点绑定，比状态数值稳定得多，
+            # 放在每轮变化的「你的状态」之前，延长 user 前段可复用前缀。
+            blocks.append(self.reach_table(node.id))
+        blocks.extend(
+            [
+                "# 你的状态\n"
+                + self._state_block(
+                    state,
+                    dwell_minutes=self._dwell_minutes(state),
+                    tick_seconds=self.tick_seconds,
+                ),
+                f"# 当前动作：{action_desc}",
+                f"# 当前位置：{node.name if node else '未知'}",
+                f"# 最近活跃的用户：{user_text}",
+            ]
+        )
+        if session_directory_runtime:
+            # 会话组动态所在处、各会话 N 分钟前与通讯录（从 system 挪进 user 现场块）
+            blocks.append(session_directory_runtime)
         if now is not None:
-            # 时间紧跟在"她是谁、在哪、在干嘛"之后：
-            # 这几行在相邻两次调用之间通常是稳定的，放在最前面才能让前缀缓存尽量长；
-            # 时钟每分钟都变，它后面的内容（记忆、群聊…）本来就每轮都变，放这里不浪费。
             blocks.append(self._clock_line(now))
         if weather:
-            # 天气跟着时钟走（都是"此刻外面什么样"），同样属于每轮都可能变的内容
             blocks.append(weather)
         if recent_search:
-            # 「最近查过什么」也贴在这附近：省得她隔一轮又用同样的词查一遍
             blocks.append(recent_search)
-        if node is not None:
-            # 可达表只跟"她在哪"有关，比状态稳、比记忆易变得多，放时钟后面
-            blocks.append(self.reach_table(node.id))
         in_progress = self._in_progress_block(state)
         if in_progress:
             blocks.append(in_progress)

@@ -2510,6 +2510,7 @@ class TopicSubsystem(EngineComponent):
         exclude_action_scenes: bool = True,
         include_superseded: bool = False,
         now: float | None = None,
+        source: str = "",
     ) -> tuple[list[Any], str]:
         """双路锚点 + 本地 2 跳扩散联想 + 时间线串联召回。"""
 
@@ -2526,7 +2527,61 @@ class TopicSubsystem(EngineComponent):
             exclude_action_scenes=exclude_action_scenes,
             include_superseded=include_superseded,
             now=now,
+            source=source,
         )
+
+    def memory_recall_traces(
+        self,
+        *,
+        session_ids: list[str] | tuple[str, ...] | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """返回最近每轮记忆召回与 2 跳扩散联想的详细轨迹（仅内存缓存，零额外开销）。"""
+
+        from ..memory_v2.associative_recall import get_recall_traces
+
+        return get_recall_traces(self, session_ids=session_ids, limit=limit)
+
+    def clear_memory_recall_traces(
+        self,
+        *,
+        session_ids: list[str] | tuple[str, ...] | None = None,
+    ) -> int:
+        """清空内存中保留的召回追踪快照。"""
+
+        from ..memory_v2.associative_recall import clear_recall_traces
+
+        return clear_recall_traces(self, session_ids=session_ids)
+
+    def _stable_prompt_kwargs(
+        self,
+        state: WorldState,
+        *,
+        current_session: str = "",
+        blocked_actions: set[str] | None = None,
+        include_meme: bool = True,
+        agent_actions_override: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """统一主回复/续说/事件台词/自主计划的 L3-L4 前缀参数，最大化KV前缀缓存共享。"""
+
+        blocked = (
+            set(self._hidden_actions(state))
+            if blocked_actions is None
+            else set(blocked_actions)
+        )
+        here = str(current_session or state.session_id or "")
+        return {
+            "hidden_actions": blocked,
+            "meme_actions": self._meme_prompt_action_ids(blocked) if include_meme else set(),
+            "agent_actions": (
+                agent_actions_override
+                if agent_actions_override is not None
+                else self._agent_prompt_action_ids(blocked)
+            ),
+            "json_fields": self.extensions.json_fields(),
+            "session_directory": self.session_directory_static(state),
+            "session_directory_runtime": self.session_directory_runtime(state, current=here),
+        }
 
     def memory_warm_state(self) -> dict[str, Any]:
         """预热进度（没有这个任务时只有 ``running: False``）。"""
