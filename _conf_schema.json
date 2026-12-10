@@ -15,15 +15,22 @@
   },
   "llm_provider_id": {
     "description": "插件用主模型",
-    "hint": "插件自己发起的调用用它：接管回复、自主决策、主动发言、动作续说。留空用会话默认 Provider。\n选型：能稳定输出 JSON 的即可，当在编辑器页面的设置里开启了推理后, 建议关闭模型自己的推理",
+    "hint": "插件自己发起的调用用它：接管回复、自主决策、主动发言、动作续说。留空用会话默认 Provider。\n建议使用能力较强的模型，并降低思考强度",
     "_special": "select_provider",
     "obvious_hint": true,
     "type": "string",
     "default": ""
   },
+  "llm_streaming": {
+    "description": "启用流式输出",
+    "hint": "开启流式后请求会更稳定，不易超时，推荐开启。流式请求失败后会自动回退至非流，直至下次重启插件。",
+    "obvious_hint": true,
+    "type": "bool",
+    "default": false
+  },
   "sampling_enabled": {
     "description": "接管采样参数",
-    "hint": "关着（默认）＝用 Provider 自己的设置。打开后本插件发起的调用会带上下面几个采样参数——多轮聊天复读、腔调固定，部分原因在采样参数。Provider 不认这些参数时会自动退回只用温度，不会让回复挂掉。",
+    "hint": "关＝用 Provider 自己的设置。打开后本插件发起的调用会使用下方参数，注意不是所有模型都支持此配置。",
     "obvious_hint": false,
     "type": "bool",
     "default": false
@@ -66,7 +73,7 @@
   },
   "vision_provider_id": {
     "description": "看图模型（多模态）",
-    "hint": "所有「把图变成文字」的活都归它：群友发来的图片转述、天气工具返回的天气图。必须选支持图片输入的，选便宜的就够。留空＝不转述，改为把图片直接交给主模型（主模型本身得是多模态的，一次最多几张见「全局设置 → 上下文 → 图片上限」）。",
+    "hint": "所有「把图变成文字」的活都归它：群友发来的图片转述、天气工具返回的天气图。必须选支持图片输入的，选便宜的就够。此配置不影响当主模型为多模态时的看图功能",
     "_special": "select_provider",
     "obvious_hint": false,
     "type": "string",
@@ -74,7 +81,7 @@
   },
   "judge_provider_id": {
     "description": "判断模型（只做轻决策）",
-    "hint": "专门干不要文笔、只要稳的活，越小越快越省越好（如qwen-flash）。留空＝跟随打杂模型。",
+    "hint": "专门干不要文笔、只要稳的活，越小越快越省越好（如gpt-6-luna）。留空＝跟随打杂模型。",
     "_special": "select_provider",
     "obvious_hint": false,
     "type": "string",
@@ -82,15 +89,15 @@
   },
   "creator_provider_id": {
     "description": "内容生成模型（编事件 / 生成动作与地点）",
-    "hint": "两件事归它：①她一个人待着时现编一件发生在身边的事；②编辑器里点「生成动作 / 生成地点」。它写的是文案，不建议用低成本模型；留空跟随插件用模型。",
+    "hint": "两件事归它：①她一个人待着时现编一件发生在身边的事；②编辑器里点「生成动作 / 生成地点」。它写的是文案，不建议用低成本模型；留空使用主模型。",
     "_special": "select_provider",
     "obvious_hint": false,
     "type": "string",
     "default": ""
   },
   "consolidate_provider_id": {
-    "description": "睡眠整理模型（记忆 + 用户画像）",
-    "hint": "她睡着时用它把这段时间的经历消化成记忆与画像：合并重复、提取要点、更新关系与缩略版、写梦。调用次数很少, 建议使用能力强的模型",
+    "description": "睡眠整理模型",
+    "hint": "夜间睡眠时把这段时间的经历消化成记忆与画像, 建议使用能力强擅长处理长文本的模型",
     "_special": "select_provider",
     "obvious_hint": false,
     "type": "string",
@@ -98,7 +105,7 @@
   },
   "event_provider_id": {
     "description": "事件模型（事件结算）",
-    "hint": "事件结果由它一次调用定稿：写的是人话，还带着情绪与能力值的变化。留空跟随打杂模型。",
+    "hint": "用于生成随机事件的文本,建议使用能力中等的模型。留空跟随打杂模型。",
     "_special": "select_provider",
     "obvious_hint": false,
     "type": "string",
@@ -114,7 +121,7 @@
   },
   "agent_provider_id": {
     "description": "Agent 模型（她自主干活时用）",
-    "hint": "留空＝跟插件用主模型，再回退到当前会话的模型。世界编辑器里那个同名老值只在留空时代替使用。",
+    "hint": "留空＝使用主模型。此模型用于agent任务执行,建议使用工作能力较强的模型。",
     "_special": "select_provider",
     "obvious_hint": false,
     "type": "string",

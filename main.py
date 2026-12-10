@@ -683,6 +683,9 @@ class VirtualWorldPlugin(Star):
         self.enabled = _cfg_bool(config.get("enabled"), True)
         self.web_enabled = _cfg_bool(config.get("web_enabled"), True)
         self.llm_provider_id = str(config.get("llm_provider_id") or "").strip()
+        # 主模型是否走流式（默认关）：只管接管回复/自主发言这条主链路，
+        # 打杂模型（看图、判定、压缩、事件）始终非流式。
+        self.llm_streaming = _cfg_bool(config.get("llm_streaming"), False)
         # 打杂模型（文本、便宜）：补工具参数、压上下文、判断图和话题的关系
         self.vision_provider_id = str(config.get("vision_provider_id") or "").strip()
         self.helper_provider_id = (
@@ -796,7 +799,7 @@ class VirtualWorldPlugin(Star):
         self.engine = VirtualWorldEngine(
             store=self.store,
             db=self.db,
-            llm=AstrBotLLM(self, sampling=self.sampling_params()),
+            llm=AstrBotLLM(self, sampling=self.sampling_params(), streaming=self.llm_streaming),
             # Agent 出去办事用的模型：插件配置 `agent_provider_id` 是正主；
             # 没配就传 None，引擎会回退主模型并记下"这是回退"（P0-4）。
             agent_llm=(

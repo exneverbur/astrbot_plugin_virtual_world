@@ -20,6 +20,7 @@ class AstrBotLLM:
         provider_id: str = "",
         role: str = "main",
         sampling: dict[str, float] | None = None,
+        streaming: bool = False,
     ) -> None:
         self.plugin = plugin
         self.provider_id = provider_id
@@ -33,6 +34,8 @@ class AstrBotLLM:
         """
         self._sampling_rejected = False
         """Provider 不认这些参数时，退回只传温度，别让主回复跟着挂掉。"""
+        self.streaming = bool(streaming)
+        """主模型是否走流式。只有说话用的主模型会打开；打杂模型始终非流式。"""
         self._stream_rejected = False
         """Provider 不支持流式（或缺 ``text_chat_stream``）时，本进程内不再尝试。"""
 
@@ -126,7 +129,10 @@ class AstrBotLLM:
         token = self.plugin.set_self_initiated()
         try:
             response = None
-            if not self._stream_rejected:
+            if self.streaming and not self._stream_rejected:
+                self.plugin.logger.info(
+                    f"[virtual_world] STREAM-MODE on provider={provider_id} role={self.role}"
+                )
                 try:
                     response = await self._generate_streaming(
                         provider_id=provider_id,
