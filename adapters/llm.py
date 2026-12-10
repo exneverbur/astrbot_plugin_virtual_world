@@ -33,6 +33,68 @@ class AstrBotLLM:
         """
         self._sampling_rejected = False
         """Provider 不认这些参数时，退回只传温度，别让主回复跟着挂掉。"""
+        self._stream_rejected = False
+        """Provider 不支持流式（或缺 ``text_chat_stream``）时，本进程内不再尝试。"""
+
+    async def _generate_streaming(
+        self,
+        *,
+        provider_id: str,
+        prompt: str,
+        system_prompt: str,
+        contexts: list[dict] | None,
+        images: list[str] | None,
+        kwargs: dict[str, Any],
+    ) -> Any:
+        """用流式接口拿完整回答，失败或空回答返回 ``None``（调用方回退非流式）。
+
+        为什么要流式：长提示词 + 长输出时，非流式要等整段生成完才回第一个字节，
+        中转/网关（Cloudflare 100 秒）会把这种空转连接判超时（HTTP 524）。
+        流式首字立刻回，连接不会闲着；AstrBot 的 OpenAI 实现还会带
+        ``stream_options={"include_usage": True}``，末块仍能拿到 usage。
+
+        Args:
+            provider_id: AstrBot 里的 Provider id。
+            prompt: 本次用户提示词。
+            system_prompt: 系统提示词。
+            contexts: 历史消息（AstrBot 的 dict 形态）。
+            images: 图片地址列表。
+            kwargs: 采样参数等透传参数。
+
+        Returns:
+            聚合后的 ``LLMResponse``；Provider 不支持流式或回答为空时返回 ``None``。
+        """
+        context = self.plugin.context
+        provider = context.get_provider_by_id(provider_id)
+        stream_fn = getattr(provider, "text_chat_stream", None)
+        if provider is None or not callable(stream_fn):
+            return None
+        stream = stream_fn(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            contexts=list(contexts) if contexts else None,
+            image_urls=list(images) if images else None,
+            **kwargs,
+        )
+        final = None
+        pieces: list[str] = []
+        async for chunk in stream:
+            if getattr(chunk, "is_chunk", False):
+                piece = getattr(chunk, "completion_text", "") or ""
+                if piece:
+                    pieces.append(piece)
+                continue
+            final = chunk
+        if final is not None and (getattr(final, "completion_text", "") or ""):
+            return final
+        if pieces:
+            # 末块解析失败（部分中转不给 usage/choices）时，用拼起来的正文兜底
+            from astrbot.core.provider.entities import LLMResponse
+
+            merged = LLMResponse("assistant")
+            merged.completion_text = "".join(pieces)
+            return merged
+        return None
 
     async def generate(
         self,
@@ -63,14 +125,33 @@ class AstrBotLLM:
         images = [str(item) for item in (image_urls or []) if str(item).strip()]
         token = self.plugin.set_self_initiated()
         try:
-            response = await context.llm_generate(
-                chat_provider_id=provider_id,
-                prompt=prompt,
-                system_prompt=system_prompt,
-                contexts=list(contexts) if contexts else None,
-                image_urls=images or None,
-                **kwargs,
-            )
+            response = None
+            if not self._stream_rejected:
+                try:
+                    response = await self._generate_streaming(
+                        provider_id=provider_id,
+                        prompt=prompt,
+                        system_prompt=system_prompt,
+                        contexts=list(contexts) if contexts else None,
+                        images=images or None,
+                        kwargs=kwargs,
+                    )
+                except Exception as exc:
+                    # 只降级、不重试：流式失败多半是 Provider/网关不支持，记一次就够了
+                    self._stream_rejected = True
+                    self.plugin.logger.debug(
+                        f"[virtual_world] 流式调用失败（{exc}），本进程改用非流式"
+                    )
+                    response = None
+            if response is None:
+                response = await context.llm_generate(
+                    chat_provider_id=provider_id,
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    contexts=list(contexts) if contexts else None,
+                    image_urls=images or None,
+                    **kwargs,
+                )
         except Exception as exc:
             # 上游按内容安全拒了这次生成：同一段内容再要一次还是会被拒，
             # 别再把它当成"Provider 不认采样参数"反复重试——那会把真正的原因埋掉，
