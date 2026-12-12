@@ -78,6 +78,7 @@ DEFAULT_FORWARD_PROMPT = (
 )
 
 DEFAULT_AGENT_MAX_STEPS = 32
+DEFAULT_AGENT_TASKS_PER_HOUR = 5
 """她一次任务最多**做成**多少步（一次工具调用算一步）。
 
 为什么是 32 而不是 128（用户 2026-10-22 定）：真机上 ``world.json`` 里还留着最初
@@ -713,7 +714,7 @@ DEFAULT_WORLD: dict[str, Any] = {
         # （用户 m25774：180 秒还是太短，写一份东西、跑几步工具根本不够）。
         "query_total_seconds": 600.0,
         "request_timeout_seconds": 60.0,
-        "tasks_per_hour": 3,
+        "tasks_per_hour": DEFAULT_AGENT_TASKS_PER_HOUR,
         "code_runs_per_task": 0,
         "artifact_max_bytes": 5000000,
         "artifact_keep_days": 7,

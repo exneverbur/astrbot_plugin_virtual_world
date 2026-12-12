@@ -45,6 +45,7 @@ from pydantic import ValidationError
 from .core.config_store import HISTORY_KEEP, ConfigStore
 from .core.models import WorldConfig
 from .core.agent_artifacts import guess_mime as _guess_mime
+from .core.agent_dispatch import agent_origin_reply
 from .core.db import AsyncDatabase
 from .core.defaults import (
     DEFAULT_CAPTION_PROMPT,
@@ -1020,9 +1021,12 @@ class VirtualWorldPlugin(Star):
             except (asyncio.CancelledError, Exception):
                 pass
         try:
-            await self.db.close()
-        except Exception:
-            pass
+            await self.engine.stop_background_agent_jobs()
+        finally:
+            try:
+                await self.db.close()
+            except Exception:
+                pass
         self.logger.info("[virtual_world] 已停止世界时钟")
 
     @property
@@ -1533,6 +1537,10 @@ class VirtualWorldPlugin(Star):
         task.add_done_callback(_done)
 
     async def _interrupt_retry(self, session_id: str) -> None:
+        async with agent_origin_reply(session_id):
+            await self._run_interrupt_retry(session_id)
+
+    async def _run_interrupt_retry(self, session_id: str) -> None:
         try:
             await asyncio.sleep(REPLY_RETRY_DELAY_SECONDS)
         except asyncio.CancelledError:
@@ -2128,7 +2136,7 @@ class VirtualWorldPlugin(Star):
         # 真的 @ 她（不是路由补的假 @）多给一点生成时间（用户 m19362）
         at_bot = _is_at_bot(event)
         budget = REPLY_HARD_SECONDS_AT if at_bot else REPLY_HARD_SECONDS
-        async with self._reply_turn(session_id, event):
+        async with self._reply_turn(session_id, event), agent_origin_reply(session_id):
             if self.engine.was_absorbed(incoming):
                 if self.debug:
                     self.logger.info(
@@ -4351,6 +4359,9 @@ class VirtualWorldPlugin(Star):
     async def api_agent_runs(self):
         return await web_for(self).agent_growth.api_agent_runs()
 
+    async def api_agent_task_stop(self):
+        return await web_for(self).agent_growth.api_agent_task_stop()
+
     async def api_embedding_providers(self):
         return await web_for(self).agent_growth.api_embedding_providers()
 
@@ -4586,12 +4597,6 @@ class VirtualWorldPlugin(Star):
     @staticmethod
     def _skill_list(value: Any) -> list[str]:
         return web_for(None).agent_growth._skill_list(value)
-
-    async def api_manual(self):
-        return await web_for(self).agent_growth.api_manual()
-
-    async def api_manual_save(self):
-        return await web_for(self).agent_growth.api_manual_save()
 
     async def api_skill_files(self):
         return await web_for(self).agent_growth.api_skill_files()

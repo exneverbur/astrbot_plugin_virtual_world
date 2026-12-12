@@ -3968,6 +3968,26 @@ function renderSettings() {
       { hint: "非主人发起的系统/插件改动先私聊确认后再动手。" },
     ),
   );
+  govRow.appendChild(
+    inputField(
+      "每个会话每小时任务上限",
+      String(world.agent.tasks_per_hour ?? 5),
+      (value) => {
+        const limit = Number(value);
+        if (String(value).trim() && Number.isInteger(limit) && limit >= 0 && limit <= 200) {
+          world.agent.tasks_per_hour = limit;
+          markDirty();
+        }
+      },
+      {
+        type: "number",
+        min: 0,
+        max: 200,
+        step: 1,
+        hint: "同一会话在最近 1 小时内最多能开启的后台 Agent 任务数。默认 5，0 = 不允许开启。",
+      },
+    ),
+  );
   govGroup.appendChild(govRow);
 
   const moreDetails = document.createElement("details");

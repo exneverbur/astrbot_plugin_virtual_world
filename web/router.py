@@ -165,13 +165,6 @@ def _register_web_apis(self) -> None:
         ["POST"],
         "删掉若干张知识卡",
     )
-    register(f"/{p}/manual", self.api_manual, ["GET"], "她自己的说明书（可编辑）")
-    register(
-        f"/{p}/manual/save",
-        self.api_manual_save,
-        ["POST"],
-        "保存说明书",
-    )
     register(f"/{p}/plugin-drafts", self.api_plugin_drafts, ["GET"], "她写的插件草稿")
     register(
         f"/{p}/plugin-drafts/detail",
@@ -313,6 +306,7 @@ def _register_web_apis(self) -> None:
     register(f"/{p}/meme/import-pack/file", self.api_meme_import_pack_file, ["POST"], "从 data/exports 里直接导一个压缩包")
     # Agent 页：她调用过哪些工具的只读账（只认 tool_receipt），不写库、不新增表
     register(f"/{p}/agent/runs", self.api_agent_runs, ["GET"], "她调用过哪些工具")
+    register(f"/{p}/agent/tasks/stop", self.api_agent_task_stop, ["POST"], "叫停指定后台任务")
     # B0/WP4：embedding 只读状态（只有 GET，没有任何写操作，也不回密钥）
     register(f"/{p}/embedding/providers", self.api_embedding_providers, ["GET"], "可选的向量模型")
     register(

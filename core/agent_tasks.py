@@ -665,6 +665,24 @@ def attempt_limit_for(max_steps: int) -> int:
     return max(budget * 2, budget + 8)
 
 
+def interrupt_active_progress(
+    task: Mapping[str, Any], *, reason: str, now: float,
+) -> dict[str, Any]:
+    """Close incomplete model/tool observations without counting them as tool results."""
+    item = dict(task)
+    checkpoint = checkpoint_of(item)
+    active = checkpoint.pop("active_progress", [])
+    if not active:
+        return item
+    checkpoint["interrupted_progress"] = [*(checkpoint.get("interrupted_progress") or []), *(
+        {"tool": entry.get("name", ""), "kind": entry.get("kind", ""), "status": "interrupted",
+         "summary": reason, "duration_ms": max(0.0, (now - _float(entry.get("started_at"))) * 1000),
+         "at": now} for entry in active if isinstance(entry, Mapping)
+    )][-20:]
+    item["checkpoint_json"] = json.dumps(checkpoint, ensure_ascii=False)
+    return item
+
+
 def finish_task(
     task: Mapping[str, Any],
     *,
@@ -803,6 +821,14 @@ def task_view(task: Mapping[str, Any] | None) -> dict[str, Any]:
     item = dict(task or {})
     status = _text(item.get("status"))
     steps = steps_of(item)
+    checkpoint = checkpoint_of(item)
+    active = checkpoint.get("active_progress") or [] if status == TASK_RUNNING else []
+    step_log = sorted(
+        [*steps, *(checkpoint.get("model_progress") or []), *(checkpoint.get("interrupted_progress") or []),
+         *({"tool": entry["name"], "status": "running", "at": entry["started_at"],
+            "started_at": entry["started_at"]} for entry in active)],
+        key=lambda step: _float(step.get("at")),
+    )
     view = {
         "id": _text(item.get("task_id")),
         "goal": _text(item.get("goal")),
@@ -810,6 +836,13 @@ def task_view(task: Mapping[str, Any] | None) -> dict[str, Any]:
         "status_label": TASK_STATUS_LABELS.get(status, status or "未记录"),
         "session": _text(item.get("session_id")),
         "steps": len(steps),
+        "step_log": [
+            {"tool": _text(step.get("tool")), "status": _text(step.get("status")),
+             "summary": _text(step.get("summary"))[:200],
+             "duration_ms": max(0.0, _float(step.get("duration_ms"))),
+             "started_at": _float(step.get("started_at"))}
+            for step in step_log[-20:]
+        ],
         "ok_steps": len([step for step in steps if _text(step.get("status")) == "ok"]),
         "note": _text(item.get("note")),
         "error": _text(item.get("error")),
@@ -869,6 +902,7 @@ def artifact_view(row: Mapping[str, Any] | None) -> dict[str, Any]:
         "expires_at": _float(item.get("expires_at")),
         "sent_at": sent_at,
         "sent": sent_at > 0,
+        "path": _text(item.get("path")),
         "downloadable": bool(_text(item.get("path"))),
     }
 

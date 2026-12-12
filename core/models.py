@@ -19,6 +19,7 @@ from pydantic import (
 
 from .defaults import (
     DEFAULT_AGENT_MAX_STEPS,
+    DEFAULT_AGENT_TASKS_PER_HOUR,
     DEFAULT_CAPTION_PROMPT,
     DEFAULT_FORWARD_PROMPT,
     DEFAULT_SLEEP_DELAY_WORDS,
@@ -3452,11 +3453,14 @@ class AgentConfig(Permissive):
     不会让一次卡死的请求拖住全程。
     """
 
+    extension_grace_seconds: float = 900.0
+    """执行时间用完后等待主人确认续时的秒数。"""
+
     request_timeout_seconds: float = 60.0
     """单次调用（工具 / 规划模型）的超时（秒）。"""
 
-    tasks_per_hour: int = 3
-    """同一个会话每小时最多开几个任务（0 = 不许开）；默认保守。"""
+    tasks_per_hour: int = DEFAULT_AGENT_TASKS_PER_HOUR
+    """同一个会话每小时最多开几个任务（0 = 不许开）。"""
 
     max_followup_rounds: int = 2
     """同一条任务链做完审阅后最多连续追派几轮（2 次追派 = 共 3 轮协作；0 = 不追派）。"""

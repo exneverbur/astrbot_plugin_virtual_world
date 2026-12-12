@@ -178,6 +178,7 @@ class StateLogsController(BaseController):
             if isinstance(agent, dict):
                 agent["busy"] = self.engine.agent_task_busy(session_id)
                 agent["control"] = self.engine.agent_task_control(session_id)
+                agent["active_task_id"] = self.engine.agent_task_id(session_id)
         except Exception:  # pragma: no cover
             pass
         return json_response(snapshot)

@@ -1181,34 +1181,6 @@ const RESET_SECTIONS = [
   },
 ];
 
-async function openManualEditor() {
-  let text = "";
-  try {
-    const out = await apiGet("manual");
-    text = String((out && out.text) || "");
-  } catch (error) {
-    toast(`读不出说明书：${error && error.message ? error.message : error}`);
-    return;
-  }
-  openFormDialog({
-    title: "插件说明书（给她看的）",
-    hint: "介绍这个插件：她跑在什么里、有哪些动作和本事、边界在哪。原样进提示词，保存后下一轮生效。",
-    wide: true,
-    fields: [{ key: "text", label: "说明书（Markdown）", type: "textarea", rows: 20 }],
-    values: { text },
-    confirmText: "保存",
-    onSubmit: async (values) => {
-      const result = await apiPost("manual/save", { text: String(values.text || "") });
-      if (result && result.ok) {
-        toast(`保存了（${result.chars || 0} 字）`);
-        return true;
-      }
-      toast(`没保存：${(result && result.reason) || "不知道原因"}`);
-      return false;
-    },
-  });
-}
-
 function openResetDefaults() {
   const backdrop = el("div", "wizard-backdrop handfeel-backdrop");
   const card = el("div", "wizard-card handfeel-card");

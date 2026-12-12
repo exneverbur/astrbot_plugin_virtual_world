@@ -681,9 +681,10 @@ class IdentitySceneLayer(PromptLayerComponent):
         return (
             f"- {AGENT_TASK_ACTION_ID}：这件事**你自己动手做**（查资料、跑一小段代码、"
             "写出一份文件、把它发出来都行），不是只写一句话就算完。"
-            "params.goal 用一句第一人称写清你想做成什么（要查什么、要写成什么、"
-            "发给谁都要写进去）；系统会拿允许你用的工具一步步替你跑，"
-            "再把每一步的结果带回来给你审阅。一次只开一件，做完再开下一件。"
+            "新任务用 params.goal 写清要查什么、交付什么、发给谁；基于旧成果另开任务再带 params.parent_task_id。"
+            "继续列表中可恢复（resume_ready）的原任务，只带 params.resume_task_id；主人审批不能代填。"
+            "本轮用符合人设的 say 确认接下，不要声称已经做完；执行和结果回报由后台另行处理。"
+            "一次只开一件，做完再开下一件。"
             f"{cap_note}"
             # 2026-10-29 实机：用户让她"私聊 Yuki 说一声"，她开了 agent_task，
             # 跑了 40 秒才发现 Agent 只能把文件/答案发回当前会话。能力边界写在

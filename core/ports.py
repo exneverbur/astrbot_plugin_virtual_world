@@ -716,6 +716,8 @@ class AgentStepRecord:
     summary: str = ""
     started_at: float = 0.0
     finished_at: float = 0.0
+    progress_key: int = 0
+    kind: str = "tool"
 
 
 @dataclass

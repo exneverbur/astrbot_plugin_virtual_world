@@ -180,6 +180,13 @@ def _render_body(
     if not isinstance(detail, dict):
         detail = {"value": detail}
 
+    if kind == "config" and detail.get("action") == "llm_streaming_fallback":
+        note = str(detail.get("note") or "流式请求失败，已回退非流式")
+        provider = _clip(detail.get("provider"), 80)
+        reason = _clip(detail.get("reason"), 100)
+        context = "：".join(part for part in (provider, reason) if part)
+        return f"{note}（{context}）" if context else note
+
     if kind == "cold_start":
         return f"冷启动（{detail.get('mode', 'awakening')}），从「{node_name(detail.get('node', ''), world)}」开始"
 

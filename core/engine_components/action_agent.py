@@ -62,6 +62,7 @@ from .. import agency as agency_rules
 from .. import intention_policy
 from .. import commitments as commitment_rules
 from .. import agent_tasks as agent_ledger
+from ..agent_dispatch import ACK_WAIT_SECONDS, agent_dispatch_gate, goal_key
 from .. import experience_ledger
 from ..calltrace import CallTrace
 from .. import tool_catalog
@@ -97,7 +98,7 @@ from ..db import (
     encode_topic_cursor,
     silent_decision_reclaimable,
 )
-from ..defaults import DEFAULT_AGENT_MAX_STEPS, DEFAULT_WEATHER_PROMPT
+from ..defaults import DEFAULT_AGENT_MAX_STEPS, DEFAULT_AGENT_TASKS_PER_HOUR, DEFAULT_WEATHER_PROMPT
 from ..decider import DESIRE_CUDDLE, Decider, reply_willingness
 from ..engagement import EngagementTracker
 from ..events import (
@@ -1226,11 +1227,10 @@ class ActionAgentSubsystem(EngineComponent):
             else self.world.limits.max_actions_per_message
         )
         queued_actions = list(actions)[:max_actions]
-        # `agent_task` 最长能跑十分钟：她这一轮的话（「好嘞，我这就写好发你」）是"答应"
-        # 这件事本身，必须排在它前面——不然群里会先收到文件、几秒后才听见这句
-        # （用户 m26864 报的顺序问题）。say 是瞬时动作，提前它不改别的动作顺序。
+        # 先确认任务已落库，再执行本轮模型生成的接单发言。
+        # 这里等的是入队，不是后台执行结果。
         if any(item.type == agent_ledger.AGENT_TASK_ACTION_ID for item in queued_actions):
-            queued_actions = self._says_before_agent_task(queued_actions)
+            queued_actions.sort(key=lambda item: item.type != agent_ledger.AGENT_TASK_ACTION_ID)
         # 进入这一轮之前她自己没做完的安排：这一轮要排队时接在它们前面，而不是把它们顶掉。
         # 正在执行计划里的某一步时要跳过那一步，否则它会做第二遍。
         existing_plan = active_plan(state)
@@ -1279,9 +1279,6 @@ class ActionAgentSubsystem(EngineComponent):
                 # B3 的受限执行器：同样不在世界动作表里（见 `_agent_action_ids`），
                 # 在这里单独收口。总开关关着时根本解析不进来，真到了这里也只回一句
                 # 中文拒绝（`_run_agent_task` 自己再查一次，绝不让它炸掉这一轮 tick）。
-                # 先把她这一轮要说的话当场发出去（慢工具那套口径，见 `_flush_say`）：
-                # 任务跑起来是几分钟的事，答应的话不该等文件都发完了才冒出来。
-                await self._flush_say(outcome)
                 prev_ctx = (
                     getattr(outcome, "_agent_depth", None),
                     getattr(outcome, "_agent_autonomous", None),
@@ -1292,7 +1289,9 @@ class ActionAgentSubsystem(EngineComponent):
                     await self._run_agent_task(state, outcome, action)
                 finally:
                     outcome._agent_depth, outcome._agent_autonomous = prev_ctx
-                await self._drain_waiting_vw_tasks(state, outcome, depth=depth)
+                if not getattr(action, "_commitment_created", None):
+                    # 本批发言可能是接单承诺；入队失败绝不能照发。
+                    return executed
                 executed = True
                 continue
             if action.type == agent_ledger.SEND_ARTIFACT_ACTION_ID:
@@ -4418,6 +4417,9 @@ class ActionAgentSubsystem(EngineComponent):
         item = self._agent_task_control.setdefault(task_id, {})
         if cancel:
             item["cancel"] = True
+            wakeup = getattr(self, "_background_agent_dispatch_wakeups", {}).get(task_id)
+            if wakeup is not None:
+                wakeup.set()
         if text:
             item["amend"] = text
         runner = getattr(self, "agent_runner", None)
@@ -9538,10 +9540,15 @@ class ActionAgentSubsystem(EngineComponent):
             self._log("debug", f"没收尾的 Agent 任务读不出来（不影响这一拍）：{exc}")
             return 0
         closed = 0
+        active_ids = set(self._agent_task_ids.values())
         for row in rows or []:
+            if row.get("status") not in {agent_ledger.TASK_QUEUED, agent_ledger.TASK_RUNNING}:
+                continue  # Durable waits keep their original expiry across reloads.
+            if row.get("task_id") in active_ids:
+                continue
             try:
                 done = agent_ledger.finish_task(
-                    row,
+                    agent_ledger.interrupt_active_progress(row, reason="插件停止，未收到结果", now=stamp),
                     status=agent_ledger.TASK_FAILED,
                     note="这次任务没跑完就被打断了，下一次重新开始。",
                     error=agent_ledger.REASON_INTERRUPTED,
@@ -9589,7 +9596,9 @@ class ActionAgentSubsystem(EngineComponent):
             removed = []
         for row in removed or []:
             try:
-                agent_files.delete_artifact(row.get("path"))
+                path = agent_files.registered_path(row)
+                if path is not None:
+                    agent_files.delete_artifact(path)
             except Exception as exc:
                 self._log("debug", f"过期产物文件没删掉：{exc}")
         orphans: list[str] = []
@@ -9618,12 +9627,12 @@ class ActionAgentSubsystem(EngineComponent):
     async def _agent_task_quota(self, session_id: str, *, now: float) -> tuple[bool, int, int]:
         """这个会话这一小时还能不能开新任务：``(能不能开, 已经开了几个, 上限)``。
 
-        上限来自 `world.agent.tasks_per_hour`（默认 3）；``0`` = 不许开。按**会话**数
+        上限来自 `world.agent.tasks_per_hour`（默认 5）；``0`` = 不许开。按**会话**数
         （同组的会话算同一个她，与 `action_in_flight` 同一口径），不按全局数——
         一个群刷任务不该把另一个群的额度吃掉。
         """
 
-        limit = int(self._agent_number("tasks_per_hour", 3, int) or 0)
+        limit = int(self._agent_number("tasks_per_hour", DEFAULT_AGENT_TASKS_PER_HOUR, int) or 0)
         if limit <= 0:
             return False, 0, 0
         try:
@@ -9807,34 +9816,20 @@ class ActionAgentSubsystem(EngineComponent):
             raw = [item for item in raw.split(",") if item.strip()]
         return [str(item).strip() for item in raw if str(item or "").strip()][:6]
 
-    async def _parent_task_context(self, parent_task_id: str) -> tuple[dict[str, Any] | None, str]:
-        """读取上一轮任务摘要与产物正文预览，供多轮协作接续。"""
+    async def _parent_task_context(
+        self, parent_task_id: str, *, session_id: str
+    ) -> tuple[dict[str, Any] | None, str]:
+        """只读取当前会话内可见的来源任务和产物。"""
 
         pid = str(parent_task_id or "").strip()
-        if not pid:
+        if not pid or not session_id:
             return None, ""
         try:
             row = await self.db.call("get_agent_task", pid)
         except Exception:
-            row = None
-        if not row:
-            try:
-                artifacts = await self.db.call("list_agent_artifacts", task_id=pid, limit=4) or []
-            except Exception:
-                artifacts = []
-            if not artifacts:
-                return None, ""
-            parts = []
-            base_dir = self.agent_artifact_base()
-            for item in artifacts:
-                name = str(item.get("name") or "")
-                aid = str(item.get("artifact_id") or "")
-                line = f"已有产物：{name}（{aid}）"
-                preview = self._read_artifact_preview(base_dir, pid, name, max_chars=450)
-                if preview:
-                    line += f"\n内容摘录：\n{preview}"
-                parts.append(line)
-            return None, "\n".join(parts)[:1100]
+            return None, ""
+        if not row or str(row.get("session_id") or "") != session_id:
+            return None, ""
         parent = dict(row)
         parts: list[str] = []
         note = " ".join(str(parent.get("note") or "").split())
@@ -9844,31 +9839,29 @@ class ActionAgentSubsystem(EngineComponent):
             artifacts = await self.db.call("list_agent_artifacts", task_id=pid, limit=4) or []
         except Exception:
             artifacts = []
-        base_dir = self.agent_artifact_base()
         for item in artifacts:
             name = str(item.get("name") or "")
             aid = str(item.get("artifact_id") or "")
             line = f"已有产物：{name}（{aid}）"
-            preview = self._read_artifact_preview(base_dir, pid, name, max_chars=450)
+            preview = self._read_artifact_preview(item, max_chars=450)
             if preview:
                 line += f"\n内容摘录：\n{preview}"
             parts.append(line)
         return parent, "\n".join(parts)[:1100]
 
     def _read_artifact_preview(
-        self, base_dir: Path | None, task_id: str, name: str, *, max_chars: int = 1000
+        self, item: Mapping[str, Any], *, max_chars: int = 1000
     ) -> str:
-        if not base_dir or not task_id or not name:
+        path = agent_files.registered_path(item)
+        if path is None:
             return ""
-        ext = Path(name).suffix.lower()
+        ext = path.suffix.lower()
         if ext and ext not in (".md", ".txt", ".json", ".csv", ".py", ".yaml", ".yml", ".log", ".html"):
             return ""
-        blob = agent_files.read_artifact(base_dir, task_id, name)
-        if not blob:
-            return ""
         try:
-            text = blob.decode("utf-8", errors="replace").strip()
-        except Exception:
+            with path.open("r", encoding="utf-8", errors="replace") as stream:
+                text = stream.read(max_chars + 1).strip()
+        except OSError:
             return ""
         if len(text) > max_chars:
             return text[:max_chars] + "\n…（后续已省略）"
@@ -9906,10 +9899,11 @@ class ActionAgentSubsystem(EngineComponent):
         max_followups = max(0, int(self._agent_number("max_followup_rounds", 2, int) or 0))
         max_rounds = 1 + max_followups
         parent_task_id = str(params.get("parent_task_id") or "").strip()
+        parent_row = None
         chain_root_id = task_id
         chain_round = 1
         if parent_task_id:
-            parent_row, prev_summary = await self._parent_task_context(parent_task_id)
+            parent_row, prev_summary = await self._parent_task_context(parent_task_id, session_id=state.session_id)
             if parent_row:
                 pcp = agent_ledger.checkpoint_of(parent_row)
                 chain_root_id = str(pcp.get("chain_root_id") or parent_task_id)
@@ -9920,7 +9914,7 @@ class ActionAgentSubsystem(EngineComponent):
             parent_task_id = str(getattr(outcome, "agent_last_task_id", "") or "").strip()
             chain_root_id = str(getattr(outcome, "agent_chain_root_id", "") or parent_task_id or task_id)
             chain_round = int(getattr(outcome, "agent_chain_round", 1) or 1) + 1
-            _, prev_summary = await self._parent_task_context(parent_task_id)
+            parent_row, prev_summary = await self._parent_task_context(parent_task_id, session_id=state.session_id)
         else:
             prev_summary = ""
 
@@ -9960,11 +9954,26 @@ class ActionAgentSubsystem(EngineComponent):
                 "干不了：自主能力现在关着（要开就在世界编辑器的 Agent 页开）。",
             )
             return
+        if "resume_task_id" in params:
+            resume_id = str(params.get("resume_task_id") or "").strip()
+            if not resume_id or parent_task_id:
+                await report(False, "恢复任务须指定原任务号，不能同时指定来源任务。", speak=False)
+                return
+            resumed = await self.resume_agent_task(state.session_id, resume_id, ready_only=True)
+            if not resumed.get("ok"):
+                await report(False, str(resumed.get("reason") or "这条任务未恢复。"), speak=False, tid=resume_id)
+                return
+            task = resumed["task"]
+            setattr(action, "_commitment_created", {"goal": task["goal"], "task_id": resume_id})
+            return
         if not goal:
             await report(
                 False,
                 "干不了：你没说清要做什么（params.goal 写一句你想做成什么）。",
             )
+            return
+        if parent_task_id and not parent_row:
+            await report(False, "干不了：当前会话找不到指定的来源任务，未创建新任务。")
             return
         if chain_round > max_rounds:
             await report(
@@ -9972,6 +9981,30 @@ class ActionAgentSubsystem(EngineComponent):
                 f"这件事的追派协作轮次已达上限（{max_rounds}/{max_rounds} 轮），不再继续追派，请按现有成果收尾。",
             )
             return
+        # A transport replay is identified by the host input, never by a model-supplied ID.
+        reply = getattr(outcome, "topic_delivery", None)
+        source_id = str(getattr(reply, "topic_request_event_id", "") or "") if not eff_autonomous else ""
+        requester = str(getattr(outcome, "requester_user", "") or "")
+        if source_id or (eff_autonomous and not getattr(outcome, "agent_review_active", False)):
+            try:
+                recent = await self.db.call("list_agent_tasks", session_id=state.session_id, limit=200)
+            except Exception:
+                await report(False, "暂时无法核对已有任务，本轮未派单。", speak=False)
+                return
+            key = goal_key(goal)
+            for prior in recent or []:
+                if prior.get("session_id") != state.session_id:
+                    continue
+                checkpoint = agent_ledger.checkpoint_of(prior)
+                replay = bool(source_id and checkpoint.get("dispatch_source_id") == source_id
+                              and str(checkpoint.get("requested_by") or "") == requester)
+                # Without a new user request, don't open a new root even after failure.
+                # Explicit resumption above is the only way to continue a resumable task.
+                unsolicited = eff_autonomous and goal_key(str(prior.get("goal") or "")) == key
+                if replay or unsolicited:
+                    await report(False, "已有相同目标的任务，未重复派单。", speak=False,
+                                 tid=str(prior.get("task_id") or ""))
+                    return
         if eff_autonomous and chain_round == 1:
             daily_limit = max(0, int(self._agent_number("proactive_tasks_per_day", 3, int) or 0))
             day_key = self.world_day_key(started)
@@ -10023,87 +10056,201 @@ class ActionAgentSubsystem(EngineComponent):
                 ),
             )
             return
+        task = agent_ledger.build_task(
+            state.session_id, goal, now=started, task_id=task_id, brief=brief
+        )
+        task["checkpoint_json"] = json.dumps(
+            {
+                "chain_root_id": chain_root_id,
+                "chain_round": chain_round,
+                "parent_task_id": parent_task_id,
+                "previous_summary": prev_summary,
+                "requested_by": requester,
+                "dispatch_source_id": source_id,
+            },
+            ensure_ascii=False,
+        )
+        task["requested_by"] = str(getattr(outcome, "requester_user", "") or "")
+        busy_key = self.state_key(state.session_id)
+        if self._agent_task_in_flight.get(busy_key):
+            briefs.pop(task_id, None)
+            await report(False, "这个会话还有一件事没做完，未接收新任务。", speak=False)
+            return
+        self._agent_task_in_flight[busy_key] = True
+        self._agent_task_ids[busy_key] = task_id
+        try:
+            saved = await self.db.call("save_agent_task", task=task, now=started)
+            if not isinstance(saved, Mapping) or saved.get("task_id") != task_id:
+                raise RuntimeError("Agent task could not be persisted")
+        except (Exception, asyncio.CancelledError) as exc:
+            self._agent_task_in_flight.pop(busy_key, None)
+            self._agent_task_ids.pop(busy_key, None)
+            briefs.pop(task_id, None)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            self._log("warning", f"Agent 任务入队失败：{exc}")
+            await report(False, "这件事没能入队，尚未开始执行。", speak=False)
+            return
+
         if eff_autonomous and chain_round == 1:
             state.proactive_agent_count = int(getattr(state, "proactive_agent_count", 0) or 0) + 1
-        with self.agent_task_in_flight(state.session_id) as free:
-            if not free:
-                briefs.pop(task_id, None)
-                await report(
-                    False,
-                    "她手上还有一件事没做完，这个先不接：等她做完再说。",
-                )
-                return
-            task = agent_ledger.build_task(
-                state.session_id, goal, now=started, task_id=task_id, brief=brief
-            )
-            task["checkpoint_json"] = json.dumps(
-                {
-                    "chain_root_id": chain_root_id,
-                    "chain_round": chain_round,
-                    "parent_task_id": parent_task_id,
-                    "previous_summary": prev_summary,
-                },
-                ensure_ascii=False,
-            )
-            task["requested_by"] = str(getattr(outcome, "requester_user", "") or "")
-            _busy_key = self.state_key(state.session_id)
-            self._agent_task_ids[_busy_key] = task_id
+        self._launch_background_agent(saved, busy_key=busy_key, params=params, depth=eff_depth)
+        setattr(action, "_commitment_created", {"goal": goal, "task_id": task_id})
+
+    def _launch_background_agent(
+        self, saved: Mapping[str, Any], *, busy_key: str,
+        params: Mapping[str, Any] | None = None, depth: int = 0,
+    ) -> None:
+        session_id = str(saved["session_id"])
+        task_id = str(saved["task_id"])
+        goal = str(saved["goal"])
+        started = float(self._now())
+        checkpoint = agent_ledger.checkpoint_of(saved)
+        chain_round = int(checkpoint.get("chain_round") or 1)
+        max_rounds = 1 + max(0, int(self._agent_number("max_followup_rounds", 2, int) or 0))
+        self._agent_task_in_flight[busy_key] = True
+        self._agent_task_ids[busy_key] = task_id
+        briefs = getattr(self, "_active_briefs", {})
+        jobs = getattr(self, "_background_agent_jobs", None)
+        if jobs is None:
+            jobs = self._background_agent_jobs = {}
+
+        dispatch_gate = agent_dispatch_gate(session_id)
+        wakeups = getattr(self, "_background_agent_dispatch_wakeups", None)
+        if wakeups is None:
+            wakeups = self._background_agent_dispatch_wakeups = {}
+        cancel_wakeup = asyncio.Event()
+        wakeups[task_id] = cancel_wakeup
+
+        async def execute() -> None:
+            worker_outcome = TickOutcome(session_id=session_id)
+            worker_outcome.speech_home = session_id
+            # 任务回报是对原委托的回复，不受当前聊天的抢话水位线或主动发言冷却影响。
+            worker_outcome.speech_kind = "reply"
+            worker_outcome.requester_user = str(checkpoint.get("requested_by") or "")
+            worker_task = {**saved, "requested_by": worker_outcome.requester_user}
             try:
-                setattr(
-                    action,
-                    "_commitment_created",
-                    {"goal": goal, "task_id": task_id},
-                )
-            except (AttributeError, TypeError):
-                pass
-            try:
+                if dispatch_gate is not None and not dispatch_gate.is_set() and not cancel_wakeup.is_set():
+                    waits = (asyncio.create_task(dispatch_gate.wait()), asyncio.create_task(cancel_wakeup.wait()))
+                    try:
+                        await asyncio.wait(waits, timeout=ACK_WAIT_SECONDS, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        for waiter in waits:
+                            waiter.cancel()
+                        await asyncio.gather(*waits, return_exceptions=True)
+                worker_state = await self.load_state(session_id, cold_start=False)
                 result = await self._agent_task_loop(
-                    state,
-                    outcome,
-                    task=task,
-                    goal=goal,
-                    allowed=allowed,
-                    started=started,
+                    worker_state, worker_outcome, task=worker_task, goal=goal,
+                    allowed=self.agent_allowed_tools(), started=self._now(),
                 )
-            except asyncio.CancelledError:
-                with contextlib.suppress(Exception):
-                    await self._agent_save_task(
-                        agent_ledger.finish_task(
-                            task,
-                            status=agent_ledger.TASK_FAILED,
-                            note="这一轮被取消了。",
-                            error=agent_ledger.REASON_CANCELLED,
-                            now=self._now(),
-                        )
+                summary = str(result.get("note") or "")
+                ok = result.get("status") == agent_ledger.TASK_SUCCEEDED
+                await self._agent_receipt(
+                    worker_state, worker_outcome, task_id=task_id, ok=ok,
+                    summary=summary, params=dict(params or {}), started=started,
+                )
+                if agent_ledger.checkpoint_of(result).get("wait_kind") == "execution_extension" and agent_ledger.is_waiting(result):
+                    await self._notify_agent_extension(result)
+                elif not agent_ledger.is_waiting(result):
+                    # 验收可能同步追派下一轮。只释放已结束的本轮，不能清掉子任务的占位。
+                    if agent_ledger.is_terminal(result) and self._agent_task_ids.get(busy_key) == task_id:
+                        self._agent_task_ids.pop(busy_key, None)
+                        self._agent_task_in_flight.pop(busy_key, None)
+                    await self._agent_tell_result(
+                        worker_state, worker_outcome, ok=ok, summary=summary,
+                        started=started, task=result, chain_round=chain_round,
+                        max_rounds=max_rounds, depth=depth,
                     )
-                briefs.pop(task_id, None)
+                await self._deliver(worker_outcome)
+            except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._log("warning", f"Agent 任务出错（已按失败收尾）：{exc}")
-                result = await self._agent_save_task(
-                    agent_ledger.finish_task(
-                        task,
-                        status=agent_ledger.TASK_FAILED,
-                        note=f"任务出错了（{type(exc).__name__}），已经停手。",
-                        error=type(exc).__name__,
-                        now=self._now(),
-                    )
-                )
+                self._log("warning", f"Agent 后台任务 {task_id} 出错：{exc}")
+                with contextlib.suppress(Exception):
+                    current = await self.db.call("get_agent_task", task_id)
+                    if current and not agent_ledger.is_terminal(current):
+                        summary = f"后台执行出错（{type(exc).__name__}），已保存的步骤和产物仍保留。"
+                        failed = await self._agent_save_task(agent_ledger.finish_task(
+                            current, status=agent_ledger.TASK_FAILED,
+                            note=summary, error=type(exc).__name__, now=self._now(),
+                        ))
+                        if failed.get("status") == agent_ledger.TASK_FAILED:
+                            self._queue_background_terminal_report(failed, summary)
             finally:
-                self._agent_task_ids.pop(_busy_key, None)
+                briefs.pop(task_id, None)
                 self._agent_task_control.pop(task_id, None)
                 self._agent_draft_seen.pop(task_id, None)
 
-        briefs.pop(task_id, None)
-        summary = str(result.get("note") or "") or "这件事做完了。"
-        status = str(result.get("status") or "")
-        await report(
-            status == agent_ledger.TASK_SUCCEEDED,
-            summary,
-            speak=not agent_ledger.is_waiting(result),
-            tid=str(result.get("task_id") or ""),
-            task_row=dict(result),
+        job = asyncio.create_task(execute(), name=f"vw-agent:{task_id}")
+        jobs[task_id] = job
+        def on_done(_job: asyncio.Task) -> None:
+            if jobs.get(task_id) is _job:
+                jobs.pop(task_id, None)
+            if wakeups.get(task_id) is cancel_wakeup:
+                wakeups.pop(task_id, None)
+            if self._agent_task_ids.get(busy_key) == task_id:
+                self._agent_task_ids.pop(busy_key, None)
+                self._agent_task_in_flight.pop(busy_key, None)
+
+        job.add_done_callback(on_done)
+
+    def _queue_background_terminal_report(self, task: Mapping[str, Any], summary: str) -> None:
+        session_id = str(task.get("session_id") or "")
+        task_id = str(task.get("task_id") or "")
+        if not session_id or not task_id or not agent_ledger.is_terminal(task):
+            return
+        jobs = getattr(self, "_background_agent_reports", None)
+        if jobs is None:
+            jobs = self._background_agent_reports = set()
+
+        async def report() -> None:
+            try:
+                state = await self.load_state(session_id, cold_start=False)
+                outcome = TickOutcome(session_id=session_id)
+                outcome.speech_home = session_id
+                outcome.speech_kind = "reply"
+                outcome.requester_user = str(agent_ledger.checkpoint_of(task).get("requested_by") or "")
+                await self._agent_tell_result(
+                    state, outcome, ok=False, summary=summary, task=task,
+                    chain_round=1, max_rounds=1,
+                )
+                await self._deliver(outcome)
+            except Exception as exc:
+                self._log("warning", f"Agent 任务 {task_id} 的结束回报失败：{exc}")
+
+        job = asyncio.create_task(report(), name=f"vw-agent-report:{task_id}")
+        jobs.add(job)
+        job.add_done_callback(jobs.discard)
+
+    async def stop_background_agent_jobs(self) -> None:
+        jobs = [*getattr(self, "_background_agent_jobs", {}).values(),
+                *getattr(self, "_background_agent_reports", ())]
+        for job in jobs:
+            job.cancel()
+        if jobs:
+            await asyncio.gather(*jobs, return_exceptions=True)
+
+    async def _notify_agent_extension(self, task: Mapping[str, Any]) -> None:
+        owner = self.owner_user_id()
+        target = self.dm_session_id(owner) if owner else ""
+        if not target or not self.delivery_usable(target):
+            self._log("warning", f"Agent 任务 {task.get('task_id')}：无法向主人发送续时询问")
+            return
+        task_id = str(task.get("task_id") or "")
+        state = await self.load_state(target, cold_start=False)
+        outcome = TickOutcome(session_id=target)
+        outcome.speech_home = target
+        outcome.speech_kind = "reply"
+        outcome.locked_targets = [target]
+        await self._llm_followup(
+            state, self.node(state.node_id) or self.node(self.default_node_id()), outcome,
+            "用你自己的话向主人说明任务已暂停并询问是否续时。只用 say；不要替主人决定、不要调用工具。"
+            f"告知主人使用 /vw approve {task_id} 或 /vw deny {task_id} 明确决定。",
+            f"任务 {task_id}：{str(task.get('goal') or '')[:280]}。执行时间已用完，完成步骤和产物已保留。",
+            execution_id=f"agent-extension:{task_id}:{task.get('revision')}",
+            pin_home=True, agent_review=True, agent_followups_left=0,
         )
+        await self._deliver(outcome)
 
     async def _drain_waiting_vw_tasks(
         self,
@@ -10462,7 +10609,8 @@ class ActionAgentSubsystem(EngineComponent):
                 "reason": decision.reason, "task": saved}
 
     async def resume_agent_task(
-        self, session_id: str, task_id: str, answer: str = "", *, now: float = 0.0
+        self, session_id: str, task_id: str, answer: str = "", *, now: float = 0.0,
+        owner_decision: bool = False, ready_only: bool = False,
     ) -> dict[str, Any]:
         """把"等 VW 答"的任务接着跑（**CAS 一次**；重复调用什么都不做）。
 
@@ -10474,48 +10622,101 @@ class ActionAgentSubsystem(EngineComponent):
         if not session_id or not task_id:
             return {"ok": False, "reason": "缺少会话或任务号"}
         row = await self.db.call("get_agent_task", task_id)
-        if not row:
+        if not row or str(row.get("session_id") or "") != session_id:
             return {"ok": False, "reason": "没有这个任务"}
         if agent_ledger.is_terminal(row):
             return {"ok": False, "reason": "任务已经结束了，不再复活"}
-        task = dict(row)
-        answered = agent_ledger.answer_waiting(
-            task, answer=str(answer or ""), now=float(now or self._now())
-        )
-        if answered.get("status") != agent_ledger.TASK_RESUME_READY:
-            return {"ok": False, "reason": "这条任务现在不是在等回答"}
-        await self._agent_save_task(answered)
-        claimed = await self.db.call(
-            "claim_waiting_task",
-            task_id,
-            int(answered.get("revision") or 0),
-            now=float(now or self._now()),
-        )
-        if not claimed:
-            return {"ok": False, "reason": "这条任务已经被处理过了"}
-        fresh = await self.db.call("get_agent_task", task_id) or answered
-        checkpoint = agent_ledger.checkpoint_of(fresh)
-        allowed = self.agent_allowed_tools()
-        if not allowed:
-            return {"ok": True, "task": fresh, "note": "没有可用工具，先停着"}
-        state = await self.load_state(session_id, cold_start=False)
-        outcome = TickOutcome(session_id=session_id)
-        outcome.speech_home = session_id
-        # 接着跑任务这一轮也算新发起了一轮请求（用户 m09264）
-        outcome.round_started_at = self.note_new_request(session_id)
-        done_steps = int(checkpoint.get("done_steps") or 0)
-        note = ""
-        if agent_ledger.is_waiting(fresh):
-            note = "还在等回答"
-        result = await self._agent_task_loop(
-            state,
-            outcome,
-            task=dict(fresh),
-            goal=str(checkpoint.get("goal") or fresh.get("goal") or ""),
-            allowed=allowed,
-            started=float(self._now()),
-        )
-        return {"ok": True, "task": result, "resumed_from_step": done_steps, "note": note}
+        if agent_ledger.checkpoint_of(row).get("wait_kind") == "execution_extension":
+            return {"ok": False, "reason": "续时需要主人按任务号明确批准"}
+        if row.get("status") == agent_ledger.TASK_WAITING_OWNER and not owner_decision:
+            return {"ok": False, "reason": "这个任务需要主人批准"}
+        if ready_only and row.get("status") != agent_ledger.TASK_RESUME_READY:
+            return {"ok": False, "reason": "这条任务尚未满足恢复条件"}
+        stamp = float(now or self._now())
+        expiry = float(row.get("expires_at") or 0)
+        if expiry and expiry <= stamp:
+            return {"ok": False, "reason": "任务等待已过期"}
+        if not self.agent_allowed_tools():
+            return {"ok": False, "reason": "没有可用工具，任务尚未恢复"}
+        busy_key = self.state_key(session_id)
+        if self._agent_task_in_flight.get(busy_key):
+            return {"ok": False, "reason": "这个会话仍有任务在运行或收尾，请稍后再试"}
+        self._agent_task_in_flight[busy_key] = True
+        launched = False
+        try:
+            task = await self.db.call("get_agent_task", task_id)
+            if not task or (task.get("status"), task.get("revision")) != (row.get("status"), row.get("revision")):
+                return {"ok": False, "reason": "这条任务已经被处理过了"}
+            answered = agent_ledger.answer_waiting(task, answer=str(answer or ""), now=stamp)
+            if answered.get("status") != agent_ledger.TASK_RESUME_READY:
+                return {"ok": False, "reason": "这条任务现在不是在等回答"}
+            if answered != task:
+                await self._agent_save_task(answered)
+            claimed = await self.db.call(
+                "claim_waiting_task", task_id, int(answered.get("revision") or 0), now=stamp,
+            )
+            if not claimed:
+                return {"ok": False, "reason": "这条任务已经被处理过了"}
+            fresh = await self.db.call("get_agent_task", task_id)
+            if not fresh or fresh.get("status") != agent_ledger.TASK_RUNNING:
+                return {"ok": False, "reason": "任务已不在可执行状态"}
+            self._launch_background_agent(fresh, busy_key=busy_key)
+            launched = True
+            return {
+                "ok": True, "task": fresh,
+                "resumed_from_step": int(agent_ledger.checkpoint_of(fresh).get("done_steps") or 0),
+                "note": "已恢复，任务在后台继续。",
+            }
+        finally:
+            if not launched:
+                self._agent_task_in_flight.pop(busy_key, None)
+
+    async def _decide_agent_extension(
+        self, task: Mapping[str, Any], *, approve: bool, now: float
+    ) -> dict[str, Any]:
+        task_id = str(task["task_id"])
+        session_id = str(task["session_id"])
+        busy_key = self.state_key(session_id)
+        if self._agent_task_in_flight.get(busy_key):
+            return {"ok": False, "reason": "这个会话仍有任务在运行或收尾，请稍后再试"}
+        self._agent_task_in_flight[busy_key] = True
+        launched = False
+        try:
+            fresh = await self.db.call("get_agent_task", task_id)
+            if not fresh or fresh.get("status") != agent_ledger.TASK_WAITING_OWNER or fresh.get("revision") != task.get("revision"):
+                return {"ok": False, "reason": "这次续时询问已处理"}
+            expiry = float(fresh.get("expires_at") or 0)
+            if expiry and expiry <= max(now, float(self._now())):
+                return {"ok": False, "reason": "续时确认已经过期"}
+            if not approve:
+                updated = agent_ledger.finish_task(
+                    fresh, status=agent_ledger.TASK_CANCELLED,
+                    note="主人没有批准续时，已保留现有产物。", error="extension_declined", now=now,
+                )
+                saved = await self.db.call("save_agent_task", task=updated, now=now)
+                if saved and saved.get("status") == agent_ledger.TASK_CANCELLED:
+                    self._queue_background_terminal_report(saved, updated["note"])
+                    return {"ok": True, "task": saved, "status": saved["status"], "note": updated["note"]}
+                return {"ok": False, "reason": "这次续时询问已处理"}
+            if not self.agent_action_enabled() or not self.agent_allowed_tools():
+                return {"ok": False, "reason": "Agent 已停用或没有可用工具"}
+            updated = agent_ledger.answer_waiting(fresh, answer="做", now=now)
+            await self.db.call("save_agent_task", task=updated, now=now)
+            if not await self.db.call("claim_waiting_task", task_id, int(updated["revision"]), now=now):
+                return {"ok": False, "reason": "这次续时询问已处理"}
+            saved = await self.db.call("get_agent_task", task_id)
+            if not saved:
+                return {"ok": False, "reason": "续时任务无法读取"}
+            cp = agent_ledger.checkpoint_of(saved)
+            cp.pop("wait_kind", None)
+            cp.pop("owner_answer", None)
+            saved = {**saved, "checkpoint_json": json.dumps(cp, ensure_ascii=False)}
+            self._launch_background_agent(saved, busy_key=busy_key)
+            launched = True
+            return {"ok": True, "task": saved, "status": saved["status"], "note": "已批准续时，任务在后台继续。"}
+        finally:
+            if not launched:
+                self._agent_task_in_flight.pop(busy_key, None)
 
     async def owner_pending_tasks(self, *, limit: int = 10) -> list[dict[str, Any]]:
         """还等主人拍板的任务（``/vw pending`` 用；跨会话取，最近的在前）。"""
@@ -10554,9 +10755,11 @@ class ActionAgentSubsystem(EngineComponent):
         if str(task.get("status") or "") != agent_ledger.TASK_WAITING_OWNER:
             return {
                 "ok": False,
-                "reason": f"这个任务现在是「{agent_ledger.STATUS_LABELS.get(str(task.get('status') or ''), task.get('status'))}」，不在等主人",
+                "reason": f"这个任务现在是「{agent_ledger.TASK_STATUS_LABELS.get(str(task.get('status') or ''), task.get('status'))}」，不在等主人",
             }
         stamp = float(now or self._now())
+        if agent_ledger.checkpoint_of(task).get("wait_kind") == "execution_extension":
+            return await self._decide_agent_extension(task, approve=approve, now=stamp)
         text = str(answer or "").strip() or ("做" if approve else "别做")
         try:
             rows = await self.db.call("list_open_questions", task_id=str(task_id), limit=5)
@@ -10572,7 +10775,7 @@ class ActionAgentSubsystem(EngineComponent):
             self._log("debug", f"拍板时消费问题失败（不影响放行）：{exc}")
         session_id = str(task.get("session_id") or "")
         result = await self.resume_agent_task(
-            session_id, str(task_id), answer=text, now=stamp
+            session_id, str(task_id), answer=text, now=stamp, owner_decision=True
         )
         fresh = await self.db.call("get_agent_task", str(task_id)) or task
         status = str(fresh.get("status") or "")
@@ -11296,6 +11499,7 @@ class ActionAgentSubsystem(EngineComponent):
         task_id: str,
         tool: str,
         params: dict[str, Any],
+        task_dir: Path | None = None,
     ) -> ToolResult:
         """生成文件那一档：**只许写在这次任务自己的产物目录里**。
 
@@ -11309,22 +11513,17 @@ class ActionAgentSubsystem(EngineComponent):
         if data is None:
             data = params.get("text", params.get("data"))
         limit = int(self._agent_number("artifact_max_bytes", 5_000_000, int) or 0)
-        if data is None:
-            return self._agent_synthetic_envelope(
-                task_id=task_id,
-                action=agent_ledger.AGENT_TASK_ACTION_ID,
-                status=ToolStatus.FAILED,
-                summary="写不了：你没给内容（params.content 要写文件正文）。",
-                target=str(state.session_id or ""),
+        limit = limit if limit > 0 else agent_files.DEFAULT_MAX_BYTES
+        if params.get("register_existing") is True:
+            result = (
+                await asyncio.to_thread(agent_files.register_workspace_artifact, task_dir, name, max_bytes=limit)
+                if task_dir is not None else {"ok": False, "detail": "任务工作目录不可用"}
             )
-        result = await asyncio.to_thread(
-            agent_files.write_artifact,
-            self.agent_artifact_base(),
-            task_id,
-            name or "",
-            data,
-            max_bytes=limit or agent_files.DEFAULT_MAX_BYTES,
-        )
+        else:
+            result = await asyncio.to_thread(
+                agent_files.write_artifact, self.agent_artifact_base(), task_id, name or "", data,
+                max_bytes=limit, task_dir=task_dir,
+            )
         if not result.get("ok"):
             return self._agent_synthetic_envelope(
                 task_id=task_id,
@@ -11410,8 +11609,8 @@ class ActionAgentSubsystem(EngineComponent):
                 ),
                 target=str(state.session_id or ""),
             )
-        path = Path(str(picked.get("path") or ""))
-        if not path.is_file():
+        path = agent_files.registered_path(picked)
+        if path is None:
             return self._agent_synthetic_envelope(
                 task_id=task_id,
                 action=agent_ledger.AGENT_TASK_ACTION_ID,
@@ -11557,6 +11756,7 @@ class ActionAgentSubsystem(EngineComponent):
         if goal:
             lines.append(f"任务目标：{goal}")
         lines.append(f"结论摘要：{summary}")
+        lines.append("如果用户要求只保存或不发附件，不调用 send_artifact；可用文字汇报保存结果。产物清单没有对应文件时，不宣称已生成或已保存该成品。")
 
         artifacts: list[dict[str, Any]] = []
         if task_id:
@@ -11568,7 +11768,6 @@ class ActionAgentSubsystem(EngineComponent):
                 artifacts = []
         if artifacts:
             lines.append("产物清单：")
-            base_dir = self.agent_artifact_base()
             preview_count = 0
             for item in artifacts:
                 name = str(item.get("name") or "").strip()
@@ -11578,7 +11777,7 @@ class ActionAgentSubsystem(EngineComponent):
                 sent_label = "已发送" if sent_at > 0 else "未发送"
                 lines.append(f"- {name}（artifact_id={aid}，{size} 字节，{sent_label}）")
                 if preview_count < 3 and name:
-                    preview = self._read_artifact_preview(base_dir, task_id, name, max_chars=900)
+                    preview = self._read_artifact_preview(item, max_chars=900)
                     if preview:
                         preview_count += 1
                         lines.append(f"  [{name} 正文预览]\n{preview}")
@@ -11650,17 +11849,11 @@ class ActionAgentSubsystem(EngineComponent):
         if picked is None:
             outcome.notes.append(f"发产物没成：当前会话里找不到这个产物（{wanted or '未指定文件名'}）。")
             return
-        row_tid = str(picked.get("task_id") or "")
         row_name = str(picked.get("name") or "")
-        safe_path = agent_policy.safe_artifact_path(self.agent_artifact_base(), row_tid, row_name)
-        disk_path = Path(str(picked.get("path") or ""))
-        if safe_path is None or not safe_path.is_file():
-            if not disk_path.is_file() or safe_path is None:
-                outcome.notes.append(f"发产物没成：文件不在产物安全目录或已不存在（{row_name}）。")
-                return
-            path = disk_path
-        else:
-            path = safe_path
+        path = agent_files.registered_path(picked)
+        if path is None:
+            outcome.notes.append(f"发产物没成：文件不在登记路径或已不存在（{row_name}）。")
+            return
         sender = getattr(self.messenger, "send_file", None)
         if not callable(sender):
             outcome.notes.append("发产物没成：当前通道不支持发文件。")
@@ -11945,6 +12138,13 @@ class ActionAgentSubsystem(EngineComponent):
         has_task = task is not None
         followups_left = max(0, int(max_rounds) - int(chain_round)) if has_task else 0
         task_id = str((task or {}).get("task_id") or "").strip() if has_task else ""
+        if task_id and task is not None and agent_ledger.is_terminal(task):
+            claim = await self.db.call(
+                "kv_put_if_absent", f"agent-terminal-report:{task_id}",
+                {"status": str(task.get("status") or ""), "session_id": str(task.get("session_id") or "")},
+            )
+            if not claim["created"]:
+                return
         if has_task:
             tool_result = await self._build_agent_review_package(
                 task,

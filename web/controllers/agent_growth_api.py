@@ -1,4 +1,4 @@
-"""Agent 工具账、语义检索/记忆向量预热、Skill 流程、知识卡、说明书、插件草稿与成长备份控制器。"""
+"""Agent 工具账、语义检索/记忆向量预热、Skill 流程、知识卡、插件草稿与成长备份控制器。"""
 
 from __future__ import annotations
 
@@ -18,6 +18,23 @@ from .base import BaseController, _main_override
 
 
 class AgentGrowthController(BaseController):
+    async def api_agent_task_stop(self):
+        body = await request.json(default={})
+        payload = body if isinstance(body, dict) else {}
+        guard = self._guard(payload)
+        if guard is not None:
+            return guard
+        task_id = str(payload.get("task_id") or "").strip()
+        if not task_id:
+            return json_response({"ok": False, "reason": "缺少任务号"})
+        task = await self.db.call("get_agent_task", task_id)
+        if not task or task.get("status") not in {"queued", "running"}:
+            return json_response({"ok": False, "reason": "该任务已不在执行"})
+        session = str(task.get("session_id") or "")
+        if not session or self.engine.agent_task_id(session) != task_id:
+            return json_response({"ok": False, "reason": "该任务已不在执行"})
+        return json_response(self.engine.request_agent_task_control(session, cancel=True))
+
     async def api_agent_runs(self):
         """她调用过哪些工具（Agent 页的只读账）：一行一次 ``tool_receipt``。
 
@@ -570,25 +587,6 @@ class AgentGrowthController(BaseController):
             return [str(item).strip() for item in value if str(item).strip()]
         text = str(value or "")
         return [part.strip() for part in re.split(r"[\n|；;]", text) if part.strip()]
-
-    async def api_manual(self):
-        """读说明书（用户 m9693 D7：写成可编辑文件）。"""
-
-        return json_response(
-            {
-                "ok": True,
-                "text": self.engine.manual_text(),
-                "path": str(self.engine.manual_path()),
-            }
-        )
-
-    async def api_manual_save(self):
-        payload = await request.json(default={}) or {}
-        guard = self._guard(payload)
-        if guard is not None:
-            return guard
-        result = self.engine.save_manual_text(payload.get("text"))
-        return json_response(result, status_code=200 if result.get("ok") else 400)
 
     async def api_skill_files(self):
         """内置流程的文件列表：``[{file, title, steps, text}]``（用户 m12067）。"""

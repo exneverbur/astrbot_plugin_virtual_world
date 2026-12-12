@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 from ..core.ports import LLMReply
@@ -36,8 +37,36 @@ class AstrBotLLM:
         """Provider 不认这些参数时，退回只传温度，别让主回复跟着挂掉。"""
         self.streaming = bool(streaming)
         """主模型是否走流式。只有说话用的主模型会打开；打杂模型始终非流式。"""
-        self._stream_rejected = False
-        """Provider 不支持流式（或缺 ``text_chat_stream``）时，本进程内不再尝试。"""
+
+    async def _record_stream_fallback(self, session_id: str, provider_id: str, reason: str) -> None:
+        if not self.streaming:
+            return  # A concurrent request already changed the switch and owns the audit entry.
+        self.streaming = False
+        self.plugin.llm_streaming = False
+        config = self.plugin.config
+        config["llm_streaming"] = False
+        persisted = False
+        try:
+            save_async = getattr(config, "save_config_async", None)
+            if callable(save_async):
+                persisted = await save_async() is not False
+            else:
+                await asyncio.to_thread(config.save_config)
+                persisted = True
+        except Exception as exc:
+            self.plugin.logger.warning(f"流式配置写盘失败（{type(exc).__name__}）")
+        note = "流式请求失败，已回退非流式；" + (
+            "插件的流式开关已设为否" if persisted else "仅在运行中停用，配置未确认写盘"
+        )
+        self.plugin.logger.warning(f"{note}（{provider_id}：{reason}）")
+        try:
+            await self.plugin.db.call(
+                "add_event", session_id=session_id, event_type="config",
+                detail={"action": "llm_streaming_fallback", "provider": provider_id,
+                        "reason": reason, "persisted": persisted, "note": note},
+            )
+        except Exception as exc:
+            self.plugin.logger.warning(f"流式回退未能写入 Solis 日志（{type(exc).__name__}）")
 
     async def _generate_streaming(
         self,
@@ -129,7 +158,7 @@ class AstrBotLLM:
         token = self.plugin.set_self_initiated()
         try:
             response = None
-            if self.streaming and not self._stream_rejected:
+            if self.streaming:
                 self.plugin.logger.info(
                     f"[virtual_world] STREAM-MODE on provider={provider_id} role={self.role}"
                 )
@@ -143,12 +172,12 @@ class AstrBotLLM:
                         kwargs=kwargs,
                     )
                 except Exception as exc:
-                    # 只降级、不重试：流式失败多半是 Provider/网关不支持，记一次就够了
-                    self._stream_rejected = True
-                    self.plugin.logger.debug(
-                        f"[virtual_world] 流式调用失败（{exc}），本进程改用非流式"
-                    )
-                    response = None
+                    # Upstream exception bodies may contain secrets or model inputs.
+                    reason = type(exc).__name__
+                else:
+                    reason = "没有可用的流式回答（接口不可用或返回空内容）"
+                if response is None:
+                    await self._record_stream_fallback(session_id, provider_id, reason)
             if response is None:
                 response = await context.llm_generate(
                     chat_provider_id=provider_id,

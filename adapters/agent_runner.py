@@ -97,8 +97,18 @@ def _build_internal_bridge_tool(name: str, spec: Mapping[str, Any], handler: Any
     return tool
 
 
-def _collect_host_tools(manager: Any, allowed: Mapping[str, str], skip: set[str]) -> list[Any]:
-    """从 AstrBot FunctionToolManager 挑出在允许清单里的宿主 / 插件 / MCP 工具。"""
+_HOST_COMPUTER_TOOL_NAMES = (
+    agent_policy.CODE_TOOL_NAMES
+    | agent_policy.ARTIFACT_TOOL_NAMES
+    | (agent_policy.SEND_TOOL_NAMES - {"send_message_to_user"})
+    | {"astrbot_file_read_tool", "astrbot_grep_tool", "astrbot_get_execution_history"}
+)
+
+
+def _collect_host_tools(
+    manager: Any, allowed: Mapping[str, str], skip: set[str], *, computer_enabled: bool
+) -> list[Any]:
+    """从 AstrBot FunctionToolManager 挑出当前允许且可用的宿主 / 插件 / MCP 工具。"""
 
     if manager is None:
         return []
@@ -114,6 +124,11 @@ def _collect_host_tools(manager: Any, allowed: Mapping[str, str], skip: set[str]
     for tool in candidates:
         tname = str(getattr(tool, "name", "") or "").strip()
         if not tname or tname in seen or tname not in allowed:
+            continue
+        if not computer_enabled and (
+            tname in _HOST_COMPUTER_TOOL_NAMES
+            or type(tool).__module__.startswith("astrbot.core.tools.computer_tools.")
+        ):
             continue
         if not bool(getattr(tool, "active", True)):
             continue
@@ -160,6 +175,19 @@ class AstrBotAgentRunner:
         self.plugin = plugin
         self._active_runners: dict[str, Any] = {}
 
+    async def workspace_for_session(self, session_id: str):
+        """Use the same host workspace as the local computer tools."""
+        from astrbot.core.tools.computer_tools.util import workspace_root
+        from astrbot.core.workspace import resolve_workspace_root_for_umo
+
+        db = getattr(self.plugin.context, "_db", None)
+        if db is not None:
+            try:
+                return await resolve_workspace_root_for_umo(session_id, db)
+            except Exception:
+                pass
+        return workspace_root(session_id)
+
     def request_stop(self, task_id: str) -> bool:
         runner = self._active_runners.get(str(task_id or ""))
         if runner is None or not hasattr(runner, "request_stop"):
@@ -199,6 +227,9 @@ class AstrBotAgentRunner:
         max_steps: int,
         call_timeout: float,
         total_seconds: float,
+        on_step: Any = None,
+        on_progress: Any = None,
+        cancel_requested: Any = None,
     ) -> AgentRunResult:
         context = getattr(self.plugin, "context", None)
         if context is None or not hasattr(context, "provider_manager"):
@@ -242,24 +273,35 @@ class AstrBotAgentRunner:
             tool_set.add_tool(_build_internal_bridge_tool(tname, spec, handler))
             registered.add(tname)
 
-        # 2) 再接入 AstrBot 宿主 / 沙盒电脑 / MCP / 插件工具（让沙盒写代码与 vw_write_artifact 各司其职）
+        # 缓存的 builtin 工具不代表当前会话启用了宿主电脑。读任务目标的设置，
+        # 不借用兜底事件所在会话的设置；配置不可用时也不注入电脑工具。
+        computer_enabled = False
+        with contextlib.suppress(Exception):
+            target = session_id or event.unified_msg_origin
+            settings = context.get_config(umo=target).get("provider_settings", {})
+            computer_enabled = settings.get("computer_use_runtime") in ("local", "sandbox")
+
+        # 2) 再接入 AstrBot 宿主 / 沙盒电脑 / MCP / 插件工具。
         manager = None
         try:
             manager = context.get_llm_tool_manager()
         except Exception:
             manager = None
-        for host_tool in _collect_host_tools(manager, allowed_tools, registered):
+        for host_tool in _collect_host_tools(
+            manager, allowed_tools, registered, computer_enabled=computer_enabled
+        ):
             tool_set.add_tool(host_tool)
             registered.add(str(getattr(host_tool, "name", "") or ""))
 
-        # 3) 若宿主未提供沙盒写文件/发文件工具，再用内置产物台账处理器兜底别名
-        for alias in fallback_host_aliases:
-            if alias in registered or alias not in allowed_tools or alias not in handlers_dict:
-                continue
-            spec = _ARTIFACT_TOOL_SCHEMAS.get(alias)
-            if spec:
-                tool_set.add_tool(_build_internal_bridge_tool(alias, spec, handlers_dict[alias]))
-                registered.add(alias)
+        # 3) 只有开启宿主电脑时才保留历史兼容别名；关闭后产物走原生 vw_* 名称。
+        if computer_enabled:
+            for alias in fallback_host_aliases:
+                if alias in registered or alias not in allowed_tools or alias not in handlers_dict:
+                    continue
+                spec = _ARTIFACT_TOOL_SCHEMAS.get(alias)
+                if spec:
+                    tool_set.add_tool(_build_internal_bridge_tool(alias, spec, handlers_dict[alias]))
+                    registered.add(alias)
 
         if tool_set.empty():
             return AgentRunResult(
@@ -306,32 +348,62 @@ class AstrBotAgentRunner:
                 ):
                     request.system_prompt += f"\n{LOCAL_NETWORK_POLICY_NOTICE}\n"
 
-        starts: dict[str, deque[float]] = defaultdict(deque)
+        starts: dict[str, deque[tuple[int, float]]] = defaultdict(deque)
         steps: list[AgentStepRecord] = []
+        sequence = 0
+
+        async def begin(kind: str, name: str) -> tuple[int, float]:
+            nonlocal sequence
+            sequence += 1
+            key, stamp = sequence, time.time()
+            if on_progress is not None:
+                await on_progress(key, kind, name, stamp)
+            return key, stamp
 
         class _VWRecordingHooks(BaseAgentRunHooks):
             async def on_tool_start(self, rc: Any, tool: Any, tool_args: dict | None) -> None:
-                starts[str(getattr(tool, "name", "") or "")].append(time.time())
+                name = str(getattr(tool, "name", "") or "")
+                starts[name].append(await begin("tool", name))
 
             async def on_tool_end(
                 self, rc: Any, tool: Any, tool_args: dict | None, tool_result: Any
             ) -> None:
                 tname = str(getattr(tool, "name", "") or "")
                 q = starts.get(tname)
-                started_at = q.popleft() if q else time.time()
+                key, started_at = q.popleft() if q else (0, time.time())
                 ok_flag, text = _extract_call_result_text(tool_result)
-                steps.append(
-                    AgentStepRecord(
-                        tool=tname,
-                        params=dict(tool_args or {}),
-                        ok=ok_flag,
-                        summary=text[:200],
-                        started_at=started_at,
-                        finished_at=time.time(),
-                    )
+                record = AgentStepRecord(
+                    tool=tname,
+                    params=dict(tool_args or {}),
+                    ok=ok_flag,
+                    summary=text[:200],
+                    started_at=started_at,
+                    finished_at=time.time(),
+                    progress_key=key,
                 )
+                steps.append(record)
+                if on_step is not None:
+                    await on_step(record)
 
-        agent_runner = ToolLoopAgentRunner()
+        class _VWProgressRunner(ToolLoopAgentRunner):
+            async def _iter_llm_responses_with_fallback(self):
+                # Record the logical request once, including any host-side retries.
+                key, stamp = await begin("model", "模型请求")
+                async with contextlib.aclosing(super()._iter_llm_responses_with_fallback()) as responses:
+                    async for response in responses:
+                        if not response.is_chunk:
+                            ok = response.role != "err"
+                            record = AgentStepRecord(
+                                tool="模型请求", kind="model", progress_key=key,
+                                ok=ok, summary="模型已返回" if ok else "模型请求失败",
+                                started_at=stamp, finished_at=time.time(),
+                            )
+                            steps.append(record)
+                            if on_step is not None:
+                                await on_step(record)
+                        yield response
+
+        agent_runner = _VWProgressRunner() if on_progress is not None else ToolLoopAgentRunner()
         tool_executor = FunctionToolExecutor()
         extra_kw: dict[str, Any] = {}
         with contextlib.suppress(Exception):
@@ -350,6 +422,9 @@ class AstrBotAgentRunner:
             streaming=False,
             **extra_kw,
         )
+        # Provider resolution and reset await before request_stop can find this runner.
+        if cancel_requested is not None and cancel_requested():
+            return AgentRunResult(ok=False, cancelled=True)
         self._active_runners[str(task_id)] = agent_runner
         set_self = getattr(self.plugin, "set_self_initiated", None)
         token = set_self() if callable(set_self) else None

@@ -675,9 +675,6 @@ function bindButtons() {
   if ($("reset-defaults-open")) {
     $("reset-defaults-open").addEventListener("click", () => openResetDefaults());
   }
-  if ($("manual-open")) {
-    $("manual-open").addEventListener("click", () => openManualEditor());
-  }
   if ($("settings-search")) {
     $("settings-search").addEventListener("input", (event) =>
       searchSettings(event.target.value),

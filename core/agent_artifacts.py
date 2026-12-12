@@ -14,9 +14,68 @@ from __future__ import annotations
 import mimetypes
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
+from zipfile import BadZipFile, ZipFile
 
 from .agent_tools import artifact_root, safe_artifact_path
+
+
+INTERMEDIATE_DIR = "intermediate"
+
+
+def prepare_workspace(root: Path, task_id: str) -> Path:
+    """Create a direct task directory without following pre-existing redirects."""
+    if not task_id or not all(c.isascii() and (c.isalnum() or c in "_-") for c in task_id):
+        raise ValueError("无效的任务编号")
+    root = root.resolve()
+    task_dir = root / task_id
+    intermediate = task_dir / INTERMEDIATE_DIR
+    if task_dir.resolve() != task_dir or intermediate.resolve() != intermediate:
+        raise ValueError("任务工作目录不能是重定向路径")
+    intermediate.mkdir(parents=True, exist_ok=True)
+    return task_dir
+
+
+def registered_path(row: Mapping[str, Any]) -> Path | None:
+    """Only consume the exact task-root path recorded by the writer."""
+    path = Path(str(row.get("path") or ""))
+    if not path.is_absolute() or path.parent.name != row.get("task_id") or path.name != row.get("name"):
+        return None
+    try:
+        return path if path.resolve() == path and path.is_file() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def register_workspace_artifact(task_dir: Path, name: Any, *, max_bytes: int) -> dict[str, Any]:
+    """Inspect an existing task-root file before admitting it to the ledger."""
+    target = safe_artifact_path(None, None, name, task_dir=task_dir)
+    if target is None:
+        return {"ok": False, "detail": "仅接受任务目录根部的纯文件名"}
+    try:
+        if target.resolve() != target or not target.is_file():
+            return {"ok": False, "detail": "任务目录根部没有这个成品文件"}
+        with target.open("rb") as stream:
+            blob = stream.read(max_bytes + 1)
+        if not blob or len(blob) > max_bytes:
+            return {"ok": False, "detail": "成品为空或超过大小上限"}
+        suffix = target.suffix.lower()
+        if suffix == ".pdf" and (not blob.startswith(b"%PDF-") or not blob.rstrip().endswith(b"%%EOF")):
+            return {"ok": False, "detail": "PDF 文件结构无效"}
+        if suffix in (".docx", ".xlsx", ".pptx"):
+            from io import BytesIO
+            from xml.etree import ElementTree
+
+            part = {".docx": "word/document.xml", ".xlsx": "xl/workbook.xml", ".pptx": "ppt/presentation.xml"}[suffix]
+            with ZipFile(BytesIO(blob)) as archive:
+                for member in ("[Content_Types].xml", part):
+                    if archive.getinfo(member).file_size > max_bytes:
+                        return {"ok": False, "detail": "Office 文档内容超过检查上限"}
+                    ElementTree.fromstring(archive.read(member))
+    except (OSError, RuntimeError, ValueError, BadZipFile, KeyError, SyntaxError) as exc:
+        return {"ok": False, "detail": f"成品不可读：{exc}"}
+    return {"ok": True, "name": target.name, "path": str(target),
+            "mime": guess_mime(target.name), "size_bytes": len(blob)}
 
 # 单个产物的默认上限（真正生效的上限由配置给，这里只是兜底）
 DEFAULT_MAX_BYTES = 5 * 1024 * 1024
@@ -44,6 +103,7 @@ def write_artifact(
     data: Any,
     *,
     max_bytes: int = DEFAULT_MAX_BYTES,
+    task_dir: Path | None = None,
 ) -> dict[str, Any]:
     """把字节写进这次任务的目录，返回台账那一行要的字段（失败给 ``ok=False``）。
 
@@ -51,9 +111,11 @@ def write_artifact(
     路径不安全、超过上限、磁盘写不动都如实回原因，绝不半途留下一个坏文件。
     """
 
-    target = safe_artifact_path(base, task_id, name)
-    if target is None:
+    target = safe_artifact_path(base, task_id, name, task_dir=task_dir)
+    if target is None or (task_dir is not None and target.resolve() != target):
         return {"ok": False, "reason": "bad_name", "detail": f"这个文件名不能用：{name}"}
+    if isinstance(data, str) and target.suffix.lower() in (".docx", ".xlsx", ".pptx", ".pdf"):
+        return {"ok": False, "reason": "bad_data", "detail": "不能用纯文本冒充文档，请生成并登记实际文件"}
     if isinstance(data, str):
         blob = data.encode("utf-8")
     elif isinstance(data, (bytes, bytearray)):

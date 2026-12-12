@@ -319,17 +319,41 @@ def claim_waiting_task(
     return bool(cursor.rowcount)
 
 
-def list_waiting_tasks(
-    conn: sqlite3.Connection, *, session_id: str = "", limit: int = 20
-) -> list[dict[str, Any]]:
-    """等着的任务（等 VW / 可恢复 / 暂缓），最近更新的在前。"""
+def expire_agent_waiting_task(
+    conn: sqlite3.Connection, task_id: str, *, status: str, revision: int, now: float,
+) -> dict[str, Any] | None:
+    """Expire the observed waiting revision without touching a resumed task."""
+    cursor = conn.execute(
+        "UPDATE agent_tasks SET status = ?, error = ?,"
+        " note = CASE WHEN note = '' THEN ? ELSE note END,"
+        " finished_at = ?, updated_at = ?, expires_at = 0, revision = revision + 1"
+        " WHERE task_id = ? AND status = ? AND revision = ?"
+        " AND status IN ('waiting_vw', 'waiting_owner', 'waiting_user', 'resume_ready', 'deferred')"
+        " AND expires_at > 0 AND expires_at <= ?",
+        (agent_tasks.TASK_FAILED, agent_tasks.REASON_WAIT_EXPIRED,
+         "等太久了，这件事先算了。", now, now, task_id, status, revision, now),
+    )
+    conn.commit()
+    return get_agent_task(conn, task_id) if cursor.rowcount else None
 
-    sql = "SELECT * FROM agent_tasks WHERE status IN ('waiting_vw', 'resume_ready', 'deferred')"
+
+def list_waiting_tasks(
+    conn: sqlite3.Connection, *, session_id: str = "", limit: int = 20,
+    expires_by: float | None = None,
+) -> list[dict[str, Any]]:
+    """列出等待任务；过期扫描仅取已到期的行，优先处理最早到期的。"""
+
+    sql = "SELECT * FROM agent_tasks WHERE status IN ('waiting_vw', 'waiting_owner', 'waiting_user', 'resume_ready', 'deferred')"
     args = []
     if _config_index_text(session_id):
         sql += " AND session_id = ?"
         args.append(_config_index_text(session_id))
-    sql += " ORDER BY updated_at DESC LIMIT ?"
+    if expires_by is not None:
+        sql += " AND expires_at > 0 AND expires_at <= ? ORDER BY expires_at ASC, task_id"
+        args.append(expires_by)
+    else:
+        sql += " ORDER BY updated_at DESC"
+    sql += " LIMIT ?"
     args.append(max(1, int(limit)))
     try:
         rows = conn.execute(sql, args).fetchall()
@@ -2117,6 +2141,11 @@ class AgentKnowledgeRepository(RepoComponent):
         with self._lock:
             self._ensure_open()
             return clear_config_index(self._conn, **kwargs)
+
+    def expire_agent_waiting_task(self, task_id: str, **kwargs: Any) -> dict[str, Any] | None:
+        with self._lock:
+            self._ensure_open()
+            return expire_agent_waiting_task(self._conn, task_id, **kwargs)
 
     def save_agent_task(self, task: Mapping[str, Any], *, now: Any = 0.0) -> dict[str, Any] | None:
         """见模块级 :func:`save_agent_task`（终态在库里也不许被改口）。"""

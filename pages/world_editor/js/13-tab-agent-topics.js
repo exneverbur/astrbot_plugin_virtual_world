@@ -409,7 +409,82 @@ function agentTaskStatusBadge(task) {
 /**
  * 「任务与产物」页签：结构化任务行 + 文件产物卡 + 顶部轻量刷新。
  */
-function agentWorkCards(agent) {
+function renderAgentWork(agent) {
+  const work = $("agent-work");
+  if (!work) return;
+  const session = $("status-session")?.value || "";
+  if (work.dataset.agentSession !== session) {
+    work.replaceChildren();
+    work.dataset.agentSession = session;
+  }
+  const expanded = new Set(Array.from(
+    work.querySelectorAll("details[data-agent-task-id][open]"),
+    (detail) => detail.dataset.agentTaskId,
+  ));
+  agentWorkCards(agent, expanded).forEach((card, index) => {
+    let current = work.children[index];
+    if (!current) {
+      current = card.cloneNode(false);
+      work.appendChild(current);
+    }
+    syncAgentWorkChildren(current, card, (child) => child.className);
+  });
+}
+
+// Keep mounted nodes for unchanged data: replacing them restarts CSS animations,
+// and discards browser state (selection, keyboard focus and open details).
+const agentWorkMarkup = new WeakMap();
+function syncAgentWorkChildren(current, next, keyFor) {
+  const previous = new Map(Array.from(current.children, (child) => [keyFor(child), child]));
+  let cursor = current.firstElementChild;
+  for (const fresh of Array.from(next.children)) {
+    const key = keyFor(fresh);
+    const old = previous.get(key);
+    previous.delete(key);
+    const markup = fresh.outerHTML;
+    let node = fresh;
+    if (old && fresh.classList.contains("agent-item-list")) {
+      syncAgentWorkChildren(old, fresh, (row) => row.dataset.agentWorkId);
+      node = old;
+    } else if (old && (agentWorkMarkup.get(old) === markup || old.isEqualNode(fresh))) {
+      node = old;
+    }
+    agentWorkMarkup.set(node, markup);
+    if (node !== cursor) current.insertBefore(node, cursor);
+    cursor = node.nextElementSibling;
+    if (old && old !== node) {
+      if (cursor === old) cursor = old.nextElementSibling;
+      old.remove();
+    }
+  }
+  previous.forEach((child) => child.remove());
+}
+
+let agentWorkRefreshTimer;
+let agentWorkRefreshGeneration = 0;
+function scheduleAgentWorkRefresh() {
+  clearTimeout(agentWorkRefreshTimer);
+  const generation = ++agentWorkRefreshGeneration;
+  const sessionId = $("status-session")?.value;
+  const isCurrent = () => generation === agentWorkRefreshGeneration
+    && ui.agent.pane === "work"
+    && $("tab-agent")?.classList.contains("active")
+    && $("status-session")?.value === sessionId;
+  if (!sessionId || !isCurrent()) return;
+  agentWorkRefreshTimer = setTimeout(async () => {
+    if (!isCurrent()) return;
+    try {
+      const data = await apiGet("state", { session: sessionId });
+      if (isCurrent()) renderAgentWork(data.agent);
+    } catch (error) {
+      // Keep the last snapshot on transient errors; manual refresh reports the error.
+    } finally {
+      if (isCurrent()) scheduleAgentWorkRefresh();
+    }
+  }, 4000);
+}
+
+function agentWorkCards(agent, expandedTasks = new Set()) {
   const info = agent && typeof agent === "object" ? agent : {};
   const obj = (value) => (value && typeof value === "object" ? value : {});
   const cards = [];
@@ -451,12 +526,16 @@ function agentWorkCards(agent) {
     taskCard.appendChild(el("div", "ui-empty-note", "还没有执行过后台任务。"));
   } else {
     const list = el("div", "agent-item-list");
-    taskItems.forEach((raw) => {
+    taskItems.forEach((raw, index) => {
       const item = obj(raw);
       const row = el("div", "agent-item-row");
+      row.dataset.agentWorkId = item.id ? `task:${item.id}` : `index:${index}`;
       const main = el("div", "agent-item-main");
       const titleRow = el("div", "agent-item-title-row");
-      const [badgeText, badgeTone] = agentTaskStatusBadge(item);
+      const active = ["queued", "running"].includes(item.status);
+      const stopping = active && item.id && item.id === info.active_task_id
+        && obj(info.control).cancel === true;
+      const [badgeText, badgeTone] = stopping ? ["正在终止", "warn"] : agentTaskStatusBadge(item);
       titleRow.appendChild(el("span", `agent-status-pill ${badgeTone}`, badgeText));
       titleRow.appendChild(
         el("span", "agent-item-title", String(item.goal || "").trim() || String(item.id || "未命名任务")),
@@ -464,6 +543,23 @@ function agentWorkCards(agent) {
       main.appendChild(titleRow);
       const errText = String(item.error || item.note || "").trim();
       if (errText) main.appendChild(el("div", "agent-item-sub", errText));
+      if (item.id) main.appendChild(el("div", "agent-item-sub", `任务号：${item.id}`));
+      const stepLog = Array.isArray(item.step_log) ? item.step_log : [];
+      if (stepLog.length) {
+        const detail = el("details", "agent-item-sub");
+        detail.dataset.agentTaskId = item.id;
+        detail.open = expandedTasks.has(item.id);
+        detail.appendChild(el("summary", "", `最近 ${stepLog.length} 条执行记录`));
+        stepLog.forEach((step) => {
+          const elapsed = step.status === "running" && step.started_at
+            ? Date.now() - Number(step.started_at) * 1000 : Number(step.duration_ms || 0);
+          const status = { running: "执行中", ok: "成功", failed: "失败", interrupted: "已中断" }[step.status] || step.status;
+          const label = [step.tool, status, elapsed > 0 ? agentDurationText(elapsed) : "", step.summary]
+            .filter(Boolean).join(" · ");
+          detail.appendChild(el("div", "", label));
+        });
+        main.appendChild(detail);
+      }
       row.appendChild(main);
 
       const meta = el("div", "agent-item-meta");
@@ -471,6 +567,24 @@ function agentWorkCards(agent) {
       if (steps > 0) meta.appendChild(el("span", "", `${Number(item.ok_steps || 0)}/${steps} 步`));
       const ms = Number(item.duration_ms || 0);
       if (ms > 0) meta.appendChild(el("span", "", agentDurationText(ms)));
+      if (item.id && active) {
+        const stop = el("button", "ghost small", stopping ? "正在终止" : "停止");
+        stop.type = "button";
+        stop.disabled = stopping;
+        stop.addEventListener("click", async () => {
+          stop.disabled = true;
+          try {
+            const result = await apiPost("agent/tasks/stop", { task_id: item.id });
+            if (result && result.ok === false) throw new Error(result.reason || "停止请求失败");
+            stop.textContent = "已请求停止";
+          } catch (error) {
+            stop.disabled = false;
+            stop.textContent = "重试停止";
+            main.appendChild(el("div", "agent-item-sub", String(error.message || error)));
+          }
+        });
+        meta.appendChild(stop);
+      }
       row.appendChild(meta);
       list.appendChild(row);
     });
@@ -485,7 +599,7 @@ function agentWorkCards(agent) {
   const artHead = el("div", "agent-card-head-row");
   artHead.appendChild(el("h2", "", `任务产物（${artItems.length}）`));
   artCard.appendChild(artHead);
-  artCard.appendChild(el("p", "ui-tool-section-sub", "任务完成后写入的报告、文档或文件记录。"));
+  artCard.appendChild(el("p", "ui-tool-section-sub", "已登记到产物台账的报告、文档或文件。"));
 
   const artNote = String(artSec.note || "").trim();
   if (!artSec || artSec.supported !== true) {
@@ -493,12 +607,13 @@ function agentWorkCards(agent) {
   } else if (artNote) {
     artCard.appendChild(el("div", "ui-empty-note", `读取失败：${artNote}`));
   } else if (!artItems.length) {
-    artCard.appendChild(el("div", "ui-empty-note", "还没有生成过任务产物。"));
+    artCard.appendChild(el("div", "ui-empty-note", "暂无已登记的任务产物。"));
   } else {
     const list = el("div", "agent-item-list");
-    artItems.forEach((raw) => {
+    artItems.forEach((raw, index) => {
       const item = obj(raw);
       const row = el("div", "agent-item-row");
+      row.dataset.agentWorkId = item.id ? `artifact:${item.id}` : `index:${index}`;
       const main = el("div", "agent-item-main");
       const titleRow = el("div", "agent-item-title-row");
       titleRow.appendChild(uiToolSvgIcon("file_text"));
@@ -509,6 +624,8 @@ function agentWorkCards(agent) {
       if (String(item.mime || "").trim()) subParts.push(String(item.mime).trim());
       if (Number(item.size_bytes || 0) > 0) subParts.push(formatBytes(Number(item.size_bytes)));
       if (subParts.length) main.appendChild(el("div", "agent-item-sub", subParts.join(" · ")));
+      const path = String(item.path || "").trim();
+      main.appendChild(el("div", "agent-item-sub", path ? `文件路径：${path}` : "未记录文件路径"));
       row.appendChild(main);
 
       const sent = item.sent === true;
@@ -957,6 +1074,7 @@ function showAgentPane(name, reload = false) {
   const keys = ["tools", "external", "overview", "work", "learning", "drafts", "runs"];
   const key = keys.includes(name) ? name : "tools";
   ui.agent.pane = key;
+  scheduleAgentWorkRefresh();
   const seg = $("agent-seg");
   // 冒烟测试里的 DOM 桩只有最小实现，没有 querySelectorAll；页面本身有，别让少一个节点就崩。
   if (seg && typeof seg.querySelectorAll === "function") {
@@ -1159,7 +1277,7 @@ function agentSwitchesCard(agentInfo) {
       el(
         "p",
         "ui-tool-section-sub",
-        "来自 AstrBot 宿主的命令行与沙盒工具，不影响 AstrBot 本体聊天时的权限。",
+        "命令、代码及宿主工作区文件工具还需要在 AstrBot 为当前会话启用电脑运行时（本地或沙盒）。运行时关闭时，这些工具不会加入任务；Solis 的「任务产物写入」与「产物文件发送」仍按各自开关工作。",
       ),
     );
     if (hostItems.length) {
@@ -1469,11 +1587,7 @@ function renderAgentPage(agent) {
     box.innerHTML = "";
     agentFactCards(info).forEach((card) => box.appendChild(card));
   }
-  const work = $("agent-work");
-  if (work) {
-    work.innerHTML = "";
-    agentWorkCards(info).forEach((card) => work.appendChild(card));
-  }
+  renderAgentWork(info);
   showAgentPane(ui.agent.pane || "tools");
 }
 

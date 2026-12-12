@@ -1468,6 +1468,9 @@ class Database:
     def cleanup_meme_usage(self, **kwargs: Any) -> int:
         return self.repos.meme.cleanup_meme_usage(**kwargs)
 
+    def expire_agent_waiting_task(self, task_id: str, **kwargs: Any) -> dict[str, Any] | None:
+        return self.repos.agent_knowledge.expire_agent_waiting_task(task_id, **kwargs)
+
     def save_agent_task(self, task: Mapping[str, Any], *, now: Any=0.0) -> dict[str, Any] | None:
         return self.repos.agent_knowledge.save_agent_task(task, now=now)
 

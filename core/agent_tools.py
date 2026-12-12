@@ -337,14 +337,15 @@ INTERNAL_TOOL_SPECS: dict[str, dict[str, Any]] = {
         },
     },
     ARTIFACT_WRITE_TOOL: {
-        "description": "把最终要交给用户阅读或发送的 Markdown/文本成品写进当前任务产物目录并登记台账（与沙盒开发写代码文件独立分开）。",
+        "description": "写入并登记文本成品，或者登记任务目录根部已经生成的成品（例如 Word/PDF）。不要登记中间文件。",
         "parameters": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "纯文件名（不含斜杠），如 report.md"},
-                "content": {"type": "string", "description": "完整文档正文内容"},
+                "name": {"type": "string", "description": "纯文件名，不含目录或斜杠"},
+                "content": {"type": "string", "description": "写文本时必填：完整正文"},
+                "register_existing": {"type": "boolean", "description": "登记已有成品时设为 true，不传 content"},
             },
-            "required": ["name", "content"],
+            "required": ["name"],
         },
     },
     ARTIFACT_SEND_TOOL: {
@@ -927,7 +928,7 @@ def _safe_segment(value: Any) -> str:
     return safe[:64] or "unknown"
 
 
-def safe_artifact_path(base: Any, task_id: Any, name: Any) -> Path | None:
+def safe_artifact_path(base: Any, task_id: Any, name: Any, *, task_dir: Path | None = None) -> Path | None:
     """她自己生成的产物**允许写到哪**：越界、绝对路径、空名一律 ``None``。
 
     规则（照媒体资产那套"路径必须落在根里"的纪律，**从严**）：
@@ -952,7 +953,9 @@ def safe_artifact_path(base: Any, task_id: Any, name: Any) -> Path | None:
     if len(cleaned) > 120:
         stem, _, suffix = cleaned.rpartition(".")
         cleaned = (stem[: max(1, 120 - len(suffix) - 1)] + "." + suffix) if suffix else cleaned[:120]
-    root = artifact_root(base, task_id)
+    root = task_dir if task_dir is not None else artifact_root(base, task_id)
+    if task_dir is not None and cleaned != raw:
+        return None  # 工作区成品必须留在模型报告的确切文件名下。
     target = root / cleaned
     if not within(root, target):
         return None
