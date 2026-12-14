@@ -30,7 +30,6 @@ from ..agent_tasks import (
     AGENT_TASK_ACTION_ID,
     REFLECT_SKILLS_ACTION_ID,
     SAVE_NOTE_ACTION_ID,
-    SAVE_SKILL_ACTION_ID,
     SEND_ARTIFACT_ACTION_ID,
 )
 from ..meme_store import (
@@ -360,11 +359,6 @@ class IdentitySceneLayer(PromptLayerComponent):
             ):
                 extra_lines.append(self._save_note_line())
                 added_ids.append(SAVE_NOTE_ACTION_ID)
-            if SAVE_SKILL_ACTION_ID not in hidden and (
-                AGENT_TASK_ACTION_ID in allowed_agent or SAVE_SKILL_ACTION_ID in allowed_agent
-            ):
-                extra_lines.append(self._save_skill_line())
-                added_ids.append(SAVE_SKILL_ACTION_ID)
             file_send_on = bool(getattr(getattr(self.world, "agent", None), "file_send_enabled", False))
             if file_send_on and SEND_ARTIFACT_ACTION_ID not in hidden and (
                 AGENT_TASK_ACTION_ID in allowed_agent or SEND_ARTIFACT_ACTION_ID in allowed_agent
@@ -679,9 +673,8 @@ class IdentitySceneLayer(PromptLayerComponent):
             caps = str(cap_fn() or "").strip()
         cap_note = f"【当前实际可用能力：{caps}】" if caps else ""
         return (
-            f"- {AGENT_TASK_ACTION_ID}：这件事**你自己动手做**（查资料、跑一小段代码、"
-            "写出一份文件、把它发出来都行），不是只写一句话就算完。"
-            "新任务用 params.goal 写清要查什么、交付什么、发给谁；基于旧成果另开任务再带 params.parent_task_id。"
+            f"- {AGENT_TASK_ACTION_ID}：你可以委托后台查资料、编程或制作文件。是否接下由你决定。"
+            "用 params.goal 简明写清目标、必要资料、交付物和限制，不转交私人背景。系统补齐工具与工作区规则，结果交给你审阅。基于旧成果另开任务再带 params.parent_task_id。"
             "继续列表中可恢复（resume_ready）的原任务，只带 params.resume_task_id；主人审批不能代填。"
             "本轮用符合人设的 say 确认接下，不要声称已经做完；执行和结果回报由后台另行处理。"
             "一次只开一件，做完再开下一件。"
@@ -691,11 +684,7 @@ class IdentitySceneLayer(PromptLayerComponent):
             # 能力行里，不留在事后回执里。
             "**给人带话不算这一项**：要跟谁说、在哪儿说，用 say 的 send_to"
             "（它认得通讯录、共同群与「主人」）；做不到就直说做不到，别拿 Agent 当信使。"
-            "**人设与能力解耦**：人设决定你怎么说话、怎么反应，但不限制你调用 agent_task。"
-            "就算你的人设不懂电脑、不会写代码或属于古风/奇幻背景，只要对方要办的事在"
-            "【当前实际可用能力】内，也不要以「我不会/不懂技术」为由直接推掉——"
-            "在 actions 里正常派发 agent_task 交给后台去办，嘴上用完全符合你人设的自然说法承接即可"
-            "（不要提「后台 Agent」「工具接口」等出戏词）。"
+            "你不必亲自懂技术才能委托；按自己的想法、关系和日程决定，和对方自然交流。"
             f"{self._plugin_forge_hint()}"
             '（{"type":"agent_task","params":{"goal":"把上周群里聊到的那家店查清楚，'
             '写成一份短笔记"}}）'
@@ -716,18 +705,12 @@ class IdentitySceneLayer(PromptLayerComponent):
             f'（{{"type":"{SAVE_NOTE_ACTION_ID}","params":{{"content":"记下来的关键结论..."}}}}）'
         )
 
-    def _save_skill_line(self) -> str:
-        return (
-            f"- {SAVE_SKILL_ACTION_ID}：把亲手跑通的一类做法沉淀成「同类通用流程」（Skill），"
-            "以后遇到同类但不同主题的事都能照着做；params 填 title、summary、when_to_use、steps、capabilities。"
-            f'（{{"type":"{SAVE_SKILL_ACTION_ID}","params":{{"title":"同类能力名","summary":"这类事都能做...","when_to_use":["整理","攻略"],"steps":["第一步","第二步"],"capabilities":["web_search"]}}}}）'
-        )
-
     def _send_artifact_line(self) -> str:
         return (
-            f"- {SEND_ARTIFACT_ACTION_ID}：把 Agent 刚生成的产物文件直接发给当前会话或私聊主人"
-            "（params.artifact_id 或 params.name 写文件，send_to 可填「主人」或对方 ID）。"
-            f'（{{"type":"{SEND_ARTIFACT_ACTION_ID}","params":{{"artifact_id":"art_xxx","send_to":"主人"}}}}）'
+            f"- {SEND_ARTIFACT_ACTION_ID}：仅在用户明确要附件时，把已经保存的文件发回当前会话。"
+            "优先用真实 artifact_id，或用原文件名 params.name，不填 send_to，不能跨会话。"
+            "已有成品不重做，单独要求发送时不要另派任务。只有真实发送回执才算发出。"
+            f'（{{"type":"{SEND_ARTIFACT_ACTION_ID}","params":{{"name":"原文件名.md"}}}}）'
         )
 
     def _plugin_forge_hint(self) -> str:
@@ -768,10 +751,8 @@ class IdentitySceneLayer(PromptLayerComponent):
 
         if brief:
             return (
-                f"- {AGENT_TASK_ACTION_ID}：这件事**你自己动手做**（查资料、写出一份文件、"
-                "把它发出来都行，也能写个插件给自己加样新本事），params.goal 用一句话写清"
-                "你想做成什么；系统会拿允许你用的工具一步步替你跑，再把每一步的结果带回来给你说"
-                "（人设不懂技术也不影响派发，嘴上照旧按人设自然承接）。"
+                f"- {AGENT_TASK_ACTION_ID}：按你的意愿委托后台工作。用 params.goal 简明写清目标、"
+                "必要资料、交付物和限制，别转交无关私人背景。结果由你审阅，保存不等于发送。"
             )
         return self._agent_task_line()
 

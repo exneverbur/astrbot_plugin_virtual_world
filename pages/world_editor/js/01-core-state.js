@@ -96,7 +96,7 @@ const ui = {
   logPane: "timeline", // "timeline" | "stream"
   logItems: [],
   logHasMore: false,
-  logCategory: "all", // "all" | "chat" | "action" | "event" | "memory" | "warn"
+  logCategories: ["chat", "warn"], // 默认聚焦对话与异常，可多选其他类别
   logSelectedId: 0,
   logSelectedRaw: "",
   logServerQuery: "",
@@ -168,7 +168,7 @@ const ui = {
     page: 1,
     cursors: [0],
     // 当前停在哪一页签：tools / external / overview / work / learning / drafts / runs
-    pane: "tools",
+    pane: "work",
   },
   // 事件页分栏与档案筛选状态
   eventPane: "live",

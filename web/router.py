@@ -114,6 +114,7 @@ def _register_web_apis(self) -> None:
     register(f"/{p}/growth/assets", self.api_growth_assets, ["GET"], "成长资产与所有权")
     register(f"/{p}/skills", self.api_skills, ["GET"], "Skill 清单（内置 + 提炼的）")
     register(f"/{p}/learning", self.api_learning, ["GET"], "她学到了什么（学习状态）")
+    register(f"/{p}/learning/change", self.api_learning_change, ["POST"], "按版本管理本组方法")
     register(
         f"/{p}/skills/status",
         self.api_skill_status,
@@ -306,7 +307,13 @@ def _register_web_apis(self) -> None:
     register(f"/{p}/meme/import-pack/file", self.api_meme_import_pack_file, ["POST"], "从 data/exports 里直接导一个压缩包")
     # Agent 页：她调用过哪些工具的只读账（只认 tool_receipt），不写库、不新增表
     register(f"/{p}/agent/runs", self.api_agent_runs, ["GET"], "她调用过哪些工具")
+    register(f"/{p}/agent/reports/check", self.api_agent_report_check, ["POST"], "记录文字汇报的人工核查结果")
     register(f"/{p}/agent/tasks/stop", self.api_agent_task_stop, ["POST"], "叫停指定后台任务")
+    register(f"/{p}/agent/executors", self.api_agent_executors, ["GET"], "查看执行器连接设置")
+    register(f"/{p}/agent/executors/test", self.api_agent_executors_test, ["POST"], "检测本地 CLI 能否启动")
+    register(f"/{p}/agent/executors/save", self.api_agent_executors_save, ["POST"], "保存执行器连接设置")
+    register(f"/{p}/agent/tasks/detail", self.api_agent_task_detail, ["GET"], "查看单个任务的执行轨迹")
+    register(f"/{p}/agent/tasks/text/purge", self.api_agent_task_text_purge, ["POST"], "删除执行正文")
     # B0/WP4：embedding 只读状态（只有 GET，没有任何写操作，也不回密钥）
     register(f"/{p}/embedding/providers", self.api_embedding_providers, ["GET"], "可选的向量模型")
     register(

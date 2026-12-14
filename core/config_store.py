@@ -23,6 +23,7 @@ from .models import (
     parse_schedules,
     parse_sessions,
     parse_world,
+    protect_stare,
 )
 
 WORLD_FILE = "world.json"
@@ -392,6 +393,7 @@ class ConfigStore:
     ) -> list[str]:
         """写世界配置。``snapshot=True``（默认）时先给改动前的那一份留个历史。"""
 
+        data = protect_stare(data)
         world, warnings = parse_world(data)
         if snapshot:
             self.snapshot_before(reason)

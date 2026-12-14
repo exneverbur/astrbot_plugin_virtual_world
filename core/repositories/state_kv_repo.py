@@ -252,7 +252,49 @@ class StateKvRepository(RepoComponent):
         except json.JSONDecodeError:
             return default
 
+    @staticmethod
+    def _report_event(conn: sqlite3.Connection, key: str, value: dict[str, Any]) -> None:
+        """Keep the phase only. Rewriting the outbox binding isn't another transition."""
+        phase = value.get('report_status')
+        if phase not in ('reviewing', 'delegated', 'pending_delivery', 'fallback_pending', 'accepted',
+                         'delivered', 'failed', 'retrying', 'partial', 'blocked', 'unknown'):
+            return
+        conn.execute(
+            "INSERT INTO agent_task_events(task_id,session_id,kind,status,at)"
+            " SELECT t.task_id,t.session_id,'report',?,? FROM agent_tasks t"
+            " WHERE t.task_id=? AND t.session_id=? AND t.status=? AND ? IS NOT "
+            " (SELECT status FROM agent_task_events WHERE task_id=t.task_id AND kind='report'"
+            " ORDER BY seq DESC LIMIT 1)",
+            (phase, value.get('updated_at') or time.time(), key.split(':', 1)[1],
+             value.get('session_id'), value.get('status'), phase),
+        )
+
+    def recover_unclaimed_agent_reports(self, now: float) -> None:
+        # Only transitions actually witnessed by this version qualify. Do not contact
+        # old sessions, rerun a review, or guess whether an external effect happened.
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT t.task_id,t.session_id,t.status FROM agent_tasks t"
+                " WHERE t.status IN ('failed','cancelled','succeeded') AND t.session_id<>''"
+                " AND NOT EXISTS (SELECT 1 FROM kv WHERE key='agent-terminal-report:' || t.task_id)"
+                " AND EXISTS (SELECT 1 FROM agent_task_events e WHERE e.task_id=t.task_id"
+                " AND e.session_id=t.session_id AND e.kind='task' AND e.status=t.status)"
+            ).fetchall()
+            for row in rows:
+                key = 'agent-terminal-report:' + row['task_id']
+                value = dict(status=row['status'], session_id=row['session_id'], report_status='unknown',
+                             reason='missing_review', updated_at=now)
+                conn.execute('INSERT INTO kv(key,value,updated_at) VALUES(?,?,?)', (key, json.dumps(value), now))
+                self._report_event(conn, key, value)
+
     def kv_set(self, key: str, value: Any) -> None:
+        if key.startswith('agent-terminal-report:') and isinstance(value, dict):
+            with self.transaction() as conn:
+                conn.execute('INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key)'
+                             ' DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at',
+                             (key, json.dumps(value, ensure_ascii=False), time.time()))
+                self._report_event(conn, key, value)
+            return
         self._execute(
             "INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
@@ -273,7 +315,90 @@ class StateKvRepository(RepoComponent):
                 raise RuntimeError('KV claim persistence failed')
             winner = json.loads(row['value'])
             _strict_json_object(winner)
+            if cursor.rowcount == 1 and key.startswith('agent-terminal-report:'):
+                self._report_event(conn, key, winner)
             return {'created': cursor.rowcount == 1, 'value': winner}
+
+    @staticmethod
+    def _report_rows(conn: sqlite3.Connection, *, due_only: bool = False):
+        # No JSON1 dependency. GLOB restricts the key range; only scheduled rows
+        # need JSON decoding on the periodic path. Recheck types before claiming.
+        sql = "SELECT key, value FROM kv WHERE key GLOB 'agent-terminal-report:*'"
+        if due_only:
+            sql += " AND instr(value, '\"retry_at\"') > 0"
+        for row in conn.execute(sql + ' ORDER BY updated_at'):
+            try:
+                record = json.loads(row['value'])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(record, dict):
+                yield row['key'], record
+
+    def claim_agent_report_retry(self, now: float) -> dict[str, Any] | None:
+        """BEGIN IMMEDIATE covers selection and claim across engine instances."""
+        with self.transaction() as conn:
+            for key, record in self._report_rows(conn, due_only=True):
+                due, retries = record.get('retry_at'), record.get('retries', 0)
+                if (record.get('report_status') != 'failed' or type(due) not in (int, float)
+                        or not 0 < due <= now or type(retries) is not int or not 0 <= retries < 2):
+                    continue
+                record.update(report_status='retrying', updated_at=now, retries=retries + 1)
+                record.pop('retry_at')
+                conn.execute('UPDATE kv SET value=?, updated_at=? WHERE key=?',
+                             (json.dumps(record, ensure_ascii=False), time.time(), key))
+                self._report_event(conn, key, record)
+                return dict(record, task_id=key.split(':', 1)[1])
+        return None
+
+    def check_agent_report(self, task_id: str, phase: str, stamp: float, result: str) -> bool:
+        """Annotate a settled report once. Never mint a delivery receipt or enqueue work."""
+        if (not task_id or phase not in ('unknown', 'partial', 'blocked', 'failed')
+                or result not in ('confirmed', 'handled') or type(stamp) not in (float, int)
+                or stamp <= 0):
+            return False
+        key = f'agent-terminal-report:{task_id}'
+        with self.transaction() as conn:
+            row = conn.execute('SELECT kv.value, t.status, t.session_id FROM kv '
+                               'JOIN agent_tasks t ON t.task_id=? WHERE kv.key=?', (task_id, key)).fetchone()
+            if not row or row['status'] not in agent_tasks.TERMINAL_STATUSES:
+                return False
+            try:
+                record = json.loads(row['value'])
+            except (ValueError, TypeError):
+                return False
+            if (not isinstance(record, dict) or record.get('report_status') != phase
+                    or record.get('session_id') != row['session_id'] or record.get('status') != row['status']
+                    or record.get('updated_at') != stamp or 'retry_at' in record or 'manual_result' in record):
+                return False
+            now = time.time()
+            record.update(manual_result=result, checked_at=now)
+            conn.execute('UPDATE kv SET value=?, updated_at=? WHERE key=?',
+                         (json.dumps(record, ensure_ascii=False), now, key))
+            return True
+
+    def recover_agent_reports(self, now: float) -> None:
+        """Startup only. A lost claim is not proof that a send failed."""
+        with self.transaction() as conn:
+            for key, record in self._report_rows(conn):
+                if record.get('report_status') not in ('reviewing', 'pending_delivery', 'fallback_pending', 'retrying'):
+                    continue
+                phase = 'unknown'
+                segment = record.get('segment_id')
+                if isinstance(segment, str) and segment:
+                    row = conn.execute(
+                        'SELECT status, decision_id, target_session_id FROM outbox_segments WHERE segment_id=?',
+                        (segment,),
+                    ).fetchone()
+                    if (row and row['decision_id'] == record.get('decision_id')
+                            and row['target_session_id'] == record.get('session_id')
+                            and row['status'] in ('accepted', 'delivered')):
+                        phase = 'accepted'
+                record.pop('retry_at', None)
+                record.update(report_status=phase, updated_at=now,
+                              reason='outbox_confirmed' if phase == 'accepted' else 'interrupted_check_required')
+                self._report_event(conn, key, record)
+                conn.execute('UPDATE kv SET value=?, updated_at=? WHERE key=?',
+                             (json.dumps(record, ensure_ascii=False), time.time(), key))
 
     def kv_delete(self, key: str) -> None:
         self._execute("DELETE FROM kv WHERE key = ?", (key,))

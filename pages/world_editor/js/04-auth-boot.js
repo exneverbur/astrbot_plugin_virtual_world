@@ -549,12 +549,31 @@ function bindButtons() {
   }
   if ($("log-cat-pills")) {
     $("log-cat-pills").addEventListener("click", (event) => {
-      const btn = event.target.closest("button[data-log-cat]");
+      const btn = event.target.closest("button[data-log-cat], button[data-log-preset]");
       if (!btn) return;
-      ui.logCategory = btn.dataset.logCat || "all";
-      $("log-cat-pills")
-        .querySelectorAll("button[data-log-cat]")
-        .forEach((b) => b.classList.toggle("active", b === btn));
+      const all = ["chat", "action", "life", "event", "memory", "warn"];
+      if (btn.dataset.logPreset === "important") ui.logCategories = ["chat", "warn"];
+      else if (btn.dataset.logPreset === "all") ui.logCategories = all;
+      else {
+        const selected = new Set(Array.isArray(ui.logCategories) ? ui.logCategories : ["chat", "warn"]);
+        const category = btn.dataset.logCat;
+        if (selected.has(category)) selected.delete(category);
+        else selected.add(category);
+        ui.logCategories = all.filter((item) => selected.has(item));
+      }
+      const selected = new Set(ui.logCategories);
+      $("log-cat-pills").querySelectorAll("button[data-log-cat]").forEach((pill) => {
+        const active = selected.has(pill.dataset.logCat);
+        pill.classList.toggle("active", active);
+        pill.setAttribute("aria-pressed", String(active));
+      });
+      const important = ui.logCategories.length === 2 && selected.has("chat") && selected.has("warn");
+      const allSelected = ui.logCategories.length === all.length;
+      $("log-cat-pills").querySelectorAll("button[data-log-preset]").forEach((pill) => {
+        const active = pill.dataset.logPreset === "important" ? important : allSelected;
+        pill.classList.toggle("active", active);
+        pill.setAttribute("aria-pressed", String(active));
+      });
       if (typeof renderLogList === "function") renderLogList();
     });
   }

@@ -16,6 +16,8 @@ import json
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+DEFAULT_EXECUTOR_ID = "astrbot"
+
 TASK_QUEUED = "queued"
 TASK_RUNNING = "running"
 TASK_SUCCEEDED = "succeeded"
@@ -279,6 +281,23 @@ def brief_from_row(row: Mapping[str, Any] | None) -> TaskBrief | None:
     )
 
 
+def scoped_tools(
+    task: Mapping[str, Any] | None, available: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Return only tools authorized when this task was created.
+
+    Current configuration may narrow an existing task's permissions, but it
+    must never silently widen them after a restart or settings change. Legacy
+    tasks without a persisted brief deliberately receive no tools (fail closed).
+    """
+
+    brief = brief_from_row(task)
+    if brief is None or not brief.tools or not isinstance(available, Mapping):
+        return {}
+    authorized = set(brief.tools)
+    return {str(name): value for name, value in available.items() if str(name) in authorized}
+
+
 def new_task_id(now_ms: int, seq: int = 0) -> str:
     """``task_<毫秒>_<序号>``：与 ``ToolResult.task_id`` 同一个域，肉眼也能排序。"""
 
@@ -461,7 +480,7 @@ def wait_owner(
     """把任务挂到"等主人决定"（用户 m31581：不是主人提的麻烦事要先问一句）。
 
     与 :func:`wait_vw` 同一套机制（``revision`` +1、可恢复），只是状态不同——
-    恢复时执行器用 ``owner_answer`` 决定做还是不做。
+    恢复时核实已消费的审批记录。
     """
 
     item = dict(task)
@@ -487,13 +506,13 @@ def answer_waiting(task: Mapping[str, Any], *, answer: str, now: float = 0.0) ->
 
     item = dict(task)
     status = _text(item.get("status"))
-    if is_terminal(item) or status not in (TASK_WAITING_VW, TASK_WAITING_OWNER):
+    if is_terminal(item) or status not in (TASK_WAITING_VW, TASK_WAITING_OWNER, TASK_WAITING_USER):
         return item
     stamp = _float(now)
     item["status"] = TASK_RESUME_READY
     item["revision"] = int(_int(item.get("revision"), 0)) + 1
     payload = checkpoint_of(item)
-    # 等主人的那一步记成 owner_answer：执行器开头要用它决定"做 / 不做"
+    # 等主人的那一步记成 owner_answer：只供审计，不解析答复文字
     # （用户 m31581：不是主人提的麻烦事要主人点头）。等 VW 的仍走 vw_answer。
     if status == TASK_WAITING_OWNER:
         payload["owner_answer"] = _text(answer)
@@ -815,6 +834,12 @@ def task_duration_ms(task: Mapping[str, Any] | None) -> float:
     return round(max(0.0, (end - start) * 1000.0), 1)
 
 
+def executor_id_of(task: Mapping[str, Any]) -> str:
+    """仅未记录绑定的旧任务使用原宿主；显式空值不触发重新路由。"""
+    value = checkpoint_of(task).get("executor_id", DEFAULT_EXECUTOR_ID)
+    return value if isinstance(value, str) else ""
+
+
 def task_view(task: Mapping[str, Any] | None) -> dict[str, Any]:
     """给 ``agent_section()["tasks"]["items"]`` 的只读形状（页面直接渲染它）。"""
 
@@ -832,6 +857,12 @@ def task_view(task: Mapping[str, Any] | None) -> dict[str, Any]:
     view = {
         "id": _text(item.get("task_id")),
         "goal": _text(item.get("goal")),
+        "executor_id": executor_id_of(item),
+        "chain_root": _text(checkpoint.get('chain_root_id') or item.get('task_id')),
+        "round": max(1, int(_float(checkpoint.get('chain_round')))),
+        "initiator": _text(checkpoint.get('requested_by')),
+        "permission": _text(checkpoint.get('permission')),
+        "autonomous": checkpoint.get('autonomous') is True,
         "status": status,
         "status_label": TASK_STATUS_LABELS.get(status, status or "未记录"),
         "session": _text(item.get("session_id")),

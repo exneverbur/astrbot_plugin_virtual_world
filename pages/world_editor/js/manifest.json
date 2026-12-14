@@ -1,6 +1,21 @@
 {
   "version": 1,
   "order": [
-    "app.js"
+    "js/01-core-state.js",
+    "js/02-utils-forms.js",
+    "js/03-modals-editors.js",
+    "js/04-auth-boot.js",
+    "js/05-tab-status.js",
+    "js/06-persona-audit.js",
+    "js/07-tab-map.js",
+    "js/08-tab-actions.js",
+    "js/09-tab-schedules-sessions.js",
+    "js/10-tab-memory-contacts.js",
+    "js/11-tab-settings.js",
+    "js/12-tab-debug-presets.js",
+    "js/13-tab-agent-topics.js",
+    "js/13a-agent-workspace.js",
+    "js/14-tab-memes.js",
+    "js/15-boot.js"
   ]
 }

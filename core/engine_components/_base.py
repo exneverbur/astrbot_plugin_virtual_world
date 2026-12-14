@@ -1169,6 +1169,10 @@ class TickOutcome:
     agent_chain_round: int = 0
     agent_last_task_id: str = ""
     agent_review_active: bool = False
+    agent_report_id: str = ""
+    agent_report_delegated: bool = False
+    agent_quality: dict[str, Any] = field(default_factory=dict)
+    agent_attachment_accepted: bool = False
     agent_followups_left: int = 0
 
     image_media: dict[str, str] = field(default_factory=dict)
@@ -1506,6 +1510,7 @@ class ReplyOutcome:
     pending_speech_bindings: dict[str, list[GeneratedSpeechSegment | None]] = field(default_factory=dict)
     requires_generation_bindings: bool = False
     trusted_delivery: bool = False
+    agent_report_id: str = ""
     recall_quirks: dict[int, dict[str, Any]] = field(default_factory=dict)
     replied_sessions: list[str] = field(default_factory=list)
     """这一轮算"回过话"的会话（静默时用：水位线按它推进）。"""
@@ -2346,7 +2351,7 @@ class EngineComponent:
     WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
     WRITE_NOTICE_THROTTLE_SECONDS = 30.0 * 60.0
     WRITE_NOTICE_ERROR_CHARS = 40
-    ORPHAN_DECISION_REAP_INTERVAL = 60.0
+    ORPHAN_DECISION_REAP_INTERVAL = 1800.0
     ORPHAN_DECISION_REAP_LIMIT = 5000
 
     def __init__(self, engine: Any) -> None:

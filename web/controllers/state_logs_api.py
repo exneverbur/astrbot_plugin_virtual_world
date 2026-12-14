@@ -179,6 +179,11 @@ class StateLogsController(BaseController):
                 agent["busy"] = self.engine.agent_task_busy(session_id)
                 agent["control"] = self.engine.agent_task_control(session_id)
                 agent["active_task_id"] = self.engine.agent_task_id(session_id)
+                sessions = set(self.engine.group_sessions(session_id))
+                for kind in ("tasks", "artifacts"):
+                    section = agent.get(kind)
+                    if isinstance(section, dict) and isinstance(section.get("items"), list):
+                        section["items"] = [item for item in section["items"] if item.get("session") in sessions]
         except Exception:  # pragma: no cover
             pass
         return json_response(snapshot)

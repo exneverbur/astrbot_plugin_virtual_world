@@ -2219,7 +2219,7 @@ function agentEnabledSummary(worldData, agentInfo) {
 
 const PLUGIN_FORGE_MODES = [
   ["off", "关闭（不写也不装插件）"],
-  ["draft", "仅生成草稿（人工在 Agent 页审阅后安装）"],
+  ["draft", "生成插件草稿；经人工审核后方可安装"],
   ["auto", "允许自动安装（高风险：直接装入 AstrBot 生效）"],
 ];
 
@@ -2249,77 +2249,6 @@ function applyPluginForgeMode(agent, mode) {
     a.plugin_forge_enabled = false;
     a.plugin_forge_auto_install = false;
   }
-}
-
-const AGENT_PRESETS = {
-  readonly: {
-    label: "保守只读",
-    hint: "仅允许查记录、查资料与提问，不生成/发文件，不改世界，不写代码。",
-    forge: "off",
-    values: {
-      enabled: true,
-      history_lookup_enabled: true,
-      research_enabled: true,
-      ask_user_enabled: true,
-      inspect_capability_enabled: true,
-      artifact_generation_enabled: false,
-      file_send_enabled: false,
-      world_edit_enabled: false,
-      code_execution_enabled: false,
-    },
-  },
-  standard: {
-    label: "日常推荐",
-    hint: "开放查资料、写发产物文件与世界/官方技能编辑，关闭跑代码与自动装插件。",
-    forge: "off",
-    values: {
-      enabled: true,
-      history_lookup_enabled: true,
-      research_enabled: true,
-      ask_user_enabled: true,
-      inspect_capability_enabled: true,
-      artifact_generation_enabled: true,
-      file_send_enabled: true,
-      world_edit_enabled: true,
-      code_execution_enabled: false,
-    },
-  },
-  power: {
-    label: "开发放权",
-    hint: "日常能力全部开启，并允许执行代码与生成插件草稿（需先确认风险）。",
-    forge: "draft",
-    confirm: true,
-    values: {
-      enabled: true,
-      history_lookup_enabled: true,
-      research_enabled: true,
-      ask_user_enabled: true,
-      inspect_capability_enabled: true,
-      artifact_generation_enabled: true,
-      file_send_enabled: true,
-      world_edit_enabled: true,
-      code_execution_enabled: true,
-    },
-  },
-};
-
-async function applyAgentPreset(agent, presetKey) {
-  const preset = AGENT_PRESETS[presetKey];
-  if (!preset || !agent) return false;
-  if (preset.confirm) {
-    const ok = await confirmDialog({
-      title: `确定切换到「${preset.label}」吗？`,
-      message: AGENT_FILE_POWER_WARNING,
-      confirmText: "我明白风险，开启",
-      danger: true,
-    });
-    if (!ok) return false;
-  }
-  Object.assign(agent, preset.values);
-  applyPluginForgeMode(agent, preset.forge || "off");
-  agent.tool_overrides = {};
-  agent.external_tools_enabled = true;
-  return true;
 }
 
 async function confirmPluginForgeChange(agent, nextMode, selectWrap) {

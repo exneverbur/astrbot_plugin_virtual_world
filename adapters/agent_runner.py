@@ -229,6 +229,7 @@ class AstrBotAgentRunner:
         total_seconds: float,
         on_step: Any = None,
         on_progress: Any = None,
+        on_text: Any = None,
         cancel_requested: Any = None,
     ) -> AgentRunResult:
         context = getattr(self.plugin, "context", None)
@@ -385,14 +386,33 @@ class AstrBotAgentRunner:
                 if on_step is not None:
                     await on_step(record)
 
+        model_round = 0
+        initial_prompt_recorded = False
+        follow_up_notices: list[str] = []
+
         class _VWProgressRunner(ToolLoopAgentRunner):
+            def _consume_follow_up_notice(self) -> str:
+                notice = super()._consume_follow_up_notice()
+                if notice and on_text is not None:
+                    follow_up_notices.append(notice)
+                return notice
+
             async def _iter_llm_responses_with_fallback(self):
                 # Record the logical request once, including any host-side retries.
+                nonlocal model_round, initial_prompt_recorded
+                model_round += 1
+                if on_text is not None and not initial_prompt_recorded:
+                    initial_prompt_recorded = True
+                    await on_text("prompt", model_round, request.system_prompt + "\n\n" + prompt)
+                while follow_up_notices:
+                    await on_text("prompt", model_round, follow_up_notices.pop(0))
                 key, stamp = await begin("model", "模型请求")
                 async with contextlib.aclosing(super()._iter_llm_responses_with_fallback()) as responses:
                     async for response in responses:
                         if not response.is_chunk:
                             ok = response.role != "err"
+                            if on_text is not None and ok:
+                                await on_text("assistant", model_round, str(getattr(response, "completion_text", "") or ""))
                             record = AgentStepRecord(
                                 tool="模型请求", kind="model", progress_key=key,
                                 ok=ok, summary="模型已返回" if ok else "模型请求失败",
@@ -403,7 +423,7 @@ class AstrBotAgentRunner:
                                 await on_step(record)
                         yield response
 
-        agent_runner = _VWProgressRunner() if on_progress is not None else ToolLoopAgentRunner()
+        agent_runner = _VWProgressRunner() if on_progress is not None or on_text is not None else ToolLoopAgentRunner()
         tool_executor = FunctionToolExecutor()
         extra_kw: dict[str, Any] = {}
         with contextlib.suppress(Exception):

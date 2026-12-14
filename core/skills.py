@@ -816,13 +816,13 @@ BUILTIN_SKILLS: tuple[dict[str, Any], ...] = (
     },
     {
         "title": "把跑通的做法与结论留下来",
-        "summary": "有价值的结论存笔记，跑通的好方法沉淀成泛化技能。",
+        "summary": "事实与方法分开保存，复用前先核实经验是否适用。",
         "when_to_use": ("记下来", "学会了", "以后这样", "总结规律"),
         "when_not": "还没做成验证、或无意义闲聊，不要往知识笔记和技能里硬塞。",
         "steps": (
             {"text": "先核对刚才任务与工具回执里的真实经历依据", "action": "vw_experience_lookup"},
             {"text": "有长期价值的事实或参数用 save_note 记成笔记", "action": "save_note"},
-            {"text": "若沉淀出可泛化复用的一类做法，用 save_skill 存成通用流程", "action": "save_skill"},
+            {"text": "复用前核实已审方法的适用条件，不从一次成功推断通用能力", "action": "vw_experience_lookup"},
         ),
         "capabilities": ("agent_task",),
         "verify": "笔记不编造未核实数字；新技能不绑死单个主题词且步骤对齐工具。",

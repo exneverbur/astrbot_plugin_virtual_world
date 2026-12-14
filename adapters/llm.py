@@ -128,6 +128,11 @@ class AstrBotLLM:
             return merged
         return None
 
+    async def generate_background(self, **kwargs: Any) -> LLMReply:
+        """Keep internal judgments out of the main response hook and chat stream."""
+        isolated = AstrBotLLM(self.plugin, self.provider_id, role="background", sampling=self.sampling)
+        return await isolated.generate(**kwargs)
+
     async def generate(
         self,
         *,

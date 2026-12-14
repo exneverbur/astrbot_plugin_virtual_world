@@ -918,6 +918,10 @@ class VirtualWorldPlugin(Star):
             self.logger.info("[virtual_world] 插件已禁用（enabled=false）")
             return
         self.extension_host.bind_bus()
+        try:
+            await self.engine.configure_agent_executors()
+        except Exception:
+            self.logger.warning("[virtual_world] 未能读取执行器设置；继续使用 AstrBot 官方 Agent")
         started = time.perf_counter()
         stamp = self.build_stamp()
         elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -965,18 +969,6 @@ class VirtualWorldPlugin(Star):
             self.logger.debug(f"[virtual_world] 补键日志没记上：{exc}")
         try:
             await self.engine.recover_topic_exposures()
-            # P2-3：把上一次没做完的任务收一遍（**不重放副作用**）。失败只记日志，
-            # 绝不让"恢复"反过来把插件起不来。
-            try:
-                recovered = await self.engine.recover_agent_tasks()
-                if recovered.get("interrupted") or recovered.get("deferred"):
-                    self.logger.info(
-                        "[virtual_world] 启动恢复：标记中断 %s 条，转暂缓 %s 条",
-                        recovered.get("interrupted"),
-                        recovered.get("deferred"),
-                    )
-            except Exception as exc:
-                self.logger.debug(f"[virtual_world] 启动恢复失败（不影响使用）：{exc}")
         except Exception as exc:
             self.logger.warning(f"[virtual_world] 已确认发送的曝光恢复失败，保留持久记录待恢复：{exc}")
         # 启动顺手瘦一次（幂等、按天去重）：刚重启时最该腾空间，不用等第一轮 tick。
@@ -2136,7 +2128,9 @@ class VirtualWorldPlugin(Star):
         # 真的 @ 她（不是路由补的假 @）多给一点生成时间（用户 m19362）
         at_bot = _is_at_bot(event)
         budget = REPLY_HARD_SECONDS_AT if at_bot else REPLY_HARD_SECONDS
-        async with self._reply_turn(session_id, event), agent_origin_reply(session_id):
+        async with self._reply_turn(session_id, event), agent_origin_reply(
+            session_id, str(getattr(event, 'message_str', '') or '')
+        ):
             if self.engine.was_absorbed(incoming):
                 if self.debug:
                     self.logger.info(
@@ -2145,6 +2139,39 @@ class VirtualWorldPlugin(Star):
                 event.stop_event()
                 await self._report_timeline(event, session_id, "并入上一条")
                 return
+            # Snapshot pending questions before normal planning. Never let this input approve
+            # a question it just created, or dispatch the same task again as ordinary chat.
+            try:
+                sender = str(event.get_sender_id() or '')
+                quoted = next((str(getattr(c, 'id', '') or '') for c in
+                               getattr(getattr(event, 'message_obj', None), 'message', ()) or ()
+                               if type(c).__name__ == 'Reply'), '')
+                decision = await self.engine.consume_question_reply(
+                    session_id, sender, str(getattr(event, 'message_str', '') or ''), quote_id=quoted,
+                    message_id=_message_id(event),
+                )
+            except Exception as exc:
+                self.logger.warning(f'[virtual_world] 问题核验失败：{type(exc).__name__}')
+                decision = {'action': 'clarify', 'reason': ''}
+            if decision.get('action') in ('owner_decision', 'answered', 'clarify'):
+                event.stop_event()
+                if decision['action'] == 'clarify':
+                    message = decision['reason']
+                else:
+                    message = decision.get('ack') if decision.get('ok') else ''
+                if message:
+                    receipt = await self._send_reply(event, [message])
+                    if decision.get('pending') and receipt.status in (SEND_ACCEPTED, SEND_DELIVERED):
+                        cache = self.engine.agent_executors.clarifications
+                        if len(cache) >= 64:
+                            cache.pop(next(iter(cache)))
+                        cache[session_id, sender] = {**decision['pending'], 'at': self.engine._now()}
+                return
+            if quoted:
+                # Side observation only: never consume a message or infer authorisation.
+                from .core import agent_feedback
+                agent_feedback.observe(self.engine, session_id, sender, quoted, _message_id(event),
+                                       str(getattr(event, 'message_str', '') or ''))
             _timeline_mark(event, "reply_start")
             history = self._reply_history(req)
             # 阶段A3：她那一侧不是我们发的那几句，按 bot_external 留痕
@@ -2189,17 +2216,6 @@ class VirtualWorldPlugin(Star):
                     event, session_id, "生成期间她睡着了，这句话不发了"
                 )
                 return
-            # 刚才那句话是不是在回答她问出去的问题（P2-2 / 主人裁决）：
-            # 谁答的、是不是本人都由引擎判；答上了就把等着的任务接着跑。
-            # 放在 handle_reply 之后：先让她这一轮正常回话，别因为管道吞掉一句。
-            try:
-                await self.engine.consume_question_reply(
-                    session_id,
-                    str(event.get_sender_id() or ""),
-                    str(ctx.text or ""),
-                )
-            except Exception as exc:  # 记账/恢复失败不该连累这一轮
-                self.logger.debug(f"[virtual_world] 问答回执没记上：{exc}")
             echo = list(getattr(outcome, "debug_messages", []) or [])
             # 这一轮工具 / 指令生成出来的图（生图动作走的就是这里）
             made_images = list(getattr(outcome, "images", []) or [])
@@ -2527,6 +2543,14 @@ class VirtualWorldPlugin(Star):
         if len(kept) == len(tool_set.tools):
             return
         tool_set.tools = kept
+
+    async def _revive_temp_sessions(self, session_ids: list[str] | None = None) -> int:
+        """会话重新启用时，复位已结束的临时会话登记。"""
+        try:
+            return await self.engine.revive_temp_sessions(session_ids)
+        except Exception as exc:  # noqa: BLE001 - 复位失败不影响会话启用
+            self.logger.debug(f"[virtual_world] 临时会话没复位：{exc}")
+            return 0
 
     async def _send_debug_live(self, session_id: str, message: str) -> bool:
         """把调试行立刻发到群里（引擎那边一发生就调它）。"""
@@ -3714,10 +3738,10 @@ class VirtualWorldPlugin(Star):
             return
 
         if action in ("pending", "待批", "待办", "审批"):
-            if not self._can_admin(event):
-                yield event.plain_result("只有管理员能看待批的事。")
+            if not self.engine.is_owner(event.get_sender_id()):
+                yield event.plain_result("只有已配置的账号主人能看待批事项。")
                 return
-            rows = await self.engine.owner_pending_tasks(limit=10)
+            rows = await self.engine.owner_pending_tasks(limit=10, reply_session=event.unified_msg_origin)
             if not rows:
                 yield event.plain_result("现在没有等她动手、等你拍板的事。")
                 return
@@ -3727,22 +3751,20 @@ class VirtualWorldPlugin(Star):
                     f"· {row.get('task_id')}　{str(row.get('goal') or '')[:40]}"
                     f"（{row.get('session_id') or ''}）"
                 )
-            lines.append("同意就发 /vw approve <id>，不放心就发 /vw deny <id>")
+            lines.append("可以直接说“同意执行这个任务”或“拒绝这个任务”。有多项时请明确文件名，一次确认一项。")
             yield event.plain_result("\n".join(lines))
             return
 
         if action in ("approve", "同意", "准", "deny", "拒绝", "拒", "驳回"):
-            if not self._can_admin(event) and not self.engine.is_owner(
-                event.get_sender_id()
-            ):
-                yield event.plain_result("只有主人能拍这个板。")
+            if not self.engine.is_owner(event.get_sender_id()):
+                yield event.plain_result("只有已配置的账号主人能拍这个板。")
                 return
             if not rest:
                 yield event.plain_result(f"用法：/vw {action} <任务 id>")
                 return
             approved = action in ("approve", "同意", "准")
             result = await self.engine.owner_decide(
-                rest[0], approve=approved, answer=" ".join(rest[1:])
+                rest[0], approve=approved, answer=" ".join(rest[1:]), reply_session=event.unified_msg_origin
             )
             if not result.get("ok"):
                 yield event.plain_result(f"没办成：{result.get('reason') or '不知道原因'}")
@@ -4359,6 +4381,24 @@ class VirtualWorldPlugin(Star):
     async def api_agent_runs(self):
         return await web_for(self).agent_growth.api_agent_runs()
 
+    async def api_agent_executors(self):
+        return await web_for(self).agent_growth.api_agent_executors()
+
+    async def api_agent_executors_test(self):
+        return await web_for(self).agent_growth.api_agent_executors_test()
+
+    async def api_agent_executors_save(self):
+        return await web_for(self).agent_growth.api_agent_executors_save()
+
+    async def api_agent_task_detail(self):
+        return await web_for(self).agent_growth.api_agent_task_detail()
+
+    async def api_agent_task_text_purge(self):
+        return await web_for(self).agent_growth.api_agent_task_text_purge()
+
+    async def api_agent_report_check(self):
+        return await web_for(self).agent_growth.api_agent_report_check()
+
     async def api_agent_task_stop(self):
         return await web_for(self).agent_growth.api_agent_task_stop()
 
@@ -4590,6 +4630,9 @@ class VirtualWorldPlugin(Star):
 
     async def api_learning(self):
         return await web_for(self).agent_growth.api_learning()
+
+    async def api_learning_change(self):
+        return await web_for(self).agent_growth.api_learning_change()
 
     async def api_skill_status(self):
         return await web_for(self).agent_growth.api_skill_status()

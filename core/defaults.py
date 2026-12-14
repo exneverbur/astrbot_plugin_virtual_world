@@ -2408,6 +2408,7 @@ DEFAULT_WORLD: dict[str, Any] = {
         },
         {
             "id": "stare",
+            "builtin": True,
             "nickname_text": "发呆中",
             "name": "发呆",
             "category": "continuous",
@@ -2426,7 +2427,7 @@ DEFAULT_WORLD: dict[str, Any] = {
             },
             "visible": False,
             "priority": 4,
-            "description": "对着窗外或远处发呆，发多久由你自己决定。待得越久越容易想起人。",
+            "description": "找个舒服的地方，看看远处，让思绪慢下来。可以什么也不想，想起某个人，或在有心情时回味最近的一件事。想停就停，不必想出答案。",
         },
         {
             "id": "read",

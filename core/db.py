@@ -959,6 +959,18 @@ class Database:
     def kv_put_if_absent(self, key: str, value: dict[str, Any]) -> dict[str, Any]:
         return self.repos.state_kv.kv_put_if_absent(key, value)
 
+    def claim_agent_report_retry(self, now: float) -> dict[str, Any] | None:
+        return self.repos.state_kv.claim_agent_report_retry(now)
+
+    def check_agent_report(self, task_id: str, phase: str, stamp: float, result: str) -> bool:
+        return self.repos.state_kv.check_agent_report(task_id, phase, stamp, result)
+
+    def recover_agent_reports(self, now: float) -> None:
+        self.repos.state_kv.recover_agent_reports(now)
+
+    def recover_unclaimed_agent_reports(self, now: float) -> None:
+        self.repos.state_kv.recover_unclaimed_agent_reports(now)
+
     def kv_delete(self, key: str) -> None:
         return self.repos.state_kv.kv_delete(key)
 
@@ -1144,8 +1156,8 @@ class Database:
     def enqueue_config_index(self, **kwargs: Any) -> bool:
         return self.repos.agent_knowledge.enqueue_config_index(**kwargs)
 
-    def save_vw_skill(self, row: Mapping[str, Any]) -> dict[str, Any] | None:
-        return self.repos.agent_knowledge.save_vw_skill(row)
+    def save_vw_skill(self, row: Mapping[str, Any], *, insert_only: bool = False, parent=None) -> dict[str, Any] | None:
+        return self.repos.agent_knowledge.save_vw_skill(row, insert_only=insert_only, parent=parent)
 
     def get_vw_skill(self, skill_id: str) -> dict[str, Any] | None:
         return self.repos.agent_knowledge.get_vw_skill(skill_id)
@@ -1159,8 +1171,8 @@ class Database:
     def bump_vw_skills_usage(self, skill_ids: Any, *, now: float = 0.0) -> int:
         return self.repos.agent_knowledge.bump_vw_skills_usage(skill_ids, now=now)
 
-    def save_capability_experience(self, row: Mapping[str, Any]) -> dict[str, Any] | None:
-        return self.repos.agent_knowledge.save_capability_experience(row)
+    def save_capability_experience(self, row: Mapping[str, Any], *, expected=None) -> dict[str, Any] | None:
+        return self.repos.agent_knowledge.save_capability_experience(row, expected=expected)
 
     def get_capability_experience(self, experience_id: str) -> dict[str, Any] | None:
         return self.repos.agent_knowledge.get_capability_experience(experience_id)
@@ -1245,6 +1257,9 @@ class Database:
 
     def consume_task_question(self, question_id: str, **kwargs: Any) -> dict[str, Any] | None:
         return self.repos.agent_knowledge.consume_task_question(question_id, **kwargs)
+
+    def expire_task_question(self, question_id: str, **kwargs: Any) -> dict[str, Any] | None:
+        return self.repos.agent_knowledge.expire_task_question(question_id, **kwargs)
 
     def claim_waiting_task(self, task_id: str, revision: int, *, now: Any=0.0) -> bool:
         return self.repos.agent_knowledge.claim_waiting_task(task_id, revision, now=now)
@@ -1476,6 +1491,18 @@ class Database:
 
     def get_agent_task(self, task_id: Any) -> dict[str, Any] | None:
         return self.repos.agent_knowledge.get_agent_task(task_id)
+
+    def append_agent_task_text(self, *args: Any) -> bool:
+        return self.repos.agent_knowledge.append_agent_task_text(*args)
+
+    def list_agent_task_text(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return self.repos.agent_knowledge.list_agent_task_text(*args, **kwargs)
+
+    def purge_agent_task_text(self) -> None:
+        self.repos.agent_knowledge.purge_agent_task_text()
+
+    def agent_task_events(self, session_id: str, task_id: str) -> list[dict[str, Any]]:
+        return self.repos.agent_knowledge.agent_task_events(session_id, task_id)
 
     def list_agent_tasks(self, **kwargs: Any) -> list[dict[str, Any]]:
         return self.repos.agent_knowledge.list_agent_tasks(**kwargs)

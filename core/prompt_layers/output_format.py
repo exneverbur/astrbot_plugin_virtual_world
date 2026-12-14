@@ -78,7 +78,7 @@ class OutputFormatLayer(PromptLayerComponent):
         if bool(getattr(self.world.agent, "enabled", False)):
             lines.append(
                 '  "hands": "这一轮要不要动手办件事（查资料、写文件、跑代码、改世界等；'
-                '就算人设不懂技术也可办，这里只写 15 字内简述，真正执行务必在下方 actions 加 agent_task）；不用就写 false",\n'
+                '想委托时可以借助 SOLIS，这里只写 15 字内简述，真正执行务必在下方 actions 加 agent_task）；不用就写 false",\n'
             )
         return "".join(lines)
 
@@ -576,9 +576,9 @@ class OutputFormatLayer(PromptLayerComponent):
             # 只在话里答应、不写动作，用户看到的就是"说好了却没做"。动作清单里有
             # ``agent_task`` 时，这件事只有开工才算真的答应。
             + (
-                "\n12. 对方要你做一件**只有动手才办得成**的事（给你加个功能、装个插件、"
+                "\n12. 你决定接下一件**只有动手才办得成**的事（给你加个功能、装个插件、"
                 "把东西存下来以后能查、查清一件事再回话）时，动作清单里如果有 agent_task，"
-                "就得写上它去做——**嘴上答应不算办成**，事后没做出来他会一直等。"
+                "需要委托就写上它——**嘴上答应不算办成**。不想接也可以直接说。"
                 if answering
                 else ""
             )

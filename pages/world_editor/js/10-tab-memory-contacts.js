@@ -159,79 +159,28 @@ async function clearAll(kind) {
 }
 
 const LOG_CATEGORY_GROUPS = {
-  chat: new Set([
-    "reply",
-    "plan",
-    "bot_message",
-    "user_message",
-    "bot_spoke",
-    "follow_up",
-    "dm_send",
-    "wake_up",
-    "drowsy",
-    "goodnight",
-    "goodmorning",
-    "mood_reset",
-    "day_mood",
-    "desire_push",
-    "soothed",
-    "storm",
-    "poke",
-  ]),
+  chat: new Set(["reply", "plan", "bot_message", "user_message", "bot_spoke", "follow_up", "dm_send", "poke"]),
   action: new Set([
-    "action",
-    "action_start",
-    "action_done",
-    "tool",
-    "tool_call",
-    "tool_result",
-    "command",
-    "command_call",
-    "command_result",
-    "move",
-    "schedule",
-    "schedule_edit",
-    "chain",
-    "search",
-    "search_sources",
-    "weather",
-    "vision",
-    "image_reaction",
-    "image_reaction_skip",
-    "plugin_forge_draft",
-    "plugin_forge_install",
-    "pause",
-    "resume",
-    "interrupt",
-    "cancel",
+    "action", "action_start", "action_done", "tool", "tool_call", "tool_result", "command", "command_call",
+    "command_result", "search", "search_sources", "weather", "vision", "image_reaction", "pause", "resume",
+    "interrupt", "cancel", "plugin_forge_draft", "plugin_forge_install", "skip", "image_reaction_skip", "event_skip",
   ]),
-  event: new Set([
-    "event",
-    "event_choice",
-    "event_check",
-    "event_result",
-    "help",
-    "event_idle",
-    "event_skip",
-    "event_blocked",
+  life: new Set([
+    "move", "schedule", "schedule_edit", "wake_up", "drowsy", "goodnight", "goodmorning", "mood_reset",
+    "day_mood", "desire_push", "soothed", "storm", "engagement",
   ]),
-  memory: new Set([
-    "consolidate",
-    "recall_start",
-    "recall_done",
-    "remember",
-    "memory_superseded",
-    "nickname",
-  ]),
-  warn: new Set(["skip", "trouble", "delivery_skip", "extreme", "engagement"]),
+  event: new Set(["event", "event_choice", "event_check", "event_result", "help", "event_idle"]),
+  memory: new Set(["consolidate", "recall_start", "recall_done", "remember", "memory_superseded", "nickname"]),
+  warn: new Set(["trouble", "delivery_skip", "extreme", "event_blocked"]),
 };
 
 const LOG_CATEGORY_LABELS = {
-  chat: "对话",
-  action: "动作/工具",
-  event: "事件",
-  memory: "记忆",
-  warn: "异常/跳过",
+  chat: "对话与决定",
+  action: "执行过程",
+  life: "生活状态",
+  event: "事件与剧情",
+  memory: "记忆与关系",
+  warn: "异常与未完成",
 };
 
 function logCategoryOf(eventType) {
@@ -295,11 +244,11 @@ function renderLogList() {
   if (!list) return;
 
   const items = Array.isArray(ui.logItems) ? ui.logItems : [];
-  const cat = ui.logCategory || "all";
+  const categories = Array.isArray(ui.logCategories) ? ui.logCategories : ["chat", "warn"];
   const kw = ($("log-keyword") ? $("log-keyword").value : "").trim().toLowerCase();
 
   const visible = items.filter((event) => {
-    if (cat !== "all" && logCategoryOf(event.event_type) !== cat) return false;
+    if (!categories.includes(logCategoryOf(event.event_type))) return false;
     if (!kw) return true;
     const detailStr =
       event.detail && typeof event.detail === "object"

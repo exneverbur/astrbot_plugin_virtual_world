@@ -1513,12 +1513,8 @@ class TickScheduleSubsystem(EngineComponent):
         except Exception as exc:
             self._log("debug", f"今日经历概览读不出来（不影响这一轮）：{exc}")
             notes["daily_overview"] = ""
-        # P3-4：从以前做成的那些事里攒下来的做法（作用域对、依赖没变、没过期）
-        try:
-            notes["experiences_block"] = await self.knowledge_prompt_block(session_id)
-        except Exception as exc:
-            self._log("debug", f"经验那一段读不出来（不影响这一轮）：{exc}")
-            notes["experiences_block"] = ""
+        # 当前目标的相关方法在委托阶段选择，日常闲聊和放空不广播方法清单。
+        notes["experiences_block"] = ""
         # P4-2：这一类事有现成流程时才出现（按情境触发词挑；空情境给"我会什么"清单）
         try:
             notes["skills_block"] = await self.skills_prompt_block(
@@ -2187,6 +2183,8 @@ class TickScheduleSubsystem(EngineComponent):
         for item in context_pack.select_knowledge(
             rows, scope=scope, persona_id=persona_id, limit=limit, now=float(now or self._now())
         ):
+            if item.source == 'reflection':
+                continue  # Only explicit selection of the scoped revision can recall a method.
             if item.dependency and not knowledge.local_dependency_ok(item, avail)[0]:
                 continue
             picked.append(item)
@@ -2307,8 +2305,8 @@ class TickScheduleSubsystem(EngineComponent):
         ]
         for row in stored or ():
             skill = skill_policy.from_row(row)
-            if skill is None or skill.skill_id in builtin_ids:
-                continue
+            if skill is None or skill.skill_id in builtin_ids or skill.scope.startswith('learning:'):
+                continue  # Scoped flows enter only with their approved method revision.
             if skill.builtin:
                 # 库里的 official 行只是迁移时"重灌内建"的镜像；真相是 skills/*.md，
                 # 这里再收一次就重复了。
@@ -2551,6 +2549,8 @@ class TickScheduleSubsystem(EngineComponent):
         stamp = float(now or self._now())
         wanted = str(action or "publish").lower()
         if wanted == "publish":
+            if row.get('source') == 'reflection':
+                return {'ok': False, 'reason': '专业归纳必须由她核对原始证据后决定。'}
             item, reason = knowledge_review.publish(row, now=stamp)
             if item is None:
                 return {
@@ -2569,8 +2569,8 @@ class TickScheduleSubsystem(EngineComponent):
             item = knowledge.revoke(current, note=note, now=stamp)
         else:
             return {"ok": False, "reason": f"认不出的动作：{action}"}
-        saved = await self.db.call("save_capability_experience", item.as_dict())
-        return {"ok": True, "action": wanted, "experience": saved}
+        saved = await self.db.call("save_capability_experience", item.as_dict(), expected=current.revision)
+        return {"ok": bool(saved), "action": wanted, "experience": saved}
 
     async def sweep_experience_dependencies(self, *, now: float = 0.0) -> list[dict[str, Any]]:
         """依赖变了的经验降级（P3-3）：工具改了，旧经验不该继续教她。"""
@@ -2589,6 +2589,12 @@ class TickScheduleSubsystem(EngineComponent):
             item = knowledge.from_row(row)
             if item is None:
                 continue
+            if item.source == 'reflection':
+                from .. import agent_learning
+                if not agent_learning.valid(item, avail, stamp):
+                    await agent_learning.retire(self, item, '依赖失效或已过期')
+                    downgraded.append(row)
+                continue
             if not knowledge_review.needs_downgrade(row, available_tools=avail):
                 continue
             old = item.dependency
@@ -2598,90 +2604,16 @@ class TickScheduleSubsystem(EngineComponent):
                 note=reason or knowledge_review.downgrade_reason(old, current),
                 now=stamp,
             )
-            downgraded.append(await self.db.call("save_capability_experience", past.as_dict()))
+            saved = await self.db.call("save_capability_experience", past.as_dict(), expected=item.revision)
+            if saved:
+                downgraded.append(saved)
         return downgraded
 
     async def mine_task_experience(
         self, task: Mapping[str, Any], *, now: float = 0.0
     ) -> dict[str, Any]:
-        """从一条做成的任务里提炼**候选**经验（P3-2）：不调模型、不写回提示词。
-
-        只在任务真的做成、且有工具证据时才提炼；已经撤销过的同一条经验**不复活**。
-        入的是 `candidate` 状态——发布是 P3-3 的事。
-        """
-
-        row = dict(task or {})
-        if str(row.get("status")) != agent_ledger.TASK_SUCCEEDED:
-            return {"ok": False, "reason": "不是做成的任务"}
-        try:
-            receipts = await self.db.call(
-                "list_agent_runs", session_id=str(row.get("session_id") or ""), limit=50
-            )
-        except Exception:
-            receipts = []
-        candidate = experience_miner.mine(row, receipts=receipts or ())
-        if not candidate.ok:
-            return {"ok": False, "reason": candidate.reason}
-        scope = str(row.get("session_id") or "")
-        persona_id = ""
-        try:
-            # 经验跟着"作用域"走：有 persona 作用域就用它，否则用 scope_id（组）——两者都空就不隔离
-            persona_id = str(self.scope_id(scope) or "")
-        except Exception:
-            persona_id = ""
-        existing_row = None
-        try:
-            existing_row = await self.db.call(
-                "get_capability_experience",
-                knowledge.identity_of(candidate.situation, candidate.method),
-            )
-        except Exception:
-            existing_row = None
-        store, why = experience_miner.should_store(candidate, existing=existing_row)
-        if not store:
-            return {"ok": False, "reason": why}
-        item = candidate.as_knowledge(scope=scope, persona_id=persona_id, now=float(now or self._now()))
-        existing = knowledge.from_row(existing_row)
-        stamp = float(now or self._now())
-        if existing is not None and existing.experience_id:
-            # 同一条：只追加证据，不改状态（人撤销过的判断不该被"又做成一次"覆盖）
-            merged = knowledge.with_evidence(existing, item.evidence, now=stamp)
-            await self.db.call("save_capability_experience", merged.as_dict())
-            result: dict[str, Any] = {
-                "ok": True,
-                "experience_id": merged.experience_id,
-                "reason": why,
-                "evidence": list(merged.evidence),
-            }
-        else:
-            await self.db.call("save_capability_experience", item.as_dict())
-            result = {
-                "ok": True,
-                "experience_id": item.experience_id,
-                "reason": why,
-                "evidence": list(item.evidence),
-            }
-        # 同步泛化并沉淀一条「同类能力」Skill（非官方 built-in、若曾被用户撤销则不复活）
-        try:
-            gen_probe = experience_miner.generalize_skill(row, receipts=receipts or (), now=stamp)
-            if gen_probe.skill_id:
-                existing_skill = await self.db.call("get_vw_skill", gen_probe.skill_id)
-                if not existing_skill or str(existing_skill.get("status") or "") != skill_policy.STATUS_REVOKED:
-                    final_skill = experience_miner.generalize_skill(
-                        row, receipts=receipts or (), existing=existing_skill, now=stamp
-                    )
-                    if final_skill.skill_id:
-                        await self.db.call("save_vw_skill", final_skill.as_dict())
-                        result["skill_id"] = final_skill.skill_id
-                        result["skill_title"] = final_skill.title
-                        with contextlib.suppress(Exception):
-                            astrbot_skills_bridge.sync_vw_skill_to_official(
-                                final_skill,
-                                skills_root=getattr(self, "_official_skills_root", None),
-                            )
-        except Exception as exc:
-            self._log("debug", f"泛化 skill 沉淀失败（不影响经验入库）：{exc}")
-        return result
+        """兼容旧入口：只回查审阅证据，不做归纳、发布或外部同步。"""
+        return await experience_miner.reviewed_chain(self, task)
 
     async def _tidy_knowledge_if_due(
         self, sleeping: bool | None = None, *, now: float = 0.0
@@ -2689,32 +2621,24 @@ class TickScheduleSubsystem(EngineComponent):
         """知识整理的时间闸：睡着每 5 分钟、醒着每小时（与动作简述同一节拍）。"""
 
         stamp = float(now or self._now())
+        last = float(getattr(self, "_knowledge_tidy_last", 0.0) or 0.0)
+        if last and stamp - last < self.AUTO_TIDY_SLEEP_SECONDS:
+            return {"ok": True, "skipped": "not_due"}
         if sleeping is None:
             try:
                 sleeping = await self._any_session_sleeping()
             except Exception:
                 sleeping = False
         interval = self.AUTO_TIDY_SLEEP_SECONDS if sleeping else self.AUTO_TIDY_AWAKE_SECONDS
-        last = float(getattr(self, "_knowledge_tidy_last", 0.0) or 0.0)
         if last and stamp - last < interval:
             return {"ok": True, "skipped": "not_due"}
         self._knowledge_tidy_last = stamp
-        return await self.tidy_knowledge(now=stamp)
+        result = await self.tidy_knowledge(now=stamp)
+        result['sleeping'] = bool(sleeping)
+        return result
 
     async def tidy_knowledge(self, *, now: float = 0.0, force: bool = False) -> dict[str, Any]:
-        """把"今天学到的"过一遍（用户 m30450 第 5 条：睡眠整理顺便整理知识）。
-
-        两件事，**都不调模型**（省额度、也不会在半夜编出没见过的事）：
-
-        1. 候选经验过一遍发布门槛：过得了就发布，过不了原样留着等更多证据；
-        2. 依赖变了的经验降级（``sweep_experience_dependencies``）。
-
-        **不再从经验凝练 skill**（2026-10 重写：流程型 skill 现在由她照
-        「把一次经验凝练成标准流程」那条内建流程显式写，不再由分号切句子机器生成）。
-
-        「今天」= 最近 24 小时里新增或更新过的行。``force=True`` 忽略时间闸
-        （页面上的「现在整理一次」）。
-        """
+        """清点候选和检查依赖；定时器及手动整理均无批准权。"""
 
         stamp = float(now or self._now())
         outcome: dict[str, Any] = {
@@ -2743,15 +2667,6 @@ class TickScheduleSubsystem(EngineComponent):
             if force or stamp - float(row.get("updated_at") or 0.0) <= window
         ]
         outcome["checked"] = len(fresh)
-        for row in fresh:
-            key = str(row.get("experience_id") or "")
-            if not key:
-                continue
-            result = await self.review_experience(key, action="publish", now=stamp)
-            if not result.get("ok"):
-                outcome["rejected"] += 1
-                continue
-            outcome["published"] += 1
         try:
             outcome["downgraded"] = len(await self.sweep_experience_dependencies(now=stamp))
         except Exception as exc:
@@ -2761,7 +2676,7 @@ class TickScheduleSubsystem(EngineComponent):
             outcome["note"] = outcome["note"] or "最近一天没有新学到的内容"
         elif not outcome["published"]:
             outcome["note"] = outcome["note"] or (
-                f"看了 {outcome['checked']} 条候选，还没攒够证据，先留着"
+                f"看了 {outcome['checked']} 条候选，留待审阅"
             )
         if outcome["published"]:
             outcome["note"] = outcome["note"] or (
@@ -2889,22 +2804,14 @@ class TickScheduleSubsystem(EngineComponent):
     ) -> str:
         """为什么现在还没学到东西——写清缺哪一步。"""
 
-        if counts.get(knowledge.STATUS_ACTIVE) or counts.get(knowledge.STATUS_CANDIDATE):
-            if count := counts.get(knowledge.STATUS_CANDIDATE):
-                return f"有 {count} 条候选经验在等证据；攒够了会在睡觉整理时自己发布。"
-            return "学到的经验已经在用了：说话时按情境挑相关的几条。"
-        if str(tidy.get("skipped") or "") == "nothing":
-            return (
-                "还没有可学的东西：经验是从「她真的把一件事做成了」提炼的（Agent 任务成功收尾），"
-                "日常闲聊不进这份账。"
-            )
-        return (
-            "还没有可学的东西：经验只从做成的 Agent 任务里提炼（要有工具证据）；"
-            "想让她开始学，先让她办成一件需要动手的事。"
-        )
+        if counts.get(knowledge.STATUS_CANDIDATE):
+            return f"有 {counts[knowledge.STATUS_CANDIDATE]} 条候选等待判断，整理不会自动发布。"
+        if counts.get(knowledge.STATUS_ACTIVE):
+            return "可用方法只在适合时借鉴。被想起不等于采用，也不代表有效。"
+        return "还没有在用的经验。实读、审阅后有值得回看的证据，才会考虑请 Agent 归纳。"
 
     async def set_skill_status(
-        self, skill_id: str, action: str = "promote", *, now: float = 0.0
+        self, skill_id: str, action: str = "promote", *, now: float = 0.0, session_id: str = ""
     ) -> dict[str, Any]:
         """页面上管理 skill：发布候选 / 撤销（用户 m30450「查看和管理 skill」）。
 
@@ -2929,15 +2836,28 @@ class TickScheduleSubsystem(EngineComponent):
         skill = skill_policy.from_row(row)
         if skill is None:
             return {"ok": False, "reason": "这个 skill 读不出来"}
+        parent = None
+        if skill.scope.startswith('learning:'):
+            from .. import agent_learning
+            method = await agent_learning.flow_parent(self, session_id, skill)
+            if not method or skill.status == 'revoked':
+                return {'ok': False, 'reason': '当前会话无法管理该流程，或方法和证据已变化。'}
+            parent = agent_learning.token(method)
         if wanted in ("promote", "publish", "on", "active"):
+            if parent and skill.status != 'candidate':
+                return {'ok': False, 'reason': '该流程不是待审候选。'}
             updated = skill_policy.promote(skill, now=stamp)
         elif wanted in ("revoke", "off", "disable"):
             updated = skill_policy.revoke(skill, now=stamp)
         else:
             return {"ok": False, "reason": f"认不出的动作：{action}"}
-        saved = await self.db.call("save_vw_skill", updated.as_dict())
+        saved = await self.db.call("save_vw_skill", updated.as_dict(), parent=parent)
+        if not saved:
+            return {'ok': False, 'reason': '流程或方法版本已变化，请刷新后重试。'}
         with contextlib.suppress(Exception):
             sroot = getattr(self, "_official_skills_root", None)
+            if updated.scope.startswith('learning:'):
+                return {"ok": True, "action": wanted, "skill": saved}
             if updated.active:
                 astrbot_skills_bridge.sync_vw_skill_to_official(updated, skills_root=sroot)
             else:
@@ -2985,6 +2905,8 @@ class TickScheduleSubsystem(EngineComponent):
             scope=scope,
             now=stamp,
         )
+        if skill.scope.startswith('learning:'):
+            return {'ok': False, 'reason': '这是已核验方法的保留范围。'}
         if not skill.skill_id:
             return {"ok": False, "reason": "标题和至少一步都要写"}
         if skill.skill_id in {
@@ -2998,7 +2920,7 @@ class TickScheduleSubsystem(EngineComponent):
             )
         return {"ok": True, "skill": saved, "missing": self.skill_missing(skill)}
 
-    async def delete_skill(self, skill_id: str, *, now: float = 0.0) -> dict[str, Any]:
+    async def delete_skill(self, skill_id: str, *, now: float = 0.0, session_id: str = "") -> dict[str, Any]:
         """删掉一条自己加的/她提炼的流程（内置的不许删）。"""
 
         key = str(skill_id or "").strip()
@@ -3007,6 +2929,9 @@ class TickScheduleSubsystem(EngineComponent):
         stamp = float(now or self._now())
         if key in {skill.skill_id for skill in self.builtin_skills(now=stamp)}:
             return {"ok": False, "reason": "内置流程是随插件发布的，不能删"}
+        row = await self.db.call('get_vw_skill', key)
+        if row and str(row.get('scope', '')).startswith('learning:'):
+            return await self.set_skill_status(key, 'revoke', session_id=session_id)
         removed = await self.db.call("delete_vw_skill", key)
         if not removed:
             return {"ok": False, "reason": "没有这个 skill"}
@@ -3091,102 +3016,106 @@ class TickScheduleSubsystem(EngineComponent):
     async def _owner_gate(
         self, state: WorldState, task: dict[str, Any], goal: str
     ) -> dict[str, Any]:
-        """动到系统本身的麻烦事，不是主人提的就要先问一句（用户 m31581）。
-
-        三种返回：``{"ok": True}`` 放行、``{"deny": True, "reason": …}`` 主人说别做、
-        ``{"wait": True}`` 已经把问题发给主人了（任务落成 ``waiting_owner``）。
-        """
+        """Deterministic preflight for authority, risk and the task's fixed tool scope."""
 
         mode = self.owner_approval_mode()
-        if mode == "off":
-            return {"ok": True}
         checkpoint = agent_ledger.checkpoint_of(task)
-        answer = str(checkpoint.get("owner_answer") or "").strip()
-        flagged = bool(checkpoint.get("owner_check"))
-        # 「全问」不看危不危险：低权限用户提的每一件都先问一句。
-        if mode != "all" and not (flagged or forge.looks_risky(goal)):
-            return {"ok": True}
-        if answer:
-            if not self._owner_says_yes(answer):
-                return {"deny": True, "reason": answer[:60]}
-            task["checkpoint_json"] = json.dumps(
-                {**checkpoint, "owner_approved_at": float(self._now())},
-                ensure_ascii=False,
-            )
-            return {"ok": True}
-        requester = str(task.get("requested_by") or "").strip()
+        requester = "" if checkpoint.get("autonomous") is True else str(task.get("requested_by") or "").strip()
         owner = self.owner_user_id()
-        if not owner or (requester and requester == owner):
+        brief = agent_ledger.brief_from_row(task)
+        allowed = sorted(brief.tools if brief else ())
+        high_risk_tools = []
+        for name in allowed:
+            meta = agent_policy.TOOL_CATALOG_META.get(name, {})
+            fallback_high = agent_policy.tool_tier(name) in (
+                agent_policy.TIER_CODE, agent_policy.TIER_ARTIFACT,
+            )
+            if meta.get("risk") == "high" or (not meta.get("risk") and fallback_high):
+                high_risk_tools.append(name)
+        if agent_ledger.executor_id_of(task) in ('codex', 'dsh'):
+            high_risk_tools = allowed[:]
+        risky = bool(checkpoint.get("owner_check") or high_risk_tools)
+        required = mode == "all" or (mode == "risky" and risky)
+        audit = {
+            "version": 1,
+            "mode": mode,
+            "risk": "high" if risky else "normal",
+            "approval_required": bool(required and requester != owner),
+            "authorized_tools": allowed,
+            "high_risk_tools": high_risk_tools,
+            "evaluated_at": float(self._now()),
+        }
+
+        async def persist(cp: dict[str, Any]) -> bool:
+            updated = {**task, "checkpoint_json": json.dumps(cp, ensure_ascii=False)}
+            try:
+                saved = await self.db.call("save_agent_task", task=updated, now=self._now())
+            except Exception:
+                return False
+            if not isinstance(saved, Mapping) or saved.get("checkpoint_json") != updated["checkpoint_json"]:
+                return False
+            task.update(dict(saved))
+            return True
+
+        if not required:
+            audit["decision"] = "allow_policy"
+            if not await persist({**checkpoint, "supervision": audit}):
+                return {"deny": True, "reason": "监管记录未能持久化，按安全策略停止"}
             return {"ok": True}
+        if requester and owner and requester == owner:
+            audit.update(decision="allow_requester_is_owner", approval_required=False)
+            if not await persist({**checkpoint, "supervision": audit}):
+                return {"deny": True, "reason": "监管记录未能持久化，按安全策略停止"}
+            return {"ok": True}
+
+        # The consumed question and its scope, not the wording of a reply, authorize execution.
+        prior = dict(checkpoint.get('supervision') or {})
+        approval_id = checkpoint.get('owner_question_id')
+        if owner and approval_id and prior.get('decision') == 'approved' and (
+                prior.get('approver') == owner and prior.get('approval_id') == approval_id
+                and set(prior.get('authorized_tools', ())) == set(allowed)
+                and set(prior.get('high_risk_tools', ())) == set(high_risk_tools)):
+            return {'ok': True}
+
+        if not owner:
+            audit.update(decision="denied_owner_unconfigured")
+            await persist({**checkpoint, "supervision": audit})
+            return {"deny": True, "reason": "此高风险任务需要主人审批，但尚未配置主人账号"}
         if str(task.get("status") or "") == agent_ledger.TASK_WAITING_OWNER:
             return {"wait": True}
-        asked = await self._ask_owner_approval(state, task, goal, owner=owner)
+
+        # Persist the wait state before sending anything: an immediate reply must
+        # never race ahead of its task/question records.
+        approval_id = f"q_owner_{str(task.get('task_id') or '')}_{int(task.get('revision') or 0) + 1}"
+        waiting = agent_ledger.wait_owner(
+            task, reason="等主人决定要不要做", now=self._now(),
+            ttl_seconds=self._agent_wait_ttl(),
+            checkpoint={**checkpoint, "owner_check": True, "owner_asked_at": self._now(),
+                        "owner_question_id": approval_id,
+                        "supervision": {**audit, "decision": "pending"}},
+        )
+        try:
+            saved = await self.db.call("save_agent_task", task=waiting, now=self._now())
+        except Exception:
+            saved = None
+        if not isinstance(saved, Mapping) or saved.get("status") != agent_ledger.TASK_WAITING_OWNER:
+            return {"deny": True, "reason": "审批等待状态未能持久化，任务已阻止执行"}
+        task.update(dict(saved))
+        asked = await self._ask_owner_approval(
+            state, task, goal, owner=owner, question_id=approval_id,
+        )
         if not asked.get("ok"):
-            # 问不出去就让这件事停在"等主人"，不要默默做完
-            saved = agent_ledger.wait_owner(
-                task,
-                reason=str(asked.get("reason") or "主人那边的问句没发出去"),
-                checkpoint={**checkpoint, "owner_check": True, "owner_asked_at": self._now()},
-                now=self._now(),
-            )
-            await self._agent_save_task(saved)
-            return {"wait": True, "reason": asked.get("reason")}
-        saved = agent_ledger.wait_owner(
-            task,
-            reason="等主人决定要不要做",
-            checkpoint={
-                **checkpoint,
-                "owner_check": True,
-                "owner_asked_at": float(self._now()),
-                "owner_question_id": str(asked.get("question_id") or ""),
-            },
-            now=self._now(),
-        )
-        await self._agent_save_task(saved)
-        return {"wait": True, "question_id": asked.get("question_id", "")}
-
-    @staticmethod
-    def _owner_says_yes(answer: Any) -> bool:
-        """主人那句话是"做"还是"别做"（拿不准就算做——她把理由再说一遍也行）。
-
-        **不再拿单字「不」当否决**：以前 deny 里有它，「不错，做吧」会被判成拒绝
-        （2026-10-19 真机逮到）。否决要说得明确，模糊的话一律按同意走。
-        """
-
-        text = str(answer or "").strip().lower()
-        if not text:
-            return False
-        deny = (
-            "别做", "不要做", "不要", "不行", "不可以", "不能", "算了", "先别",
-            "不用", "不必", "免了", "别弄", "别装", "否", "no", "nope",
-        )
-        approve = ("做", "可以", "行", "好", "同意", "去吧", "装吧", "办吧", "准", "yes", "ok")
-        if any(word in text for word in deny):
-            return False
-        if any(word in text for word in approve):
-            return True
-        return True
+            # Keep the durable waiting state; delivery failure never becomes consent.
+            return {"wait": True, "reason": asked.get("reason"), "question_id": approval_id}
+        return {"wait": True, "question_id": approval_id}
 
     async def _ask_owner_approval(
-        self, state: WorldState, task: dict[str, Any], goal: str, *, owner: str
+        self, state: WorldState, task: dict[str, Any], goal: str, *, owner: str,
+        question_id: str = "",
     ) -> dict[str, Any]:
-        """把"要不要做"发给主人（私聊他那条会话）。"""
-
-        target = self.dm_session_id(owner)
-        if not target:
-            return {"ok": False, "reason": "找不到主人的私聊会话"}
-        asker = str(task.get("requested_by") or "").strip()
-        who = "有人" if not asker else f"{asker}"
-        question = (
-            f"{who}让我「{goal[:80]}」，这件事会动到系统本身（装东西 / 改配置 / 跑代码这类）。"
-            "要做吗？回「做」我就动手，回「别做」就放着。"
-        )
         return await self._ask_user_question(
-            session_id=target,
-            task=task,
-            question=question,
-            kind="owner",
-            asker=owner,
+            session_id=str(task.get('session_id') or state.session_id), task=task,
+            question=goal, kind='owner', asker=owner, question_id=question_id,
         )
 
     def plugin_forge_guide(self, *, goal: str = "") -> str:
@@ -3197,18 +3126,7 @@ class TickScheduleSubsystem(EngineComponent):
 
         if not self.plugin_forge_enabled():
             return ""
-        text = str(goal or "")
-        # 只要工坊工具真的在她手上，就把施工规矩给她——别指望从目标里猜出
-        # "这次是不是要写插件"。2026-10-19 真机：目标写成「做个记东西的插件」
-        # 里没有"工具/写文件"这些字眼，规矩没给，她连 `vw_plugin_draft` 有骨架
-        # 这件事都不知道。
-        if not (
-            forge.looks_risky(text)
-            or forge.ACTION_PREFIX in text
-            or "工具" in text
-            or "tool" in text.lower()
-            or agent_policy.PLUGIN_DRAFT_TOOL in self.agent_allowed_tools()
-        ):
+        if agent_policy.PLUGIN_DRAFT_TOOL not in self.agent_allowed_tools():
             return ""
         lines = [forge.PLUGIN_GUIDE]
         # 这两个名字定义在 `core/agent_tools.py`（工具白名单那一层），不在
@@ -4377,6 +4295,10 @@ class TickScheduleSubsystem(EngineComponent):
                 status=str(row["status"]), revision=int(row["revision"] or 0), now=stamp,
             )
             if done is not None:
+                question_id = str(agent_ledger.checkpoint_of(done).get("owner_question_id") or "")
+                if question_id:
+                    with contextlib.suppress(Exception):
+                        await self.db.call("expire_task_question", question_id, now=stamp)
                 expired.append(done)
         return expired
 
@@ -5515,6 +5437,12 @@ class TickScheduleSubsystem(EngineComponent):
             ticks = wall
         action["elapsed_ticks"] = ticks
         if ticks < int(action.get("duration_ticks", 0) or 0):
+            if action.get('type') == 'stare' and not action.get('reflection_checked'):
+                started = float(action.get('started_at_ms') or 0) / 1000
+                if started and self._now() - started >= 120:
+                    # One chance per actual episode, persisted with the action even when skipped.
+                    action['reflection_checked'] = True
+                    outcome.reflection_start = started
             if action.get("type") == "read":
                 interval = int(ticks * self.tick_seconds // 1200)
                 # After a delayed tick, process the latest checkpoint only; do not replay a burst.
@@ -6662,7 +6590,8 @@ class TickScheduleSubsystem(EngineComponent):
         agent_review: bool = False,
         agent_followups_left: int = 0,
     ) -> None:
-        persona_text = await self._persona_text(state.session_id)
+        prepared = bool(agent_review and outcome.agent_quality)
+        persona_text = '' if prepared else await self._persona_text(state.session_id)
         _cell, say_limit, style_text = self.style_for(state, state.session_id)
         blocked_actions = self._hidden_actions(state)
         agent_actions_override: set[str] | None = None
@@ -6684,6 +6613,9 @@ class TickScheduleSubsystem(EngineComponent):
         # 免得又回到"她只在测试私聊里自言自语"（线上那回 25/35 段）。
         # ``pin_home`` 参数保留只为兼容旧调用点，现在传 True 没有额外作用。
         pinned = self.delivery_usable(home)
+        if prepared and not pinned:
+            # A reviewed report belongs to its commissioned window, never a fallback chat.
+            return
         if (
             not pinned
             and not str(outcome.incoming_text or "").strip()
@@ -6755,6 +6687,10 @@ class TickScheduleSubsystem(EngineComponent):
         if source_id:
             snapshot = await self.db.call("get_topic_snapshot", [source_id], scope_id=self.topic_scope(home), now=self._now())
             picked = [Topic.from_row(row) for row in snapshot["topics"].values()]
+        elif prepared:
+            # Keep the generation binding but do not recall unrelated private topics
+            # or mark them as seen when the reviewer never saw them.
+            picked, snapshot = [], {'sources': {}}
         else:
             followup_query = await self.query_topic_candidates(state, session_id=home,
                 limit=self._proactive_limit(), max_rows=2000, max_seconds=0.5)
@@ -6773,75 +6709,79 @@ class TickScheduleSubsystem(EngineComponent):
             communicative_act=usage,
             input_event_ids=[str(row['event_id']) for row in
                 (await self.db.call('get_decision', delivery.decision_id)).get('inputs', [])])
-        if not source_id:
+        if not source_id and not prepared:
             await self.db.call('kv_set', 'topic-query:' + generation_context.phase_id, followup_query['coverage'])
             await self._note_topic_recall(home, usage, generation_context.phase_id, followup_query)
         topic_note = "\n".join(
             f"可选谈资 {topic.topic_id}（不是必须说，来源类型 {topic.source_kind}"
             f"{self.topic_source_label(topic)}）：{topic.summary}" for topic in picked)
-        if not topic_note and not source_id:
+        if not prepared and not topic_note and not source_id:
             # T8-2 接回：这一轮没有"待说谈资"时，才用 topic_hint 的"顺口提一句"。
             # 两个来源都空就什么都不加（不硬塞）。
             topic_note = await self.topic_hint(state, session_id=home)
         if source_id and not picked:
             await self.finish_followup_claim(claim, done=False)
             return
-        system_prompt = await self._autonomous_system_prompt(
-            state,
-            home=home,
-            say_limit=say_limit,
-            style_text=style_text,
-            blocked_actions=blocked_actions,
-            persona_text=persona_text,
-            extra_notes=[
-                note
-                for note in [
-                    self.extra_reminders(state),
-                    topic_note,
-                ]
-                if note
-            ],
-            agent_actions_override=agent_actions_override,
-        )
-        # 立刻取走（下面还有 await）：这一轮续说的现场就是刚渲染出来的那一份
-        scene_block = str(getattr(self.prompts, "last_runtime_block", "") or "")
-        prompt = self.prompts.build_reply_followup_prompt(
-            hint,
-            tool_result,
-            no_search=after_search,
-            event_digest="；".join(
-                str(item)
-                for item in [
-                    *list(state.event_digest or [])[-4:],
-                    *list(getattr(state, "schedule_digest", None) or [])[-4:],
-                ]
-                if str(item).strip()
-            ),
-            # 用户 m19948：续说是同一轮里的第二次独立调用，模型手上没有"刚才说的话"，
-            # 只靠一句抽象的"不要重复"约束它，于是又打一遍招呼（2026-11-13 那条
-            # 「早呀哥哥，今天居然起这么早」之后又「早呀哥哥今天外面起雾」）。
-            # ``said_messages`` = 这一轮已经即时发出的 + 还没发的全部台词。
-            said=[
-                line if len(line) <= 100 else line[:100] + "…"
-                for line in (str(item).strip() for item in self._said_so_far(outcome))
-                if line
-            ],
-        )
-        # 现场放 user 最前（用户 m21391）
-        prompt = self._with_scene(prompt, scene_block)
-        # 用过了就清掉：这段时间发生的事只带出来一次（日程流水账一起清）
-        state.event_digest = []
-        state.schedule_digest = []
+        if not prepared:
+            system_prompt = await self._autonomous_system_prompt(
+                state,
+                home=home,
+                say_limit=say_limit,
+                style_text=style_text,
+                blocked_actions=blocked_actions,
+                persona_text=persona_text,
+                extra_notes=[
+                    note
+                    for note in [
+                        self.extra_reminders(state),
+                        topic_note,
+                    ]
+                    if note
+                ],
+                agent_actions_override=agent_actions_override,
+            )
+            # 立刻取走（下面还有 await）：这一轮续说的现场就是刚渲染出来的那一份
+            scene_block = str(getattr(self.prompts, "last_runtime_block", "") or "")
+            prompt = self.prompts.build_reply_followup_prompt(
+                hint,
+                tool_result,
+                no_search=after_search,
+                event_digest="；".join(
+                    str(item)
+                    for item in [
+                        *list(state.event_digest or [])[-4:],
+                        *list(getattr(state, "schedule_digest", None) or [])[-4:],
+                    ]
+                    if str(item).strip()
+                ),
+                # 用户 m19948：续说是同一轮里的第二次独立调用，模型手上没有"刚才说的话"，
+                # 只靠一句抽象的"不要重复"约束它，于是又打一遍招呼（2026-11-13 那条
+                # 「早呀哥哥，今天居然起这么早」之后又「早呀哥哥今天外面起雾」）。
+                # ``said_messages`` = 这一轮已经即时发出的 + 还没发的全部台词。
+                said=[
+                    line if len(line) <= 100 else line[:100] + "…"
+                    for line in (str(item).strip() for item in self._said_so_far(outcome))
+                    if line
+                ],
+            )
+            # 现场放 user 最前（用户 m21391）
+            prompt = self._with_scene(prompt, scene_block)
+            # 用过了就清掉：这段时间发生的事只带出来一次（日程流水账一起清）
+            state.event_digest = []
+            state.schedule_digest = []
         # 用户 m08857：这段"做完事交代一句 / 看图说话"也是在这一刻之前开始准备的。
         # 生成期间有人说了新话，它就过期了——话不说，动作与结果照常留在账里。
         started_at = self._now()
-        reply = await self._ask_llm(
-            state.session_id,
-            system_prompt,
-            prompt,
-            image_urls=list(image_urls or []) or None,
-        )
-        outcome.llm_calls += 1
+        if prepared:
+            # The persona already supplied the report. Retain topic bindings and the usual
+            # delivery checks without letting a second generation undo the review decision.
+            reply = json.dumps({'actions': [{'type': 'say', 'messages': [outcome.agent_quality['message']]}]},
+                               ensure_ascii=False)
+        else:
+            reply = await self._ask_llm(
+                state.session_id, system_prompt, prompt, image_urls=list(image_urls or []) or None,
+            )
+            outcome.llm_calls += 1
         if reply is not None and self.new_request_since(state.session_id, started_at):
             outcome.notes.append("有人刚说了新的话：这句续说作废")
             self._log("debug", "准备续说这会儿有人说了新话：这句不说了")

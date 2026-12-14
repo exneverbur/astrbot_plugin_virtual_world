@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
-from ...core import knowledge_card
+from ...core import knowledge_card, agent_learning
 from ...core import skills as skill_policy
 from ...core.timeline import build_agent_runs
 from ...protocol import _positive_int
@@ -13,11 +13,150 @@ from astrbot.api.web import request
 import asyncio
 import os
 import re
+import time
+
+from ...core.agent_local_cli import LOCAL_EXECUTORS, probe_local_connection, dispatch_policy
+from ...core.agent_tasks import TASK_STATUS_LABELS, task_view
 
 from .base import BaseController, _main_override
 
 
 class AgentGrowthController(BaseController):
+    def _executor_view(self):
+        registry = self.engine.agent_executors
+        return {"ok": True, "default": registry.default_id, "record_text": registry.record_text,
+                "items": registry.describe(), "policy": registry.policy, "legacy": registry.legacy,
+                "models": registry.models, "routing_prompt": registry.routing_prompt}
+
+    async def api_agent_executors(self):
+        guard = self._guard()
+        return guard if guard is not None else json_response(self._executor_view())
+
+    async def api_agent_executors_test(self):
+        body = await request.json(default={})
+        payload = body if isinstance(body, dict) else {}
+        guard = self._guard(payload)
+        if guard is not None:
+            return guard
+        kind = payload.get("id")
+        if kind not in LOCAL_EXECUTORS:
+            return json_response({"ok": False, "reason": "未知的本地执行器"})
+        if getattr(self, "_agent_probe_running", False):
+            return json_response({"ok": False, "reason": "已有检测正在进行，请稍后重试。"})
+        self._agent_probe_running = True
+        try:
+            registry = self.engine.agent_executors
+            if registry is None:
+                result = await probe_local_connection(kind)
+            else:
+                result = await probe_local_connection(kind, registry=registry)
+            return json_response(result)
+        finally:
+            self._agent_probe_running = False
+
+    async def api_agent_executors_save(self):
+        body = await request.json(default={})
+        payload = body if isinstance(body, dict) else {}
+        guard = self._guard(payload)
+        if guard is not None:
+            return guard
+        enabled = payload.get("enabled")
+        default = payload.get("default")
+        if (not isinstance(enabled, list) or any(item not in LOCAL_EXECUTORS for item in enabled)
+                or default not in ["astrbot", *enabled]):
+            return json_response({"ok": False, "reason": "执行器设置无效"})
+        if enabled and not self.engine.owner_user_id():
+            return json_response({"ok": False, "reason": "请先在 Agent 设置中配置主人账号。"})
+        settings = dict(enabled=enabled, default=default, record_text=True,
+                        models=payload.get("models", {}), routing_prompt=payload.get("routing_prompt", ""))
+        if 'policy' in payload:
+            try:
+                raw = payload['policy']
+                if isinstance(raw, dict) and raw.get('permission') == 'danger-full-access':
+                    session = str(payload.get('confirm_session') or '')
+                    owner = self.engine.owner_user_id()
+                    if (not owner or payload.get('confirm_owner') != owner or ':' not in session
+                            or not self.engine.is_enabled(session)):
+                        raise ValueError('请选中主人所在平台的已启用会话，核对主人账号后再确认完全访问')
+                    raw = {**raw, 'full_scope': {'platform': session.partition(':')[0], 'owner': owner}}
+                policy = dispatch_policy({**(raw or {}), 'choose': bool(enabled)}, enabled)
+            except ValueError as exc:
+                return json_response({'ok': False, 'reason': str(exc)})
+            if policy['permission'] == 'danger-full-access' and payload.get('confirm_full') is not True:
+                return json_response({'ok': False, 'reason': '完全访问必须先确认风险'})
+            if not self.engine.owner_user_id() and policy['access'] == 'owner':
+                return json_response({'ok': False, 'reason': '请先配置主人账号'})
+            settings['policy'] = policy
+        elif not self.engine.agent_executors.legacy:
+            return json_response({'ok': False, 'reason': '请刷新页面后保存，不能覆盖现有使用范围'})
+        await self.engine.configure_agent_executors(settings)
+        return json_response(self._executor_view())
+
+    async def api_agent_task_detail(self):
+        guard = self._guard()
+        if guard is not None:
+            return guard
+        query = request.query
+        task_id = str(query.get("task_id") or "").strip()
+        session = str(query.get("session") or "").strip()
+        registry = self.engine.agent_executors
+        visible_sessions = self._memory_sessions(query.get("scope"))
+        if not session or session not in visible_sessions or not re.fullmatch(r"[\w-]{1,128}", task_id):
+            return json_response({"ok": False, "reason": "任务不在当前会话范围内。"})
+        view = await registry.get_status(session, task_id)
+        if not view:
+            return json_response({"ok": False, "reason": "任务不存在或不属于该会话。"})
+        before = min(2**63 - 1, _positive_int(query.get("before"), 0))
+        rows = await self.db.call("list_agent_task_text", session, task_id, before=before, now=time.time())
+        history = [] if before else await self.db.call("agent_task_events", session, task_id)
+        for event in history:
+            if event.get("kind") == "task":
+                event["status_label"] = TASK_STATUS_LABELS.get(event["status"], event["status"])
+        extra = {}
+        if not before:
+            view['self_id'] = str(self.engine.group_roles(session).get('self_id') or '')
+            report = await self.db.call('kv_get', 'agent-terminal-report:' + task_id) or {}
+            quality = report.get('quality') or {}
+            extra = dict(artifacts=await registry.get_artifacts(session, task_id),
+                         review=report.get('review_status', ''),
+                         delivery={key: report.get(key) for key in ('report_status', 'attachment_status', 'manual_result')},
+                         quality={k: quality.get(k) for k in ('decision', 'issues', 'fix', 'evidence')})
+            if query.get('chain') == '1':
+                chain = await self.db.call('list_agent_tasks', session_id=session, chain_root=view['chain_root'], limit=200)
+                extra['chain'] = [row['task_id'] for row in reversed(chain)]
+                recent = await self.db.call('list_agent_tasks', session_ids=tuple(visible_sessions), limit=200)
+                extra['recent'] = [{k: entry[k] for k in ('id', 'chain_root', 'session', 'initiator', 'started_at',
+                                    'goal', 'status', 'executor_id', 'status_label', 'autonomous')}
+                                   for entry in map(task_view, recent)]
+        return json_response({**extra, "ok": True, "task": view, "history": history, "text": rows[:20],
+                              "record_text": registry.record_text, "next": rows[19]["seq"] if len(rows) > 20 else 0})
+
+    async def api_agent_task_text_purge(self):
+        body = await request.json(default={})
+        payload = body if isinstance(body, dict) else {}
+        guard = self._guard(payload)
+        if guard is not None:
+            return guard
+        if payload.get("confirm") is not True:
+            return json_response({"ok": False, "reason": "请确认删除执行正文。"})
+        try:
+            await self.engine.purge_agent_task_text()
+        except ValueError as exc:
+            return json_response({"ok": False, "reason": str(exc)})
+        return json_response({"ok": True})
+
+    async def api_agent_report_check(self):
+        body = await request.json(default={})
+        payload = body if isinstance(body, dict) else {}
+        guard = self._guard(payload)
+        if guard is not None:
+            return guard
+        ok = await self.db.call('check_agent_report', str(payload.get('task_id') or '').strip(),
+                                payload.get('report_status'), payload.get('updated_at'), payload.get('result'))
+        if not ok:
+            return json_response({'ok': False, 'reason': '汇报状态已变化或无法核查，请刷新后重试。'})
+        return json_response({'ok': True})
+
     async def api_agent_task_stop(self):
         body = await request.json(default={})
         payload = body if isinstance(body, dict) else {}
@@ -544,7 +683,7 @@ class AgentGrowthController(BaseController):
                 item["use_count"], item["last_used_at"] = usage_map[item["skill_id"]]
         for row in stored or []:
             skill = skill_policy.from_row(row)
-            if skill is None or skill.skill_id in builtin_ids:
+            if skill is None or skill.skill_id in builtin_ids or skill.scope.startswith('learning:'):
                 continue
             if skill.builtin:
                 # 库里的 official 行只是迁移镜像；真相是 skills/*.md
@@ -562,7 +701,39 @@ class AgentGrowthController(BaseController):
         guard = self._guard()
         if guard is not None:
             return guard
-        return json_response(await self.engine.learning_section())
+        sid = self._scope(request.query.get('session', ''))
+        data = await self.engine.learning_section()
+        allowed = self.engine.is_enabled(sid)
+        rows = await agent_learning.growth(self.engine, sid) if allowed else []
+        counts = {key: sum(r['status'] == key for r in rows) for key in data['counts']}
+        data.update(recent=rows, total=len(rows), counts=counts, session=sid,
+                    note=self.engine._learning_note(counts, [], {}))
+        visible = []
+        for skill in data['skills']:
+            if not skill.get('scope', '').startswith('learning:'):
+                visible.append(skill)
+            elif allowed and await agent_learning.flow_parent(self.engine, sid, skill_policy.from_row(skill)):
+                visible.append(skill)
+        data['skills'] = visible
+        data['skill_counts'] = {k: sum(s['status'] == k for s in data['skills']) for k in data['skill_counts']}
+        data['last_tidy'] = {'at': data['last_tidy'].get('at')}
+        if allowed:
+            data['last_analysis'] = await self.db.call('kv_get', 'reflection:last:' + self.engine.scope_id(sid))
+            state = await self.engine.load_state(self.engine.state_key(sid), cold_start=False)
+            data['last_reflection'] = getattr(state, 'skill_reflect_at', 0)
+        return json_response(data)
+
+    async def api_learning_change(self):
+        body = await request.json(default={})
+        if not isinstance(body, dict):
+            return json_response({'ok': False}, status_code=400)
+        guard = self._guard(body)
+        if guard is not None:
+            return guard
+        sid = self._scope(str(body.get('session') or ''))
+        key = str(body.get('experience_id') or '')
+        ok = await agent_learning.manage(self.engine, sid, key, body.get('revision'), body.get('action'))
+        return json_response({'ok': ok, 'reason': '' if ok else '范围、版本或证据已变化，未执行。'})
 
     async def api_skill_status(self):
         """页面上管理一个 skill：``{skill_id, action}``，action 为 promote / revoke。"""
@@ -574,9 +745,11 @@ class AgentGrowthController(BaseController):
             payload = await request.json()
         except Exception:
             payload = {}
-        skill_id = str((payload or {}).get("skill_id") or "")
+        if not isinstance(payload, dict):
+            return json_response({'ok': False}, status_code=400)
+        skill_id = str(payload.get("skill_id") or "")
         action = str((payload or {}).get("action") or "promote")
-        result = await self.engine.set_skill_status(skill_id, action)
+        result = await self.engine.set_skill_status(skill_id, action, session_id=self._scope(payload.get('session')))
         return json_response(result, status_code=200 if result.get("ok") else 400)
 
     @staticmethod
@@ -693,7 +866,7 @@ class AgentGrowthController(BaseController):
         guard = self._guard(payload)
         if guard is not None:
             return guard
-        result = await self.engine.delete_skill(str(payload.get("skill_id") or ""))
+        result = await self.engine.delete_skill(str(payload.get('skill_id') or ''), session_id=self._scope(payload.get('session')))
         return json_response(result, status_code=200 if result.get("ok") else 400)
 
     async def api_knowledge_tidy(self):

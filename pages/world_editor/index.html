@@ -241,25 +241,23 @@
         <section id="tab-agent" class="tab">
           <div id="agent-head" class="agent-head"></div>
 
-          <!-- Agent 分栏页签：基础工具 / 外部工具与MCP / 运行概览 / 任务与产物 / 学习 / 插件草稿 / 工具调用 -->
+          <!-- Agent 页面导航 -->
           <div class="seg" id="agent-seg">
-            <button class="seg-item on" data-seg="tools" type="button">基础工具</button>
-            <button class="seg-item" data-seg="external" type="button">外部工具 / MCP</button>
-            <button class="seg-item" data-seg="overview" type="button">运行概览</button>
-            <button class="seg-item" data-seg="work" type="button">任务与产物</button>
-            <button class="seg-item" data-seg="learning" type="button">学习</button>
-            <button class="seg-item" data-seg="drafts" type="button">插件草稿</button>
-            <button class="seg-item" data-seg="runs" type="button">工具调用</button>
+            <button class="seg-item on" data-seg="work" type="button">工作中心</button>
+            <button class="seg-item" data-seg="learning" type="button">成长中心</button>
+            <button class="seg-item" data-seg="executors" type="button">执行设置</button>
+            <button class="seg-item" data-seg="overview" type="button">管理</button>
+            <div class="agent-subnav hidden" id="agent-management">
+              <button class="seg-item" data-seg="overview" type="button">运行概览</button>
+              <button class="seg-item" data-seg="tools" type="button">SOLIS 工具</button>
+              <button class="seg-item" data-seg="drafts" type="button">插件草稿</button>
+              <button class="seg-item" data-seg="runs" type="button">调用记录</button>
+            </div>
           </div>
 
-          <!-- 基础工具与协作策略 -->
-          <section id="agent-pane-tools" class="seg-pane">
+          <!-- SOLIS 内置工具 -->
+          <section id="agent-pane-tools" class="seg-pane hidden">
             <div id="agent-tools-panel"></div>
-          </section>
-
-          <!-- 外部插件与 MCP 工具（带搜索与来源筛选） -->
-          <section id="agent-pane-external" class="seg-pane hidden">
-            <div id="agent-external-panel"></div>
           </section>
 
           <!-- 运行概览：开工条件、运行参数、工具计数、记忆范围与语义索引 -->
@@ -268,8 +266,13 @@
           </section>
 
           <!-- 任务与产物：两块分开列（任务一卡、产物一卡） -->
-          <section id="agent-pane-work" class="seg-pane hidden">
+          <section id="agent-pane-work" class="seg-pane">
             <div id="agent-work" class="agent-cards"></div>
+            <section id="agent-task-detail" class="hidden agent-trace-page" aria-label="任务执行记录"></section>
+          </section>
+
+          <section id="agent-pane-executors" class="seg-pane hidden">
+            <div id="agent-executor-settings" class="agent-trace-page"></div>
           </section>
 
           <!-- 学习：学到什么（经验逐条列）+ 技能 -->
@@ -1178,19 +1181,24 @@
                   class="ui-filter-search"
                   placeholder="搜索日志内容、原因或工具名（输入即时过滤，回车检索历史）"
                 />
-                <div id="log-cat-pills" class="ui-filter-pills">
-                  <button type="button" class="ui-filter-pill active" data-log-cat="all">全部</button>
-                  <button type="button" class="ui-filter-pill" data-log-cat="chat">对话与决策</button>
-                  <button type="button" class="ui-filter-pill" data-log-cat="action">动作与工具</button>
-                  <button type="button" class="ui-filter-pill" data-log-cat="event">事件剧情</button>
-                  <button type="button" class="ui-filter-pill" data-log-cat="memory">记忆与画像</button>
-                  <button type="button" class="ui-filter-pill" data-log-cat="warn">异常与跳过</button>
+                <div class="log-category-filter">
+                  <span class="muted">类别（可多选）</span>
+                  <div id="log-cat-pills" class="ui-filter-pills">
+                    <button type="button" class="ui-filter-pill active" data-log-preset="important" aria-pressed="true">重点</button>
+                    <button type="button" class="ui-filter-pill" data-log-preset="all" aria-pressed="false">全部</button>
+                    <button type="button" class="ui-filter-pill active" data-log-cat="chat" aria-pressed="true">对话与决定</button>
+                    <button type="button" class="ui-filter-pill" data-log-cat="action" aria-pressed="false">执行过程</button>
+                    <button type="button" class="ui-filter-pill" data-log-cat="life" aria-pressed="false">生活状态</button>
+                    <button type="button" class="ui-filter-pill" data-log-cat="event" aria-pressed="false">事件与剧情</button>
+                    <button type="button" class="ui-filter-pill" data-log-cat="memory" aria-pressed="false">记忆与关系</button>
+                    <button type="button" class="ui-filter-pill active" data-log-cat="warn" aria-pressed="true">异常与未完成</button>
+                  </div>
                 </div>
               </div>
               <div class="memory-filter-row memory-filter-subrow">
                 <div class="memory-select-group">
                   <label class="memory-inline-select">
-                    <span class="muted">精确类型</span>
+                    <span class="muted">事件类型</span>
                     <select id="log-type"></select>
                   </label>
                   <label class="memory-inline-select">
@@ -1596,6 +1604,7 @@
     <script defer src="./js/11-tab-settings.js"></script>
     <script defer src="./js/12-tab-debug-presets.js"></script>
     <script defer src="./js/13-tab-agent-topics.js"></script>
+    <script defer src="./js/13a-agent-workspace.js"></script>
     <script defer src="./js/14-tab-memes.js"></script>
     <script defer src="./js/15-boot.js"></script>
   </body>

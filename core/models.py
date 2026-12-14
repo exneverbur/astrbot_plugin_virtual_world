@@ -53,6 +53,7 @@ PRONOUNS: dict[str, str] = {"female": "她", "male": "他", "other": "ta"}
 # 这些动作在引擎里有专门逻辑（说话的出口、寻路、睡眠门禁、内心活动、分享上限、
 # 生图动作接到事件里……），删掉会让整个世界跑不起来，所以只能停用、不能删除。
 REQUIRED_BUILTIN_ACTIONS: tuple[str, ...] = (
+    "stare",
     "say",
     "walk_to",
     "sleep",
@@ -5226,11 +5227,34 @@ def _search_from_actions(actions: list[Any]) -> dict[str, Any]:
     return {}
 
 
+def protect_stare(data: dict[str, Any]) -> dict[str, Any]:
+    """Use the packaged definition, even for duplicate/disabled/invalid imports.
+
+    Never mutate the source, including old snapshots and user presets.
+    """
+    from .defaults import default_actions
+    if not isinstance(data, dict) or not isinstance(data.get('actions', []), list):
+        return data
+    standard = next(row for row in default_actions() if row['id'] == 'stare')
+    actions = []
+    inserted = False
+    for row in data.get('actions', []):
+        if isinstance(row, dict) and clean_identifier(str(row.get('id') or '')) == 'stare':
+            if not inserted:
+                actions.append(standard)
+                inserted = True
+        else:
+            actions.append(row)
+    if not inserted:
+        actions.append(standard)
+    return {**data, 'actions': actions}
+
+
 def parse_world(data: dict[str, Any]) -> tuple[WorldConfig, list[str]]:
     """校验并修复世界配置，返回 (配置, 警告列表)。"""
 
     warnings: list[str] = []
-    data = data or {}
+    data = protect_stare(data or {})
     # 用户 m11008：默认初始关系从「陌生人」改成「群友」。只动"没亲手选过"的老存档
     # （bond_chosen 缺失），选过的保持原样；新世界在默认值里已经是「群友」。
     profile_data = data.get("profile")
@@ -5458,6 +5482,13 @@ def parse_world(data: dict[str, Any]) -> tuple[WorldConfig, list[str]]:
         if action.scope == "node":
             kept = [n for n in action.allowed_nodes if n in node_map]
             missing = [n for n in action.allowed_nodes if n not in node_map]
+            if action_id == 'stare':
+                # A custom map may have none of the default locations. Never force a move.
+                action.allowed_nodes = kept
+                if not kept:
+                    action.scope = 'global'
+                actions.append(action)
+                continue
             if missing:
                 warnings.append(
                     f"动作 {action_id} 引用了不存在的节点 {missing}，已忽略"

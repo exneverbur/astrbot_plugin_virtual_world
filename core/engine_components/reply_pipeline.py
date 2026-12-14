@@ -61,7 +61,7 @@ from .. import agent_artifacts as agent_files
 from .. import agency as agency_rules
 from .. import intention_policy
 from .. import commitments as commitment_rules
-from .. import agent_tasks as agent_ledger
+from .. import agent_tasks as agent_ledger, agent_supervision as supervision
 from .. import experience_ledger
 from ..calltrace import CallTrace
 from .. import tool_catalog
@@ -1628,29 +1628,33 @@ class ReplySubsystem(EngineComponent):
         if not self._passes_safety(ctx.text):
             return ReplyOutcome(ok=False, error="命中内容安全屏蔽词")
 
-        # 她正在干活时又来了新指令（用户 m10183）：
-        # 「算了 / 别弄了」→ 给任务打一个叫停标记（真正停下发生在任务循环下一步开头，
-        #   这样收尾和回执都能正常落库）；「改成 / 顺便」→ 把要求并进目标。
-        # 这一句要当场回她一句，否则用户会觉得"说了等于没说"。
-        if self.agent_task_busy(ctx.session_id):
-            control = self._agent_control_phrase(ctx.text)
-            if control == "cancel":
-                applied = self.request_agent_task_control(ctx.session_id, cancel=True)
-                if applied.get("ok"):
-                    self._log("info", f"[virtual_world] 用户叫停任务 {applied.get('task_id')}")
-                    return ReplyOutcome(
-                        ok=True,
-                        messages=["好，我这就停——前面做过的都还留着。"],
-                    )
-            elif control == "amend":
-                amend = self._agent_amend_text(ctx.text)
-                applied = self.request_agent_task_control(ctx.session_id, amend=amend)
-                if applied.get("ok"):
-                    self._log("info", f"[virtual_world] 用户改口：{amend[:60]}")
-                    return ReplyOutcome(
-                        ok=True,
-                        messages=[f"行，我按新的来：{amend[:40]}"],
-                    )
+        # Only the initiator or account owner may steer this exact live task.
+        tid = self.agent_task_id(ctx.session_id)
+        if tid and ctx.user_id:
+            task = await self.db.call('get_agent_task', tid)
+            cp = agent_ledger.checkpoint_of(task)
+            owner = self.is_owner(ctx.user_id)
+            if (task and task.get('session_id') == ctx.session_id and
+                    (owner or (ctx.user_id == cp.get('requested_by') and
+                               self.agent_executors.permits('member', ctx.user_id, ctx.session_id)))):
+                intent = await supervision.ask(self, ctx.session_id, 'control', {
+                    'goal': task.get('goal'), 'utterance': ctx.text})
+                choice = intent.get('intent')
+                amendment = supervision.short(intent.get('amend'), 200)
+                if choice == 'clarify':
+                    question = supervision.short(intent.get('question'), 280)
+                    return ReplyOutcome(ok=True, messages=[question] if question else [])
+                if (choice == 'cancel' or (choice == 'amend' and amendment and amendment in ctx.text)):
+                    if (self.agent_task_id(ctx.session_id) != tid or not self.is_enabled(ctx.session_id)
+                            or not (self.is_owner(ctx.user_id) or (ctx.user_id == cp.get('requested_by')
+                                    and self.agent_executors.permits('member', ctx.user_id, ctx.session_id)))):
+                        return ReplyOutcome(ok=True, messages=[])
+                    applied = self.request_agent_task_control(ctx.session_id, cancel=choice == 'cancel',
+                                                              amend=amendment if choice == 'amend' else '')
+                    line = await supervision.notice(self, ctx.session_id, operation=choice,
+                        accepted=applied['ok'], status=applied.get('status'), reason=applied.get('reason'),
+                        fact='这里只确认是否接收控制请求，不代表任务已停止或完成')
+                    return ReplyOutcome(ok=True, messages=[line] if line else [])
 
         # 压测护栏：本小时被动回复额度用完了就接管但静默（不落回主人格）
         async with self.session_state(ctx.session_id) as state:

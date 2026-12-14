@@ -5782,7 +5782,7 @@ class StateVitalsSubsystem(EngineComponent):
             return 0
         if removed > 0:
             self._log(
-                "info",
+                "debug",
                 f"回收孤儿决策批次：删掉 {removed} 行（非终态、超过 1 小时、"
                 f"无出站分段、无决策输入）",
             )

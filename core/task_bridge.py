@@ -1,22 +1,4 @@
-"""VW 侧处理 Agent 的追问（P1-4）：自己答 / 改目标 / 暂缓 / 取消。
-
-为什么不让"一问就转发给用户"：Agent 缺的常常不是用户才知道的事——会话、地点、
-现在几点、今天天气、她的画像、刚才聊过什么，这些 VW 自己就有。把这类问题丢给用户，
-既打扰人，也把"她该自己决定的事"推给了别人（方案 §7.3）。
-
-这份模块只做**判定**（纯函数，不调模型、不写库）：
-
-* :func:`decide` —— 给定问题 + VW 手上已知的事实（``facts``，名字→值）：
-  - 能答：事实里有对应的一条 → ``answer``；
-  - 已答过：检查点里记着同一个问题的答案 → 直接复用（**不重复确认**）；
-  - 答不了：``defer``（P2 才真去问用户；这一版只是"先搁着"，到期收尾）；
-  - 问题本身不该问（涉及权限/隐私/越权）：``cancel``；
-* :func:`match_fact` —— 问题里出现事实的名字或同义词就认作"能答"。
-
-**不做**：不猜用户偏好、不替用户授权、不在这一层发消息。这几条是 P2 的事，
-而且必须由真实的发送回执与作用域校验支撑。
-"""
-
+"""追问状态和预算；语义判断统一由 agent_supervision 调用人格模型。"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -34,30 +16,6 @@ DECISION_LABELS = {
     DECISION_CANCEL: "不做了",
     DECISION_ASK_USER: "问她/他",
 }
-
-#: 一看就不该由 Agent 来问的（越权 / 隐私 / 让她替用户做决定）
-_FORBIDDEN_MARKS = (
-    "密码",
-    "密钥",
-    "身份证",
-    "银行卡",
-    "授权码",
-    "别人的聊天",
-    "私聊内容",
-    "把消息发到",
-    "删掉所有",
-)
-
-#: 事实名 → 问题里可能出现的写法（同义词越多，越少无谓的追问）
-_FACT_ALIASES: dict[str, tuple[str, ...]] = {
-    "session": ("会话", "哪个群", "在哪说", "发到哪"),
-    "node": ("在哪", "地点", "地方", "位置"),
-    "time": ("几点", "现在时间", "什么时候", "今天几号"),
-    "weather": ("天气", "下雨", "几度", "温度"),
-    "persona": ("她叫", "名字", "怎么称呼", "人设"),
-    "tone": ("语气", "口吻", "怎么说"),
-}
-
 
 @dataclass(frozen=True)
 class Decision:
@@ -92,51 +50,6 @@ class Decision:
 
 def _text(value: Any) -> str:
     return str(value or "").strip()
-
-
-def looks_forbidden(question: str) -> bool:
-    """这句是不是在问"不该由她打听"的东西。"""
-
-    body = _text(question)
-    return any(mark in body for mark in _FORBIDDEN_MARKS)
-
-
-def match_fact(question: str, facts: Mapping[str, Any] | None) -> tuple[str, str]:
-    """在问题里找一条已知事实；返回 ``(事实名, 值)``，找不到就是 ``("", "")``。
-
-    先按事实名本身匹配，再按同义词。**只认明确写进去的事实**——没写就不算知道。
-    """
-
-    body = _text(question)
-    if not body:
-        return "", ""
-    for name, value in (facts or {}).items():
-        key = _text(name)
-        if not key or not _text(value):
-            continue
-        if key in body or key in question:
-            return key, _text(value)
-    for name, aliases in _FACT_ALIASES.items():
-        value = _text((facts or {}).get(name))
-        if not value:
-            continue
-        for alias in aliases:
-            if alias in body:
-                return name, value
-    return "", ""
-
-
-def already_answered(question: str, checkpoint: Mapping[str, Any] | None) -> str:
-    """检查点里记着的、同一问题的答案（有就复用，不重复确认）。"""
-
-    body = _text(question)
-    pairs = (checkpoint or {}).get("vw_answers") or {}
-    if not isinstance(pairs, Mapping):
-        return ""
-    for asked, answer in pairs.items():
-        if _text(asked) == body and _text(answer):
-            return _text(answer)
-    return ""
 
 
 def remember_answer(checkpoint: Mapping[str, Any] | None, question: str, answer: str) -> dict[str, Any]:
@@ -200,55 +113,6 @@ def should_ask(
     if not _text(target_session):
         return AskVerdict(False, ASK_NO_TARGET, stated, limit)
     return AskVerdict(True, ASK_OK, stated, limit)
-
-
-def decide(
-    question: str,
-    *,
-    facts: Mapping[str, Any] | None = None,
-    checkpoint: Mapping[str, Any] | None = None,
-    allow_ask_user: bool = False,
-) -> Decision:
-    """VW 的决定：自己答 / 先搁着 / 不做了 / （P2）问她。
-
-    ``allow_ask_user=False``（P1-4 的默认）时，本该问用户的会退成 ``defer``——
-    这一版**不真去打扰人**，但也不会假装答了。
-    """
-
-    body = _text(question)
-    if not body:
-        return Decision(DECISION_CANCEL, reason="Agent 没写出要问什么，这件事没法继续")
-    if looks_forbidden(body):
-        return Decision(
-            DECISION_CANCEL,
-            reason="这个问题不该问她：涉及不该打听的东西（密码/凭据/别人的私事）",
-        )
-    remembered = already_answered(body, checkpoint)
-    if remembered:
-        return Decision(
-            DECISION_ANSWER,
-            answer=remembered,
-            reason="之前答过同一个问题，直接复用（不重复确认）",
-            resolved_from="checkpoint",
-        )
-    name, value = match_fact(body, facts)
-    if name and value:
-        return Decision(
-            DECISION_ANSWER,
-            answer=value,
-            reason=f"她手上就有这个信息（{name}）",
-            fact=name,
-            resolved_from="fact",
-        )
-    if allow_ask_user:
-        return Decision(
-            DECISION_ASK_USER,
-            reason="她不知道，但可以问一句（这一版还没接发送）",
-        )
-    return Decision(
-        DECISION_DEFER,
-        reason="她不知道，也没有可以问的人；先搁着，到期再收尾",
-    )
 
 
 @dataclass(frozen=True)

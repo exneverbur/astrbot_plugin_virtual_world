@@ -12,7 +12,7 @@ from astrbot.api.event import MessageChain
 from astrbot.api.message_components import At, File, Image, Plain, Record
 
 from ..core.agent_artifacts import guess_mime as _guess_mime
-from ..core.ports import CardResult, PokeResult, SEND_ACCEPTED, SEND_FAILED, SendReceipt
+from ..core.ports import CardResult, PokeResult, SEND_ACCEPTED, SEND_FAILED, SEND_UNKNOWN, SendReceipt
 from ..protocol import _result_message_ids, _sendable_images
 
 if TYPE_CHECKING:
@@ -349,9 +349,9 @@ class AstrBotMessenger:
         """
 
         try:
-            return await self.engine.revive_temp_sessions(session_ids)
+            return await self.plugin.engine.revive_temp_sessions(session_ids)
         except Exception as exc:  # noqa: BLE001 - 复位失败不连累启用动作
-            self.logger.debug(f"[virtual_world] 临时会话没复位：{exc}")
+            self.plugin.logger.debug(f"[virtual_world] 临时会话没复位：{exc}")
             return 0
 
     async def send_mention(
@@ -544,6 +544,25 @@ class AstrBotMessenger:
             segments=len(texts),
             sent_segments=len(sent),
         )
+
+    async def send_report_text(self, session_id: str, text: str) -> SendReceipt:
+        """一次汇报只调用一次原会话。异常不证明消息未投出，不能换通道再试。"""
+        if self.blocked(session_id):
+            return SendReceipt(target=session_id, status=SEND_FAILED, error='消息通道冷却中')
+        try:
+            result = await self.plugin.context.send_message(
+                session_id, MessageChain(chain=[Plain(text=text)])
+            )
+        except Exception as exc:
+            self.mark_failed(session_id, exc)
+            return SendReceipt(target=session_id, status=SEND_UNKNOWN, error=type(exc).__name__)
+        if result is False:
+            return SendReceipt(target=session_id, status=SEND_FAILED, error='宿主未找到目标平台')
+        ids = _result_message_ids(result)
+        if result is not True and not ids:
+            return SendReceipt(target=session_id, status=SEND_UNKNOWN, error='缺少宿主回执')
+        self.mark_sent(session_id)
+        return SendReceipt(target=session_id, status=SEND_ACCEPTED, platform_message_ids=ids, sent_segments=1)
 
     async def send_text(self, session_id: str, messages: list[str]) -> SendReceipt:
         texts = [m for m in messages if m and str(m).strip()]

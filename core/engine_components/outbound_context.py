@@ -1849,6 +1849,10 @@ class OutboundContextSubsystem(EngineComponent):
                     await self.db.call("finalize_segment_exposure", row["segment_id"],
                         now=self._now())
                 cursor = rows[-1]["next_cursor"]
+        try:
+            await self.db.call('recover_agent_reports', self._now())
+        except Exception as exc:
+            self._log('warning', f'Agent 汇报恢复失败：{exc}')
         # B3：顺路把上次没落终态的 Agent 任务按 interrupted 收尾。挂在**这一条既有的
         # 启动恢复路径**上（`main.initialize()` 会调它），所以不新增启动钩子、
         # 也不改 main.py；总开关关着时它什么都不碰（见 `recover_agent_tasks`）。
@@ -1936,14 +1940,15 @@ class OutboundContextSubsystem(EngineComponent):
             if await self.prepare_topic_reply(outcome, target, [text], validate_only=True):
                 if await self.db.call("begin_segment_send", f"{prefix}:{index}", now=self._now()):
                     try:
-                        result = as_receipt(await self.messenger.send_text(target, [text]), target=target)
+                        result = (await self._send_report_text(target, text) if outcome.agent_report_id
+                                  else as_receipt(await self.messenger.send_text(target, [text]), target=target))
                         status, ids = result.status, result.platform_message_ids
                         detail = str(getattr(result, 'error', '') or '')
                         if detail:
                             errors.append(detail)
                         via_temp = via_temp or bool(getattr(result, 'via_temp', False))
                     except Exception as exc:
-                        status = SEND_UNKNOWN if isinstance(exc, (TimeoutError, ConnectionError)) else SEND_FAILED
+                        status = SEND_UNKNOWN if outcome.agent_report_id or isinstance(exc, (TimeoutError, ConnectionError)) else SEND_FAILED
                         errors.append(f"{type(exc).__name__}: {exc}")
                 else:
                     existing = await self._decision_segments(outcome.decision_id)
@@ -3335,8 +3340,160 @@ class OutboundContextSubsystem(EngineComponent):
             side_effects={"producer": "attempted"}, now=self._now())
         return True
 
+    async def _send_report_text(self, target: str, text: str) -> SendReceipt:
+        """Unlike legacy bool ports, an absent or inconsistent receipt cannot authorize replay."""
+        try:
+            send_once = getattr(self.messenger, 'send_report_text', None)
+            raw = (await send_once(target, text) if callable(send_once)
+                   else await self.messenger.send_text(target, [text]))
+            receipt = as_receipt(raw, target=target)
+            parts = receipt.segment_receipts
+            if (raw is None or receipt.partial or receipt.target != target or receipt.segments != 1
+                    or (parts and (len(parts) != 1 or parts[0].get('index') != 0
+                                   or parts[0].get('status') != receipt.status))
+                    or (receipt.status == SEND_FAILED and (receipt.platform_message_ids or receipt.sent_segments
+                        or any(p.get('platform_message_ids') or p.get('platform_message_id') for p in parts)
+                        or (raw is not False and not isinstance(raw, SendReceipt))))):
+                return SendReceipt(target=target, status=SEND_UNKNOWN, error='缺少可靠的逐段回执')
+            return receipt
+        except Exception as exc:
+            return SendReceipt(target=target, status=SEND_UNKNOWN, error=type(exc).__name__)
+
+    def schedule_agent_report_retry(self, now: float) -> None:
+        """One bounded background sweep; shutdown cancels it with other reports."""
+        if not self.agent_action_enabled() or self.messenger is None:
+            return
+        active = getattr(self, '_agent_retry_job', None)
+        if (active and not active.done()) or now < getattr(self, '_agent_retry_after', 0):
+            return
+        self._agent_retry_after = now + 30
+        jobs = getattr(self, '_background_agent_reports', None)
+        if jobs is None:
+            jobs = self._background_agent_reports = set()
+
+        async def sweep() -> None:
+            try:
+                await self.retry_agent_report(now)
+            except Exception as exc:
+                self._log('warning', f'Agent 汇报重试巡检失败：{exc}')
+
+        job = self._agent_retry_job = asyncio.create_task(sweep(), name='vw-agent-report-retry')
+        jobs.add(job)
+        job.add_done_callback(jobs.discard)
+
+    async def _save_report_receipt(self, key: str, record: dict, phase: str, reason: str = '') -> None:
+        now = self._now()
+        record.update(report_status=phase, updated_at=now, reason=reason)
+        record.pop('retry_at', None)
+        if phase == 'failed' and record.get('segment_id'):
+            retries = record.get('retries', 0)
+            if retries < 2:
+                record['retry_at'] = now + (60, 300)[retries]
+            else:
+                self._log('warning', f'{key} 汇报补发已达上限，需人工核对：{reason}')
+        await self.db.call('kv_set', key, record)
+
+    async def retry_agent_report(self, now: float) -> None:
+        """Retry immutable outbox text, never the review, its tools or its attachments."""
+        record = await self.db.call('claim_agent_report_retry', now)
+        if not record:
+            return
+        task_id = record.pop('task_id')
+        key = f'agent-terminal-report:{task_id}'
+        target, decision_id = record.get('session_id'), record.get('decision_id')
+        try:
+            task = await self.db.call('get_agent_task', task_id)
+            if (not target or not decision_id or not record.get('segment_id')
+                    or not self.agent_action_enabled() or self.messenger is None
+                    or not self.is_enabled(target) or not self.delivery_usable(target)
+                    or not agent_ledger.is_terminal(task) or task['session_id'] != target
+                    or task['status'] != record['status'] or task['status'] == agent_ledger.TASK_CANCELLED):
+                return await self._save_report_receipt(key, record, 'blocked', 'task_or_target_changed')
+            decision = await self.db.call('get_decision', decision_id)
+            rows = await self.db.call('list_outbox_segments', decision_id=decision_id, limit=2)
+            row = rows[0] if len(rows) == 1 else None
+            phase_id = record.get('phase_id')
+            frozen = await self.db.call('kv_get', f'generation-phase:{phase_id}') if phase_id else None
+            if (not row or row['segment_id'] != record['segment_id'] or row['target_session_id'] != target
+                    or not row['text'] or (row['topic_mappings'] and not phase_id) or not decision or not decision['outbox_sealed']
+                    or decision['session_id'] != target or decision['scope_id'] != self.topic_scope(target)
+                    or self._report_binding(task_id, row, frozen) != record.get('binding')):
+                return await self._save_report_receipt(key, record, 'blocked', 'outbox_changed')
+            if row['status'] in (SEND_ACCEPTED, SEND_DELIVERED):
+                return await self._save_report_receipt(key, record, 'accepted', 'outbox_confirmed')
+            if (row['status'] != SEND_FAILED or row['attempt_count'] != record['retries']
+                    or row['platform_message_ids'] or decision['status'] != 'failed'
+                    or row['error'] == 'authorization_rejected_before_send'):
+                return await self._save_report_receipt(key, record, 'unknown', 'check_receipt')
+            segment_id = row['segment_id']
+            if phase_id:
+                context = GenerationTopicContext(**frozen)
+                segment = GeneratedSpeechSegment(segment_id.removesuffix(':0'), context, target, row['text'],
+                    decision_id if context.decision_id != decision_id else '')
+                if (context.origin_session_id != target or context.phase_id != phase_id
+                        or not await self.prepare_generated_speech(segment)):
+                    return await self._save_report_receipt(key, record, 'blocked', 'generation_not_authorized')
+                delivery = self._generation_delivery(segment)
+            else:
+                delivery = ReplyOutcome(ok=True, decision_id=decision_id)
+            if not await self.db.call('begin_segment_send', segment_id, now=self._now()):
+                return await self._save_report_receipt(key, record, 'unknown', 'outbox_not_claimed')
+            try:
+                receipt = await asyncio.wait_for(self._send_report_text(target, row['text']), 60)
+            except TimeoutError:
+                receipt = SendReceipt(target=target, status=SEND_UNKNOWN, error='timeout')
+            await self.record_topic_reply_receipt(delivery, target, [row['text']], receipt,
+                segment_prefix=segment_id.removesuffix(':0'), finish=False)
+            phase = 'accepted' if receipt else receipt.status
+            await self._save_report_receipt(key, record, phase, receipt.error[:200] or phase)
+            if phase == 'accepted':
+                async with self.session_state(target) as state:
+                    self._record_spoken(state, [row['text']], origin=target)
+                    await self._log_event(state, 'bot_message', {'messages': [row['text']],
+                        'send': receipt.to_row(), 'agent_report_retry': task_id}, target=target)
+        except (Exception, asyncio.CancelledError) as exc:
+            if record.get('report_status') == 'retrying':
+                await self._save_report_receipt(key, record, 'unknown', type(exc).__name__)
+            raise
+
+    @staticmethod
+    def _report_binding(task_id: str, row: Mapping[str, Any], frozen: dict | None) -> str:
+        fields = [task_id, row['decision_id'], row['target_session_id'], row['segment_id'], row['text'], frozen]
+        return hashlib.sha256(json.dumps(fields, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+    @staticmethod
+    def _report_phase(expected: dict[str, int], receipts: dict[str, SendReceipt], live: bool) -> str:
+        statuses = []
+        for target, count in expected.items():
+            receipt = receipts.get(target)
+            if receipt is None or receipt.segments == 0:
+                statuses.append('blocked')
+                continue
+            parts = {part.get('index'): part.get('status') for part in receipt.segment_receipts}
+            statuses.extend(parts.get(index, SEND_UNKNOWN) for index in range(count))
+        if live:
+            statuses.append(SEND_ACCEPTED)
+        confirmed = sum(status in (SEND_ACCEPTED, SEND_DELIVERED) for status in statuses)
+        if confirmed:
+            return 'accepted' if confirmed == len(statuses) else 'partial'
+        if 'blocked' in statuses or not statuses:
+            return 'blocked'
+        return 'failed' if all(status == SEND_FAILED for status in statuses) else 'unknown'
+
+    async def _block_agent_report(self, outcome: TickOutcome, reason: str) -> None:
+        if outcome.agent_report_id and not outcome.agent_report_delegated:
+            key = f'agent-terminal-report:{outcome.agent_report_id}'
+            record = await self.db.call('kv_get', key) or {}
+            if record.get('report_status') in ('pending_delivery', 'fallback_pending'):
+                await self._save_report_receipt(key, record, 'partial' if outcome.live_messages else 'blocked', reason)
+
     async def _deliver(self, outcome: TickOutcome) -> None:
         if self.messenger is None:
+            await self._block_agent_report(outcome, 'no_messenger')
+            return
+        report_id = outcome.agent_report_id if not outcome.agent_report_delegated else ''
+        if report_id and not self.delivery_usable(outcome.session_id):
+            await self._block_agent_report(outcome, 'target_disabled')
             return
         # 已经即时发出去的算"她说过话"（进日志、进聊天上下文、算主动发言冷却），
         # 但不再发一遍。
@@ -3374,6 +3531,7 @@ class OutboundContextSubsystem(EngineComponent):
             and not pending
             and not images
         ):
+            await self._block_agent_report(outcome, 'empty')
             return
         # 让她的话和调试回显按真实顺序出现：先调工具、再说话。
         # 门禁攒下的回显（被叫醒之类）发生在这轮之前，排在最前面。
@@ -3390,6 +3548,7 @@ class OutboundContextSubsystem(EngineComponent):
         if str(outcome.speech_kind or "") != "reply" and self.new_request_since(
             outcome.session_id, float(outcome.round_started_at or 0.0)
         ):
+            await self._block_agent_report(outcome, 'new_message')
             outcome.notes.append("有人刚说了新的话，这一轮本来要说的话作废了（不补发、不记账）")
             self._log(
                 "info",
@@ -3416,6 +3575,7 @@ class OutboundContextSubsystem(EngineComponent):
                 outcome.notes.append("这批话本来要发进 WebUI 测试私聊，已经拦下了")
                 self._log("warning", f"主动开口的落点是测试会话，拦下不发：{'、'.join(dropped)}")
                 if not broadcast_targets and not routed and not routed_images:
+                    await self._block_agent_report(outcome, 'webchat')
                     await self.note_delivery_skipped(
                         state,
                         outcome,
@@ -3438,6 +3598,7 @@ class OutboundContextSubsystem(EngineComponent):
             and not spoke_live
             and not self.engagement.can_speak(state)
         ):
+            await self._block_agent_report(outcome, 'cooldown')
             outcome.notes.append("冷却期内不发送")
             return
         # 调试用的动作回显不算"她说过的话"：不进聊天上下文、不计无人回应保护
@@ -3489,6 +3650,7 @@ class OutboundContextSubsystem(EngineComponent):
             all_text.setdefault(target, []).extend(messages)
         for target, refs in routed_images.items():
             all_images.setdefault(target, []).extend(refs)
+        expected = {sid: len(messages) for sid, messages in all_text.items() if messages}
         # 用户 m30450：主动私聊"没配过的地方"有日限额（world.profile.dm_daily_max，
         # 默认 3）。配额用完就不发，并在原会话说一声——别让她以为说过了。
         adhoc_targets = [str(t) for t in all_text if not self.is_enabled(str(t))]
@@ -3533,6 +3695,33 @@ class OutboundContextSubsystem(EngineComponent):
         for child_id in child_ids:
             await self.db.call('seal_outbox', child_id, now=self._now())
         await self.db.call("seal_outbox", delivery.decision_id, now=self._now())
+        report = None
+        if report_id and expected:
+            key = f'agent-terminal-report:{report_id}'
+            report = await self.db.call('kv_get', key) or {}
+            if report.get('report_status') not in ('pending_delivery', 'fallback_pending'):
+                return
+            delivery.agent_report_id = report_id
+            report.update(decision_id=delivery.decision_id, retries=0, updated_at=self._now())
+            home = outcome.session_id
+            if (report.get('session_id') == home and report.get('status') != agent_ledger.TASK_CANCELLED
+                    and expected == {home: 1} and len(spoken_now) == 1 and not spoken_live
+                    and not pending and not routed and not outcome.debug_messages and not any(all_images.values())
+                    and self.is_enabled(home)):
+                binding = all_bindings[home][0] if home in all_bindings else None
+                frozen = asdict(binding.context) if binding else None
+                if binding:
+                    report.update(phase_id=binding.context.phase_id,
+                                  decision_id=binding.delivery_decision_id or binding.context.decision_id)
+                rows = await self.db.call('list_outbox_segments', decision_id=report['decision_id'], limit=2)
+                trusted = (report.get('fallback') or (delivery.trusted_delivery and not delivery.topic_snapshot
+                           and not delivery.topic_source_snapshot and not all_bindings))
+                if (len(rows) == 1 and rows[0]['target_session_id'] == home and rows[0]['text'] == spoken_now[0]
+                        and rows[0]['status'] == 'generated' and (binding or trusted)
+                        and (not binding or rows[0]['segment_id'] == binding.segment_id + ':0')):
+                    report.update(segment_id=rows[0]['segment_id'], binding=self._report_binding(report_id, rows[0], frozen))
+            # Freeze the outbox reference before the platform side effect.
+            await self.db.call('kv_set', key, report)
         # ---- 先发：每个落点分别拿回执（计划 §5 A2）----
         text_receipts: dict[str, SendReceipt] = {}
         image_receipts: dict[str, SendReceipt] = {}
@@ -3546,12 +3735,17 @@ class OutboundContextSubsystem(EngineComponent):
                     receipts = []
                     for index, binding in enumerate(all_bindings[target]):
                         if binding is not None:
-                            item = await self.send_generated_speech(binding)
+                            if report:
+                                item = await self.send_generated_speech(binding,
+                                    sender=lambda: self._send_report_text(target, binding.text))
+                            else:
+                                item = await self.send_generated_speech(binding)
                         else:
                             segment_id = f'{delivery.decision_id}:trusted:{hashlib.sha256(target.encode()).hexdigest()[:16]}:{index}'
                             if await self.db.call('begin_segment_send', segment_id, now=self._now()):
                                 try:
-                                    item = as_receipt(await self.messenger.send_text(target, [messages[index]]), target=target)
+                                    item = (await self._send_report_text(target, messages[index]) if report else
+                                            as_receipt(await self.messenger.send_text(target, [messages[index]]), target=target))
                                 except Exception as exc:
                                     item = SendReceipt(target=target, status=SEND_UNKNOWN if isinstance(exc, (TimeoutError, ConnectionError)) else SEND_FAILED)
                                 await self.db.call('record_segment_receipt', segment_id, status=item.status,
@@ -3560,9 +3754,10 @@ class OutboundContextSubsystem(EngineComponent):
                                 prior = next((row for row in await self._decision_segments(delivery.decision_id)
                                               if row['segment_id'] == segment_id), {})
                                 item = SendReceipt(target=target, status=prior.get('status', SEND_UNKNOWN))
-                        receipts.append({'index': index, 'status': item.status})
+                        receipts.append({'index': index, 'status': item.status, 'error': item.error})
                     accepted = sum(row['status'] in {SEND_ACCEPTED, SEND_DELIVERED} for row in receipts)
                     receipt = SendReceipt(target=target, segments=len(messages), sent_segments=accepted,
+                        error='；'.join(r['error'] for r in receipts if r['error']),
                         status=SEND_ACCEPTED if accepted else SEND_UNKNOWN if any(row['status'] == SEND_UNKNOWN for row in receipts) else SEND_FAILED,
                         partial=0 < accepted < len(messages), segment_receipts=receipts)
                 else:
@@ -3571,6 +3766,13 @@ class OutboundContextSubsystem(EngineComponent):
                 accepted_indexes = {int(item['index']) for item in receipt.segment_receipts
                     if item.get('status') in {SEND_ACCEPTED, SEND_DELIVERED}}
                 sent_text[target] = [text for index, text in enumerate(messages) if index in accepted_indexes]
+        if report:
+            phase = self._report_phase(expected, text_receipts, bool(spoken_live))
+            reason = '；'.join(r.error for r in text_receipts.values() if r.error)[:200] or phase
+            try:
+                await self._save_report_receipt(key, report, phase, reason)
+            except Exception as exc:
+                self._log('warning', f'Agent 汇报回执记录失败 {report_id}: {exc}')
         for target, refs in all_images.items():
             refs = list(dict.fromkeys(refs))
             if refs:

@@ -231,6 +231,8 @@ def sync_vw_skill_to_official(
         return {"ok": False, "reason": "无效的 Skill"}
     if item.source not in (skill_policy.SOURCE_AGENT, skill_policy.SOURCE_DERIVED):
         return {"ok": False, "reason": "内置官方流程不重复写入宿主 Skills"}
+    if item.scope.startswith('learning:'):
+        return {"ok": False, "reason": "仅限本组的方法不能同步到全局目录"}
     if not item.active:
         return {"ok": False, "reason": "非启用状态的 Skill 不同步"}
     slug = official_skill_slug_for(item.skill_id)
@@ -311,7 +313,7 @@ def activate_managed_official_skills(
             if isinstance(row, skill_policy.Skill)
             else skill_policy.from_row(row)
         )
-        if item is None or not item.active:
+        if item is None or not item.active or item.scope.startswith('learning:'):
             continue
         if item.source not in (skill_policy.SOURCE_AGENT, skill_policy.SOURCE_DERIVED):
             continue

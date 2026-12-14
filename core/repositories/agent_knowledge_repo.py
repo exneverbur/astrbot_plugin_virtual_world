@@ -233,12 +233,45 @@ CREATE TABLE IF NOT EXISTS agent_artifacts (
     size_bytes INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL DEFAULT 0,
     expires_at REAL NOT NULL DEFAULT 0,
-    sent_at REAL NOT NULL DEFAULT 0
+    sent_at REAL NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_agent_artifacts_task
     ON agent_artifacts (task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_agent_artifacts_expiry
     ON agent_artifacts (expires_at);
+-- 只记变化，不复制提示词、参数、文件路径或投递正文。触发器与写入同事务，覆盖 CAS 和批量收尾。
+CREATE TABLE IF NOT EXISTS agent_task_events (
+    seq INTEGER PRIMARY KEY, task_id TEXT NOT NULL, session_id TEXT NOT NULL,
+    kind TEXT NOT NULL, status TEXT NOT NULL, at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_task_events ON agent_task_events(task_id, seq);
+CREATE TRIGGER IF NOT EXISTS agent_task_created AFTER INSERT ON agent_tasks BEGIN
+    INSERT INTO agent_task_events(task_id, session_id, kind, status, at)
+    VALUES(NEW.task_id, NEW.session_id, 'task', NEW.status, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS agent_task_transition AFTER UPDATE OF status ON agent_tasks
+WHEN OLD.status <> NEW.status BEGIN
+    INSERT INTO agent_task_events(task_id, session_id, kind, status, at)
+    VALUES(NEW.task_id, NEW.session_id, 'task', NEW.status, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS agent_artifact_registered AFTER INSERT ON agent_artifacts BEGIN
+    INSERT INTO agent_task_events(task_id, session_id, kind, status, at)
+    VALUES(NEW.task_id, NEW.session_id, 'artifact', 'registered', NEW.created_at);
+END;
+CREATE TRIGGER IF NOT EXISTS agent_artifact_sent AFTER UPDATE OF sent_at ON agent_artifacts
+WHEN OLD.sent_at = 0 AND NEW.sent_at > 0 BEGIN
+    INSERT INTO agent_task_events(task_id, session_id, kind, status, at)
+    VALUES(NEW.task_id, NEW.session_id, 'artifact', 'sent', NEW.sent_at);
+END;
+-- Separate opt-in text from the status feed (never return it in /state).
+CREATE TABLE IF NOT EXISTS agent_task_text (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, session_id TEXT NOT NULL,
+    revision INTEGER NOT NULL, kind TEXT NOT NULL, step INTEGER NOT NULL,
+    body TEXT NOT NULL, truncated INTEGER NOT NULL, at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_task_text_task ON agent_task_text(task_id, seq);
+CREATE INDEX IF NOT EXISTS idx_agent_task_text_at ON agent_task_text(at);
 CREATE TABLE IF NOT EXISTS task_questions (
     question_id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL DEFAULT '',
@@ -288,7 +321,11 @@ CREATE INDEX IF NOT EXISTS idx_capability_experiences_lookup
 def _migrate_agent_tasks(conn: sqlite3.Connection) -> None:
     """建 Agent 任务/产物两张表与索引（可重复调用，**只建表不写数据**）。"""
 
-    _run_ddl(conn, _AGENT_TASKS_DDL)
+    ddl = _AGENT_TASKS_DDL
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(agent_artifacts)")}
+    if columns and "sha256" not in columns:
+        ddl += "ALTER TABLE agent_artifacts ADD COLUMN sha256 TEXT NOT NULL DEFAULT '';"
+    _run_ddl(conn, ddl)
 
 
 def _agent_task_row(row: Any) -> dict[str, Any]:
@@ -312,8 +349,8 @@ def claim_waiting_task(
         "UPDATE agent_tasks SET status = 'running', revision = revision + 1,"
         " expires_at = 0, wait_reason = '', updated_at = ?"
         " WHERE task_id = ? AND revision = ?"
-        " AND status IN ('resume_ready', 'waiting_vw')",
-        (stamp, key, int(revision)),
+        " AND status IN ('resume_ready', 'waiting_vw') AND (expires_at = 0 OR expires_at > ?)",
+        (stamp, key, int(revision), stamp),
     )
     conn.commit()
     return bool(cursor.rowcount)
@@ -392,8 +429,14 @@ def save_task_question(conn: sqlite3.Connection, row: Mapping[str, Any]) -> dict
     values = [row.get(column) for column in _TASK_QUESTION_COLUMNS]
     values[0] = key
     placeholders = ", ".join("?" for _ in _TASK_QUESTION_COLUMNS)
+    # Question lifecycle is monotonic: a late delivery receipt or stale save
+    # cannot reopen an answered/expired/cancelled approval.
     updates = ", ".join(
-        f"{column} = excluded.{column}"
+        f"{column} = CASE "
+        f"WHEN task_questions.status IN ('answered','expired','cancelled') "
+        f"THEN task_questions.{column} "
+        f"WHEN task_questions.status = 'delivered' AND excluded.status = 'asked' "
+        f"THEN task_questions.{column} ELSE excluded.{column} END"
         for column in _TASK_QUESTION_COLUMNS
         if column != "question_id"
     )
@@ -441,7 +484,8 @@ def list_open_questions(
 
 
 def consume_task_question(
-    conn: sqlite3.Connection, question_id: str, *, answer: str = "", user_id: str = "", now: Any = 0.0
+    conn: sqlite3.Connection, question_id: str, *, answer: str = "", user_id: str = "", now: Any = 0.0,
+    resume: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """**一次消费**：只有本人回答才把状态改成 answered（CAS 在 SQL 里）。
 
@@ -460,11 +504,57 @@ def consume_task_question(
     if questions.classify_answer(row, user_id=user_id) != questions.ANSWER_BY_OWNER:
         return None
     stamp = _float_or(now, 0.0)
+    expires = _float_or(row.get("expires_at"), 0.0)
+    if expires > 0 and stamp >= expires:
+        conn.execute(
+            "UPDATE task_questions SET status = 'expired', updated_at = ?"
+            " WHERE question_id = ? AND status IN ('asked', 'delivered') AND expires_at <= ?",
+            (stamp, key, stamp),
+        )
+        conn.commit()
+        return None
+    # A chat reply and the exact task revision it advances must commit together.
+    # A lost race must not leave an answered question attached to a waiting task.
+    with conn:
+        if resume is not None:
+            revision = int(row['task_revision'])
+            if (row['status'] != questions.QUESTION_DELIVERED or resume.get('status') != 'resume_ready'
+                    or resume.get('task_id') != row['task_id'] or resume.get('session_id') != row['scope']
+                    or resume.get('revision') != revision + 1):
+                return None
+            waiting = 'waiting_owner' if row['kind'] == 'owner' else 'waiting_user'
+            changed = conn.execute(
+                "UPDATE agent_tasks SET status='resume_ready', checkpoint_json=?, revision=revision+1, updated_at=?"
+                " WHERE task_id=? AND session_id=? AND revision=? AND status=? AND (expires_at<=0 OR expires_at>?)",
+                (resume['checkpoint_json'], stamp, row['task_id'], row['scope'], revision, waiting, stamp),
+            )
+            if not changed.rowcount:
+                return None
+        cursor = conn.execute(
+            "UPDATE task_questions SET status = 'answered', answer = ?, answer_source = 'owner',"
+            " answered_at = ?, updated_at = ? WHERE question_id = ? AND status IN ('asked', 'delivered')"
+            " AND asker = ? AND task_id = ? AND task_revision = ? AND scope = ? AND kind = ?"
+            " AND (expires_at <= 0 OR expires_at > ?)",
+            (_meme_text(answer), stamp, stamp, key, row['asker'], row['task_id'], row['task_revision'],
+             row['scope'], row['kind'], stamp),
+        )
+        if not cursor.rowcount:
+            conn.rollback()
+            return None
+    return get_task_question(conn, key)
+
+
+def expire_task_question(conn: sqlite3.Connection, question_id: str, *, now: Any = 0.0) -> dict[str, Any] | None:
+    """关闭仍待处理的问题；独立于问题自身 TTL，供所属任务到期时使用。"""
+
+    key = _meme_text(question_id)
+    if not key:
+        return None
+    stamp = _float_or(now, 0.0)
     cursor = conn.execute(
-        "UPDATE task_questions SET status = 'answered', answer = ?, answer_source = 'owner',"
-        " answered_at = ?, updated_at = ?"
-        " WHERE question_id = ? AND status IN ('asked', 'delivered')",
-        (_meme_text(answer), stamp, stamp, key),
+        "UPDATE task_questions SET status = 'expired', updated_at = ? "
+        "WHERE question_id = ? AND status IN ('asked', 'delivered')",
+        (stamp, key),
     )
     conn.commit()
     if not cursor.rowcount:
@@ -493,7 +583,7 @@ _EXPERIENCE_COLUMNS = (
 
 
 def save_capability_experience(
-    conn: sqlite3.Connection, row: Mapping[str, Any]
+    conn: sqlite3.Connection, row: Mapping[str, Any], *, expected=None
 ) -> dict[str, Any] | None:
     """按 ``experience_id`` upsert（身份稳定：同一件事同一个做法只一行）。"""
 
@@ -508,12 +598,29 @@ def save_capability_experience(
         for column in _EXPERIENCE_COLUMNS
         if column != "experience_id"
     )
-    conn.execute(
-        f"INSERT INTO capability_experiences ({', '.join(_EXPERIENCE_COLUMNS)})"
-        f" VALUES ({placeholders}) ON CONFLICT(experience_id) DO UPDATE SET {updates}",
-        values,
-    )
+    # expected=0 means create only. Positive revisions may update but never reinsert.
+    if expected is not None and expected > 0:
+        columns = _EXPERIENCE_COLUMNS[1:]
+        assignments = ', '.join(f'{col} = ?' for col in columns)
+        erase = row.get('status') == 'revoked' and row.get('method') == '' and row.get('source') == 'reflection'
+        cursor = conn.execute(
+            f"UPDATE capability_experiences SET {assignments} WHERE experience_id = ? AND revision = ?"
+            " AND (status != 'revoked' OR ?)", (*values[1:], key, expected, int(erase)),
+        )
+        if cursor.rowcount and row.get('source') == 'reflection':
+            # A derived flow belongs to exactly one method revision. Retire both
+            # together so a late approval cannot recreate an obsolete flow.
+            conn.execute("DELETE FROM vw_skills WHERE skill_id = ? AND scope = ?",
+                         (f'method_{key}_{expected}', row.get('scope')))
+    else:
+        change = 'NOTHING' if expected == 0 else f'UPDATE SET {updates}'
+        cursor = conn.execute(
+            f"INSERT INTO capability_experiences ({', '.join(_EXPERIENCE_COLUMNS)})"
+            f" VALUES ({placeholders}) ON CONFLICT(experience_id) DO {change}", values,
+        )
     conn.commit()
+    if not cursor.rowcount:
+        return None
     return get_capability_experience(conn, key)
 
 
@@ -583,7 +690,7 @@ _SKILL_COLUMNS = (
 )
 
 
-def save_vw_skill(conn: sqlite3.Connection, row: Mapping[str, Any]) -> dict[str, Any] | None:
+def save_vw_skill(conn: sqlite3.Connection, row: Mapping[str, Any], *, insert_only: bool = False, parent=None) -> dict[str, Any] | None:
     """按 ``skill_id`` upsert。**内置 skill 不许被覆盖**：由调用方过滤。"""
 
     key = _meme_text(row.get("skill_id"))
@@ -596,12 +703,24 @@ def save_vw_skill(conn: sqlite3.Connection, row: Mapping[str, Any]) -> dict[str,
         f"{column} = excluded.{column}" for column in _SKILL_COLUMNS if column != "skill_id"
     )
     try:
-        conn.execute(
-            f"INSERT INTO vw_skills ({', '.join(_SKILL_COLUMNS)}) VALUES ({placeholders})"
-            f" ON CONFLICT(skill_id) DO UPDATE SET {updates}",
-            values,
+        change = "NOTHING" if insert_only else f"UPDATE SET {updates}"
+        source = f'VALUES ({placeholders})'
+        if str(row.get('scope', '')).startswith('learning:'):
+            if not parent or key != f'method_{parent[0]}_{parent[1]}':
+                return None
+            source = (f'SELECT {placeholders} WHERE EXISTS (SELECT 1 FROM capability_experiences '
+                      "WHERE experience_id=? AND revision=? AND scope=? AND status='active' AND source='reflection')")
+            values.extend([*parent, row['scope']])
+            if not insert_only:
+                change += " WHERE vw_skills.status!='revoked' AND vw_skills.version+1=excluded.version"
+                source += ' AND EXISTS (SELECT 1 FROM vw_skills WHERE skill_id=?)'
+                values.append(key)
+        cursor = conn.execute(
+            f"INSERT INTO vw_skills ({', '.join(_SKILL_COLUMNS)}) {source} ON CONFLICT(skill_id) DO {change}", values,
         )
         conn.commit()
+        if not cursor.rowcount:
+            return None
     except sqlite3.Error:
         conn.rollback()
         return None
@@ -718,35 +837,21 @@ def interrupt_running_tasks(conn: sqlite3.Connection, *, now: Any = 0.0) -> int:
 def save_agent_task(
     conn: sqlite3.Connection, task: Mapping[str, Any], *, now: Any = 0.0
 ) -> dict[str, Any] | None:
-    """存一份任务（按 ``task_id`` upsert；没有 id 就当垃圾不写）。
-
-    ⚠️ **终态不许被改口**：库里已经是终态时，这次写入只更新 `steps`/`note`/`error`
-    里**非空**的部分，`status`/`finished_at` 保持库里那份——纯逻辑已经保证幂等，
-    这里再挡一道（并发收尾、重放老调用方都不会把"失败"洗成"成功"）。
-    """
-
+    """原会话与终态不可变。首次派发只允许插入；等待回答只能推进一次。"""
     task_id = _meme_text(task.get("task_id"))
     if not task_id:
         return None
     stamp = _now_or(now) or _now_or(task.get("updated_at")) or _now_or(task.get("created_at"))
-    existing = get_agent_task(conn, task_id)
-    terminal = {"succeeded", "failed", "cancelled"}
-    if existing is not None and _meme_text(existing.get("status")) in terminal:
-        status = _meme_text(existing.get("status"))
-        finished_at = _now_or(existing.get("finished_at"))
-        note = _meme_text(task.get("note")) or _meme_text(existing.get("note"))
-        error = _meme_text(task.get("error")) or _meme_text(existing.get("error"))
-    else:
-        status = _meme_text(task.get("status")) or "queued"
-        finished_at = _now_or(task.get("finished_at"))
-        note = _meme_text(task.get("note"))
-        error = _meme_text(task.get("error"))
-    conn.execute(
+    status = _meme_text(task.get("status")) or "queued"
+    finished_at = _now_or(task.get("finished_at"))
+    note = _meme_text(task.get("note"))
+    error = _meme_text(task.get("error"))
+    cursor = conn.execute(
         "INSERT INTO agent_tasks (task_id, session_id, goal, status, steps, note, error,"
         " created_at, updated_at, finished_at, schema_version, brief_json,"
         " checkpoint_json, revision, wait_reason, active_elapsed, expires_at, parent_task_id)"
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        " ON CONFLICT(task_id) DO UPDATE SET session_id = excluded.session_id,"
+        " ON CONFLICT(task_id) DO UPDATE SET"
         " goal = excluded.goal, status = excluded.status, steps = excluded.steps,"
         " note = excluded.note, error = excluded.error, updated_at = excluded.updated_at,"
         " finished_at = excluded.finished_at,"
@@ -761,7 +866,14 @@ def save_agent_task(
         " active_elapsed = MAX(agent_tasks.active_elapsed, excluded.active_elapsed),"
         " expires_at = excluded.expires_at,"
         " parent_task_id = CASE WHEN excluded.parent_task_id = ''"
-        " THEN agent_tasks.parent_task_id ELSE excluded.parent_task_id END",
+        " THEN agent_tasks.parent_task_id ELSE excluded.parent_task_id END"
+        " WHERE agent_tasks.session_id = excluded.session_id"
+        " AND agent_tasks.status NOT IN ('succeeded','failed','cancelled')"
+        " AND excluded.status <> 'queued' AND excluded.revision >= agent_tasks.revision"
+        " AND (excluded.status <> 'resume_ready' OR excluded.revision > agent_tasks.revision)"
+        " AND (excluded.status <> 'running' OR agent_tasks.status IN ('queued','running'))"
+        " AND (agent_tasks.status <> 'resume_ready' OR excluded.status IN ('failed','cancelled'))"
+        " AND (? = '' OR agent_tasks.status = ?)",
         (
             task_id,
             _meme_text(task.get("session_id")),
@@ -781,10 +893,14 @@ def save_agent_task(
             float(agent_tasks._int(task.get("active_elapsed"), 0) or 0),
             float(agent_tasks._int(task.get("expires_at"), 0) or 0),
             agent_tasks._text(task.get("parent_task_id")),
+            _meme_text(task.get("_interrupt_status")), _meme_text(task.get("_interrupt_status")),
         ),
     )
     conn.commit()
-    return get_agent_task(conn, task_id)
+    if not cursor.rowcount and (task.get("_new_dispatch") or task.get("_interrupt_status")):
+        return None
+    result = get_agent_task(conn, task_id)
+    return result if result and result["session_id"] == _meme_text(task.get("session_id")) else None
 
 
 def get_agent_task(conn: sqlite3.Connection, task_id: Any) -> dict[str, Any] | None:
@@ -802,18 +918,28 @@ def get_agent_task(conn: sqlite3.Connection, task_id: Any) -> dict[str, Any] | N
 def list_agent_tasks(
     conn: sqlite3.Connection,
     *,
+    session_ids: tuple[str, ...] | None = None,
     session_id: Any = "",
     status: Any = "",
+    chain_root: str = "",
     limit: Any = 20,
 ) -> list[dict[str, Any]]:
     """按时间倒序取任务（可只取某个会话 / 某个状态）。"""
 
     sql = "SELECT * FROM agent_tasks WHERE 1 = 1"
     params: list[Any] = []
+    if session_ids is not None:
+        if not session_ids:
+            return []
+        sql += ' AND session_id IN (' + ','.join('?' for _ in session_ids) + ')'
+        params.extend(session_ids)
     key = _meme_text(session_id)
     if key:
         sql += " AND session_id = ?"
         params.append(key)
+    if chain_root:
+        sql += " AND (task_id = ? OR CASE WHEN json_valid(checkpoint_json) THEN json_extract(checkpoint_json, '$.chain_root_id') END = ?)"
+        params.extend([chain_root, chain_root])
     wanted = _meme_text(status)
     if wanted:
         sql += " AND status = ?"
@@ -823,8 +949,14 @@ def list_agent_tasks(
     return [_agent_task_row(row) for row in conn.execute(sql, params).fetchall()]
 
 
-def unfinished_agent_tasks(conn: sqlite3.Connection, *, limit: Any = 50) -> list[dict[str, Any]]:
-    """还没落终态的任务（重启收尾用：它们一律按 interrupted 收掉）。"""
+def unfinished_agent_tasks(conn: sqlite3.Connection, *, limit: Any = 50, active_after: str | None = None) -> list[dict[str, Any]]:
+    """启动收尾只分页读取活跃任务，不让大量持久等待挤掉待收尾记录。"""
+    if active_after is not None:
+        rows = conn.execute(
+            "SELECT * FROM agent_tasks WHERE status IN ('queued','running') AND task_id > ?"
+            " ORDER BY task_id LIMIT ?", (active_after, max(1, min(500, _meme_int(limit, 50)))),
+        )
+        return [_agent_task_row(row) for row in rows]
 
     rows = conn.execute(
         "SELECT * FROM agent_tasks WHERE status NOT IN ('succeeded', 'failed', 'cancelled')"
@@ -845,7 +977,7 @@ def insert_agent_artifact(
     row = dict(artifact)
     conn.execute(
         "INSERT INTO agent_artifacts (artifact_id, task_id, session_id, name, path, mime,"
-        " size_bytes, created_at, expires_at, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " size_bytes, created_at, expires_at, sent_at, sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         " ON CONFLICT(artifact_id) DO UPDATE SET"
         " name = CASE WHEN agent_artifacts.name = '' THEN excluded.name ELSE agent_artifacts.name END,"
         " path = CASE WHEN agent_artifacts.path = '' THEN excluded.path ELSE agent_artifacts.path END,"
@@ -853,7 +985,10 @@ def insert_agent_artifact(
         " size_bytes = CASE WHEN agent_artifacts.size_bytes = 0"
         " THEN excluded.size_bytes ELSE agent_artifacts.size_bytes END,"
         " expires_at = CASE WHEN agent_artifacts.expires_at = 0"
-        " THEN excluded.expires_at ELSE agent_artifacts.expires_at END",
+        " THEN excluded.expires_at ELSE agent_artifacts.expires_at END,"
+        " sha256 = CASE WHEN agent_artifacts.sha256 = '' THEN excluded.sha256 ELSE agent_artifacts.sha256 END"
+        " WHERE agent_artifacts.task_id = excluded.task_id AND agent_artifacts.session_id = excluded.session_id"
+        " AND (agent_artifacts.path = '' OR agent_artifacts.path = excluded.path)",
         (
             artifact_id,
             _meme_text(row.get("task_id")),
@@ -865,6 +1000,7 @@ def insert_agent_artifact(
             _now_or(row.get("created_at")),
             _now_or(row.get("expires_at")),
             _now_or(row.get("sent_at")),
+            _meme_text(row.get("sha256")),
         ),
     )
     conn.commit()
@@ -885,13 +1021,24 @@ def list_agent_artifacts(
     conn: sqlite3.Connection,
     *,
     task_id: Any = "",
+    session_ids: tuple[str, ...] | None = None,
     session_id: Any = "",
     limit: Any = 20,
+    name_or_id: str = '',
 ) -> list[dict[str, Any]]:
     """按时间倒序取产物（可只取某次任务 / 某个会话的）。"""
 
     sql = "SELECT * FROM agent_artifacts WHERE 1 = 1"
     params: list[Any] = []
+    if session_ids is not None:
+        if not session_ids:
+            return []
+        sql += ' AND session_id IN (' + ','.join('?' for _ in session_ids) + ')'
+        params.extend(session_ids)
+    if name_or_id:
+        # Resolve ownership and ambiguity across history, not just the newest page.
+        sql += " AND (name = ? OR artifact_id = ?)"
+        params.extend((name_or_id, name_or_id))
     key = _meme_text(task_id)
     if key:
         sql += " AND task_id = ?"
@@ -1967,10 +2114,10 @@ class AgentKnowledgeRepository(RepoComponent):
             self._ensure_open()
             return enqueue_config_index(self._conn, **kwargs)
 
-    def save_vw_skill(self, row: Mapping[str, Any]) -> dict[str, Any] | None:
+    def save_vw_skill(self, row: Mapping[str, Any], *, insert_only: bool = False, parent=None) -> dict[str, Any] | None:
         with self._lock:
             self._ensure_open()
-            return save_vw_skill(self._conn, row)
+            return save_vw_skill(self._conn, row, insert_only=insert_only, parent=parent)
 
     def get_vw_skill(self, skill_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1992,10 +2139,10 @@ class AgentKnowledgeRepository(RepoComponent):
             self._ensure_open()
             return bump_vw_skills_usage(self._conn, skill_ids, now=now)
 
-    def save_capability_experience(self, row: Mapping[str, Any]) -> dict[str, Any] | None:
+    def save_capability_experience(self, row: Mapping[str, Any], *, expected=None) -> dict[str, Any] | None:
         with self._lock:
             self._ensure_open()
-            return save_capability_experience(self._conn, row)
+            return save_capability_experience(self._conn, row, expected=expected)
 
     def get_capability_experience(self, experience_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -2036,6 +2183,11 @@ class AgentKnowledgeRepository(RepoComponent):
         with self._lock:
             self._ensure_open()
             return consume_task_question(self._conn, question_id, **kwargs)
+
+    def expire_task_question(self, question_id: str, **kwargs: Any) -> dict[str, Any] | None:
+        with self._lock:
+            self._ensure_open()
+            return expire_task_question(self._conn, question_id, **kwargs)
 
     def claim_waiting_task(self, task_id: str, revision: int, *, now: Any = 0.0) -> bool:
         """见模块级 :func:`claim_waiting_task`（CAS：同一个 revision 只认一次）。"""
@@ -2160,6 +2312,61 @@ class AgentKnowledgeRepository(RepoComponent):
         with self._lock:
             self._ensure_open()
             return get_agent_task(self._conn, task_id)
+
+    def agent_task_events(self, session_id: str, task_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                "SELECT e.seq,e.kind,e.status,e.at FROM agent_task_events e JOIN agent_tasks t"
+                " ON t.task_id=e.task_id AND t.session_id=e.session_id"
+                " WHERE e.task_id=? AND e.session_id=? ORDER BY e.seq DESC LIMIT 200",
+                (task_id, session_id),
+            ).fetchall()
+            return [dict(row) for row in reversed(rows)]
+
+    def append_agent_task_text(self, session_id: str, task_id: str, revision: int,
+                               kind: str, step: int, text: str, at: float) -> bool:
+        if kind not in {"prompt", "assistant"} or not text.strip():
+            return False
+        limit = 16000
+        with self._lock:
+            self._ensure_open()
+            cur = self._conn.execute(
+                "INSERT INTO agent_task_text(task_id,session_id,revision,kind,step,body,truncated,at)"
+                " SELECT task_id,session_id,revision,?,?,?,?,? FROM agent_tasks "
+                " WHERE task_id=? AND session_id=? AND revision=? AND status='running'",
+                (kind, step, text[:limit], len(text) > limit, at, task_id, session_id, revision),
+            )
+            if cur.rowcount:
+                self._conn.execute("DELETE FROM agent_task_text WHERE at < ?", (at - 7 * 86400,))
+                # Bounded even when no task cleanup has run. Status and artifacts are unaffected.
+                self._conn.execute(
+                    "DELETE FROM agent_task_text WHERE seq IN (SELECT seq FROM agent_task_text"
+                    " WHERE task_id=? ORDER BY seq DESC LIMIT -1 OFFSET 200)", (task_id,),
+                )
+                self._conn.execute(
+                    "DELETE FROM agent_task_text WHERE seq < (SELECT seq FROM agent_task_text"
+                    " ORDER BY seq DESC LIMIT 1 OFFSET 1999)"
+                )
+            self._conn.commit()
+            return cur.rowcount == 1
+
+    def list_agent_task_text(self, session_id: str, task_id: str, *, before: int, now: float):
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                "SELECT e.seq,e.revision,e.kind,e.step,e.body,e.truncated,e.at FROM agent_task_text e"
+                " JOIN agent_tasks t ON t.task_id=e.task_id AND t.session_id=e.session_id"
+                " WHERE e.task_id=? AND e.session_id=? AND e.at>=? AND (?=0 OR e.seq<?)"
+                " ORDER BY e.seq DESC LIMIT 21", (task_id, session_id, now - 7 * 86400, before, before),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def purge_agent_task_text(self) -> None:
+        with self._lock:
+            self._ensure_open()
+            self._conn.execute("DELETE FROM agent_task_text")
+            self._conn.commit()
 
     def list_agent_tasks(self, **kwargs: Any) -> list[dict[str, Any]]:
         """见模块级 :func:`list_agent_tasks`（按时间倒序，可按会话 / 状态筛）。"""

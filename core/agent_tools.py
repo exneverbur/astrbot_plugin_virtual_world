@@ -161,6 +161,13 @@ ARTIFACT_WRITE_TOOL = "vw_write_artifact"
 ARTIFACT_SEND_TOOL = "vw_send_artifact"
 """将当前任务已生成并登记台账的产物文件发送给用户或当前会话。"""
 
+
+def worker_tools(allowed: Mapping[str, str]) -> dict[str, str]:
+    """Only SOLIS may deliver; filter both explicit names and host tier aliases."""
+    return {name: tier for name, tier in allowed.items()
+            if tier != TIER_SEND and name not in SEND_TOOL_NAMES and name != ARTIFACT_SEND_TOOL}
+
+
 OFFICIAL_SKILL_MANAGE_TOOL = "vw_official_skill_manage"
 """直接查看、新增、修改、启停或删除 AstrBot 官方 SkillManager（SKILL.md）里的技能文档。"""
 

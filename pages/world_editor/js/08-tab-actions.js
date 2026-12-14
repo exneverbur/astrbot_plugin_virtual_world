@@ -5,7 +5,7 @@
 let actionFiltersBound = false;
 
 /** 由系统内部维护、不在动作库列表展示的动作 ID。 */
-const HIDDEN_ACTION_IDS = new Set(["search_web", "read_web_page"]);
+const HIDDEN_ACTION_IDS = new Set(["search_web", "read_web_page", "stare"]);
 
 /** 获取全部允许展示的动作（剔除系统隐藏项）。 */
 function nonHiddenActions() {
