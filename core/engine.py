@@ -5272,7 +5272,12 @@ class VirtualWorldEngine:
         return await subsystems_for(self).action_agent._knowledge_note(text, state)
 
     async def _ask_llm(self, session_id: str, system_prompt: str, prompt: str, contexts: list[dict[str, Any]] | None=None, image_urls: list[str] | None=None, *, call_kind: str='vw_reply', stage: str='', persona_id: str='', included: list[str] | None=None, excluded: list[tuple[str, str]] | None=None, source: str='constructed') -> str | None:
-        return await subsystems_for(self).action_agent._ask_llm(session_id, system_prompt, prompt, contexts, image_urls, call_kind=call_kind, stage=stage, persona_id=persona_id, included=included, excluded=excluded, source=source)
+        # Call the class implementation directly rather than resolving it through the
+        # transparent component proxy. Tests/extensions may wrap this public seam on the
+        # engine instance and call the previously-bound method; proxy lookup would see that
+        # same instance override again and recurse instead of reaching the model port.
+        agent = subsystems_for(self).action_agent
+        return await ActionAgentSubsystem._ask_llm(agent, session_id, system_prompt, prompt, contexts, image_urls, call_kind=call_kind, stage=stage, persona_id=persona_id, included=included, excluded=excluded, source=source)
 
     def _reply_included_blocks(self, state: WorldState, ctx: Any, blocked_actions: set[str]) -> list[str]:
         return subsystems_for(self).action_agent._reply_included_blocks(state, ctx, blocked_actions)
