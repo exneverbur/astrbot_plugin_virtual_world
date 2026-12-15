@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 # 一条证据默认最多留多少字（正文片段比摘要长一些）
@@ -566,3 +568,99 @@ def _title_key(title: str) -> str:
 def _clip(text: str, limit: int) -> str:
     value = " ".join(str(text or "").split())
     return value if len(value) <= limit else value[:limit] + "…"
+
+
+def drop_junk_evidence(items: list[Evidence], markers: tuple[str, ...]) -> list[Evidence]:
+    """剔掉"搜到了但没内容"的条目（首页、验证码、访问受限之类）。"""
+
+    kept: list[Evidence] = []
+    for item in items:
+        title = str(item.title or "").strip().lower()
+        body = str(item.passage or item.snippet or "").strip()
+        if len(body) >= 160:
+            kept.append(item)  # 有正文就别管标题
+            continue
+        if any(marker in title for marker in markers):
+            continue
+        if not body:
+            continue  # 标题有、内容全空：连摘要都没给，留着也写不出要点
+        kept.append(item)
+    return kept
+
+
+def date_age_days(text: str, now: datetime, patterns: Iterable[re.Pattern[str]]) -> float | None:
+    """从一段文字里认出第一个日期，算它离今天多少天（认不出返回 None）。"""
+
+    for pattern in patterns:
+        match = pattern.search(str(text or ""))
+        if not match:
+            continue
+        try:
+            if len(match.groups()) == 3:
+                year, month, day = (int(part) for part in match.groups())
+            else:
+                month, day = (int(part) for part in match.groups())
+                year = now.year
+                if (month, day) > (now.month, now.day):
+                    year -= 1
+            when = datetime(year, month, day, tzinfo=now.tzinfo)
+        except (ValueError, TypeError):
+            continue
+        return max(0.0, (now - when).total_seconds() / 86400.0)
+    return None
+
+
+def evidence_age_days(item: Evidence, now: datetime, patterns: tuple[re.Pattern[str], ...]) -> float | None:
+    """排序可以参考标题和摘要；过滤旧结果时只能用检索工具给出的发布日期。"""
+    for text in (str(item.published_at or ""), f"{item.title or ''} {item.snippet or ''}"):
+        if text.strip():
+            age = date_age_days(text, now, patterns)
+            if age is not None:
+                return age
+    return None
+
+
+def rank_fresh_evidence(
+    items: list[Evidence], days: int, *,
+    published_age: Callable[[Evidence], float | None],
+    sort_age: Callable[[Evidence], float | None],
+) -> tuple[list[Evidence], str]:
+    """按发布时间过滤，材料不足时回退；返回排序结果和可选的日志说明。"""
+    limit = max(0, int(days or 0))
+    kept: list[Evidence] = []
+    dropped = 0
+    for item in items:
+        # 只按 published_at 判新旧（用户 m10824：正文/标题里的年份不是发布时间）
+        age = published_age(item)
+        if limit and age is not None and age > limit:
+            dropped += 1
+            continue
+        kept.append(item)
+    note = ""
+    if dropped and len(kept) < 2:
+        kept = list(items)
+        note = f"有 {dropped} 条结果日期偏旧，但为了留下能用的材料这次没丢"
+    elif dropped:
+        note = (
+            f"有 {dropped} 条结果太旧（超过 {limit} 天），已丢掉；"
+            "要是查的是旧事，把「时效天数」调大或设 0"
+        )
+
+    # Python 稳定排序保留同龄与未知日期的原始次序，每条只需解析一次排序日期。
+    def key(item: Evidence) -> tuple[bool, float]:
+        age = sort_age(item)
+        return age is None, age or 0.0
+
+    return sorted(kept, key=key), note
+
+
+def search_sufficient(items: list[Evidence]) -> bool:
+    """一条足够长的正文，或至少两条结果中有一条可用摘要。"""
+
+    if not items:
+        return False
+    best = max(len((item.passage or item.snippet or "").strip()) for item in items)
+    # 一条像样的正文就够（用户 m10824：三篇里只有一篇抓到了正文）
+    if best >= 200:
+        return True
+    return len(items) >= 2 and best >= 60

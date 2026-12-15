@@ -62,6 +62,7 @@ from .. import agency as agency_rules
 from .. import intention_policy
 from .. import commitments as commitment_rules
 from .. import agent_tasks as agent_ledger
+from ..dashboard_views import AGENT_READY_NOTE, AGENT_SECTION_TASK_LIMIT
 from .. import experience_ledger
 from ..calltrace import CallTrace
 from .. import tool_catalog
@@ -732,15 +733,6 @@ MAX_GROUP_IMAGES = 9
 
 
 IMAGE_REACTION_LATE_GRACE_SECONDS = 60.0
-
-
-AGENT_SECTION_TASK_LIMIT = 10
-
-
-AGENT_READY_NOTE = (
-    "不用在 AstrBot 里另开 Agent 或工具开关：这里放行的工具由插件直接调用，"
-    "只要求模型能按步骤回答。"
-)
 
 
 EVENT_ROLL_MAX_GAP_HOURS = 0.25

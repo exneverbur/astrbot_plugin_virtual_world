@@ -479,6 +479,7 @@ from ..generator import (
     parse_generated_actions,
     parse_generated_nodes,
 )
+from . import reply_batch
 from ._base import EngineComponent, _engine_override, _virtual_world_engine_cls, AGENCY_UNMET_KINDS, AGENCY_UNMET_MODES, AGENCY_UNMET_THROTTLE_SECONDS, AGENCY_VERBAL_ACTION_TYPES, AGENT_READY_NOTE, AGENT_SECTION_TASK_LIMIT, ASK_ABOUT_CURIOSITY, BANTER_GROUP_CAP, BANTER_PRIVATE_CAP, BANTER_WINDOW_MINUTES, CALL_TIMEOUT_SECONDS, CANCEL_LOCK_WAIT_SECONDS, CANCEL_POLL_SECONDS, CANCEL_REQUEST_TTL_SECONDS, CAPABILITY_INSPECT_MAX_CHARS, DEBUG_ECHO_DEBOUNCE_SECONDS, DEBUG_ONLY_ECHO_TYPES, DEFAULT_SEARCH_TOPIC, DEFAULT_TICK_SECONDS, DELIVERY_MISS_TTL, DELIVERY_TARGET_THROTTLE_SECONDS, DESIRE_TEASE_CEIL, DESIRE_TEASE_FLOOR, DIRECT_MERGE_MAX_SECONDS, DIRECT_MERGE_WINDOW_SECONDS, EVENT_HOOK_META_WORDS, EVENT_NEUTRAL_HOOK, EVENT_NEUTRAL_STAKE, EVENT_QUALITY_FATAL, EVENT_ROLL_MAX_GAP_HOURS, EVENT_STAKE_CLICHES, EXTENSION_LAYER_HEADING, FAILURE_HINT, HistoryLookupOutcome, IDLE_SKIP_REASONS, IDLE_SKIP_THROTTLE_SECONDS, IMAGE_REACTION_LATE_GRACE_SECONDS, INCOMING_DUPLICATE_WINDOW_SECONDS, INTERRUPT_STREAK_MAX, INTERRUPT_STREAK_WINDOW_SECONDS, LAYERED_COMMAND_EVENT_KINDS, LAYERED_COMMAND_QUIET_SECONDS, LAYERED_SKIP_ACTIONS, MAX_GROUP_IMAGES, MEDIA_CACHE_FAILURE_KEEP, MEMORY_REFUSAL_HINTS, MERGE_MAX_RESTARTS, MERGE_MAX_TEXTS, MERGE_WINDOW_SECONDS, MessageContext, NEGATIVE_TONE_FRESH_HOURS, NEGATIVE_TONE_STREAK_SCALE, NEGATIVE_VALENCE_LOW_LINE, NEGATIVE_VALENCE_ROUND_CAP, NEGATIVE_VALENCE_ROUND_WINDOW, OUTDOOR_HINT_HOURS, PAUSE_MAX_TICKS, PENDING_IMAGE_KEEP, PROMPT_SNAPSHOT_KEEP, READ_CACHE_SECONDS, READ_PASSAGE_CHARS, REPLY_GUARD_RETRIES, REPLY_INTERRUPTED, REPLY_LLM_WAIT_SECONDS, REPLY_MUTED, REPLY_REPAIR_SYSTEM, REPLY_REPAIR_TIMEOUT, REPLY_REPAIR_WARNING_MARKS, ReplyOutcome, SEARCH_BUDGET_SECONDS, SEARCH_CACHE_SECONDS, SEARCH_LOG_KEY, SEARCH_LOG_MINUTES, SEARCH_MODEL_SECONDS, SEARCH_QUERY_RULES, SEARCH_RETRY_EXTRA_SECONDS, SEMANTIC_RECALL_SCAN_FACTOR, SEMANTIC_RECALL_SCAN_LIMIT, SEMANTIC_SCORE_BONUS_WEIGHT, SEND_LIKE_EVENT_TYPES, SOLO_ACTION_DENY_IDS, STATE_LOCK_WAIT_SECONDS, SleepReply, TONE_INTIMACY_CEIL, TONE_INTIMACY_FLOOR, TickOutcome, VARIATION_FAILED_WINDOW_SECONDS, WEBCHAT_PLATFORMS, _ARGUMENT_ERROR_MARKERS, _BROKEN_TOOL_MARKERS, _CN_DIGITS, _DEBUG_ECHO_TYPES, _DIGEST_MISS_MARKERS, _DURATION_PATTERN, _EVENT_RATE_DEFAULTS, _MEME_FLAG_FALSE, _MENTION_NUMBER_RE, _PLAN_STEP_IDENTITY, _PRIVATE_INTENT_RE, _RELATIVE_WHEN, _SCHEMA_RESERVED_KEYS, _SEMANTIC_DEFAULT_CANDIDATE_LIMIT, _SEMANTIC_DEFAULT_CONTEXT_LIMIT, _SEMANTIC_DEFAULT_INDEX_REQUEST_TIMEOUT_SECONDS, _SEMANTIC_DEFAULT_REQUEST_TIMEOUT_SECONDS, _SEMANTIC_DEFAULT_TOTAL_BUDGET_SECONDS, _SEMANTIC_LOUD_REASONS, _SEMANTIC_QUERY_MIN_BUDGET_SECONDS, _SPOKEN_HOUR, _as_float, _clean_search_topic, _clip_log, _clip_text, _digest_says_nothing, _duration_number, _echo_payload, _guess_duration_seconds, _latest_dream_time, _local_path_from_ref, _looks_like_argument_error, _looks_like_tool_broken, _meme_intent_flag, _memory_text_hash, _one_line_glued, _pick_switch, _registry_available_in, _row_image_refs, _same_text, _semantic_number, _share_content_hash, _signed, _spoken_hour, _squash_name, _summarize_batch, _thought_text, _to_int_or_default, is_solo_action, normalize_param_schema, render_param_text
 
 
@@ -684,24 +685,11 @@ class ReplySubsystem(EngineComponent):
 
     @staticmethod
     def event_key_of(record: dict[str, Any] | None) -> str:
-        """一条待回记录 / 留档条目的事件身份（两样 id 都没有时是空串）。"""
-
-        if not isinstance(record, dict):
-            return ""
-        stored = str(record.get("event_key") or "").strip()
-        if stored:
-            return stored
-        return chat_event_key(
-            str(record.get("origin") or record.get("session") or ""),
-            str(record.get("message_id") or ""),
-            str(record.get("event_id") or ""),
-        )
+        return reply_batch.event_key_of(record)
 
     @staticmethod
     def was_absorbed(record: dict[str, Any] | None) -> bool:
-        """这条消息是不是已经并进别人的那次回复里了（那它自己就不用再回一遍）。"""
-
-        return bool(record and record.get("absorbed"))
+        return reply_batch.was_absorbed(record)
 
     def _take_merge_texts(
         self,
@@ -730,34 +718,15 @@ class ReplySubsystem(EngineComponent):
             return []
         window_seconds = float(MERGE_WINDOW_SECONDS if window is None else window)
         queue = self._pending_replies.get(scope) or []
-        picked: list[dict[str, Any]] = []
-        keys = {str(item) for item in (exclude_keys or set()) if str(item)}
-        current = " ".join(str(exclude_text or "").split())
-        origin = str(session_id or "")
-        for item in queue:
-            if len(picked) >= budget:
-                break
-            if item.get("absorbed") or item.get("picked") or item.get("interrupt_ignored"):
-                continue
-            if str(item.get("session") or "") != origin:
-                continue
-            text = str(item.get("text") or "").strip()
-            if not text:
-                continue
-            item_key = self.event_key_of(item)
-            if item_key:
-                if item_key in keys:
-                    # 这一轮正在答的就是它：别把它当成"调用期间新来的"（否则她会答两遍）
-                    item["picked"] = True
-                    continue
-            elif current and " ".join(text.split()) == current:
-                # 老路径（两边都没身份）才拿正文兜底
-                item["picked"] = True
-                continue
-            if float(item.get("at") or 0.0) - float(started_at) > window_seconds:
-                continue
-            item["picked"] = True  # 只可能被并进一次，别被下一轮又捞出来
-            picked.append(item)
+        picked = reply_batch.take_merge_candidates(
+            queue,
+            origin=str(session_id or ""),
+            started_at=started_at,
+            exclude_keys=exclude_keys,
+            exclude_text=exclude_text,
+            window=window_seconds,
+            limit=budget,
+        )
         self._pending_replies[scope] = [
             item for item in queue if not item.get("absorbed")
         ]
@@ -1211,11 +1180,7 @@ class ReplySubsystem(EngineComponent):
 
     @staticmethod
     def _record_text(record: dict[str, Any] | None) -> str:
-        """一条待回记录"给模型看的正文"（注解后的那份）。"""
-
-        if not isinstance(record, dict):
-            return ""
-        return str(record.get("model_text") or record.get("text") or "")
+        return reply_batch.record_text(record)
 
     def _sort_reply_batch(
         self, records: list[dict[str, Any]]
@@ -1226,28 +1191,7 @@ class ReplySubsystem(EngineComponent):
         ``at``（单调钟）。同一条记录被两个钩子各记一次时，这里按事件身份只留一份。
         """
 
-        ordered: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        seen_ids: set[int] = set()
-        for record in records:
-            if not isinstance(record, dict):
-                continue
-            if id(record) in seen_ids:
-                continue
-            key = self.event_key_of(record)
-            if key:
-                if key in seen:
-                    continue
-                seen.add(key)
-            seen_ids.add(id(record))
-            ordered.append(record)
-        ordered.sort(
-            key=lambda item: (
-                int(item.get("arrival_order") or 0),
-                float(item.get("at") or 0.0),
-            )
-        )
-        return ordered
+        return reply_batch.dedupe_and_sort(records)
 
     def _start_reply_batch(self, ctx: MessageContext) -> list[dict[str, Any]]:
         """这一轮的触发记录：优先拿监听侧登记的那条（带完整身份）。
