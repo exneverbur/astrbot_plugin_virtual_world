@@ -1462,7 +1462,10 @@ class VirtualWorldPlugin(Star):
                 allowed = True
             if allowed:
                 try:
-                    self.engine.request_cancel(session_id, reason="新消息打断上一轮")
+                    request = self.engine.request_cancel(session_id, reason="新消息打断上一轮")
+                    # request_cancel 返回本次登记的请求；同一事件循环内立即标记来源。
+                    if isinstance(request, dict):
+                        request["source"] = "incoming_message"
                 except Exception as exc:  # noqa: BLE001 - 取消请求发不出去不该挡住这一条
                     if self.debug:
                         self.logger.info(f"[virtual_world] 发不出取消请求：{exc}")

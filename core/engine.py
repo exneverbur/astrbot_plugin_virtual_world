@@ -2044,7 +2044,9 @@ class VirtualWorldEngine:
         return subsystems_for(self).sessions.schedule_target(schedule, session_id)
 
     async def resolve_schedule_target(self, state: WorldState, schedule: Any, session_id: str) -> str:
-        return await subsystems_for(self).sessions.resolve_schedule_target(state, schedule, session_id)
+        return await SessionSubsystem.resolve_schedule_target(
+            subsystems_for(self).sessions, state, schedule, session_id
+        )
 
     async def _pick_schedule_session(self, state: WorldState, schedule: Any, members: list[str]) -> str:
         return await subsystems_for(self).sessions._pick_schedule_session(state, schedule, members)
@@ -3003,7 +3005,10 @@ class VirtualWorldEngine:
         return subsystems_for(self).state_vitals.mark_open_topics_asked(state, ctx)
 
     def _apply_valence_delta(self, state: WorldState, raw: float, *, intimate: bool=False) -> None:
-        return subsystems_for(self).state_vitals._apply_valence_delta(state, raw, intimate=intimate)
+        # 入口已被实例包装时，调用保存的原方法不能再次解析到包装器。
+        return StateVitalsSubsystem._apply_valence_delta(
+            subsystems_for(self).state_vitals, state, raw, intimate=intimate
+        )
 
     def _intimate_turn(self, state: WorldState, parsed, actions) -> bool:
         return subsystems_for(self).state_vitals._intimate_turn(state, parsed, actions)
@@ -5251,7 +5256,9 @@ class VirtualWorldEngine:
         return subsystems_for(self).action_agent.render_template(text, state, node, action)
 
     async def _run_chain(self, state: WorldState, chain: list[Any], outcome: TickOutcome, *, depth: int) -> None:
-        return await subsystems_for(self).action_agent._run_chain(state, chain, outcome, depth=depth)
+        return await ActionAgentSubsystem._run_chain(
+            subsystems_for(self).action_agent, state, chain, outcome, depth=depth
+        )
 
     def _chat_rows_for(self, state: WorldState, session_id: str, *, only_here: bool=False) -> list[dict[str, Any]]:
         return subsystems_for(self).action_agent._chat_rows_for(state, session_id, only_here=only_here)
