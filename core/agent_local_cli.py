@@ -118,6 +118,7 @@ TEXT_OUTPUTS = {
     '.xml', '.json', '.jsonl', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.sql', '.graphql',
     '.tex', '.mmd', '.py', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue', '.svelte',
     '.java', '.kt', '.go', '.rs', '.c', '.h', '.cpp', '.hpp', '.cs', '.rb', '.php', '.swift', '.r',
+    '.bat', '.cmd', '.ps1', '.sh',
 }
 
 
