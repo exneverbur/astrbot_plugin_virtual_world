@@ -238,10 +238,18 @@ async def _answer(engine, session, user, body, quote_id, message_id, competing, 
             attach(pending.tasks,groups)
             await agent_queue.enqueue(agent,pending.tasks,agent._now(), replacement=pending.replacement)
             await agent_queue.pump(agent)
+            labels = {'astrbot': 'AstrBot', 'codex': 'Codex', 'dsh': 'DSH'}
+            exec_names = list(dict.fromkeys(
+                labels.get(ledger.executor_id_of(t), ledger.executor_id_of(t))
+                for t in pending.tasks if ledger.executor_id_of(t)
+            ))
+            exec_text = '、'.join(exec_names)
             ack = supervision.short(result.get('ack'), 280)
             if ack:
+                if exec_names and not any(n.lower() in ack.lower() for n in exec_names):
+                    ack = f'{ack}（已交给 {exec_text} 执行）'
                 return dict(action='answered', ok=True, ack=ack)
-            fact = '任务已入队。还不能承诺已开始或已完成。'
+            fact = f'任务已入队，交由 {exec_text} 处理。还不能承诺已开始或已完成。' if exec_text else '任务已入队。还不能承诺已开始或已完成。'
     except Exception as exc:
         engine._log('warning',f'附件确认后未能提交：{type(exc).__name__}')
         fact = '附件或任务状态无法核实，未能确认提交，不能断言原图缺失或要求重新上传。'

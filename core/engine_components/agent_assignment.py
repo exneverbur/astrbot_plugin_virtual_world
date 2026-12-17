@@ -810,6 +810,31 @@ async def _run_agent_task(
     if eff_autonomous and chain_round == 1:
         state.proactive_agent_count = int(getattr(state, 'proactive_agent_count', 0) or 0) + 1
     await agent_queue.pump(self, initial=(task_id, params, eff_depth))
+    if not eff_autonomous:
+        from dataclasses import replace as _replace_dc
+        exec_labels = {"astrbot": "AstrBot", "codex": "Codex", "dsh": "DSH"}
+        exec_names = list(dict.fromkeys(
+            exec_labels.get(agent_ledger.executor_id_of(t), agent_ledger.executor_id_of(t))
+            for t in tasks if agent_ledger.executor_id_of(t)
+        ))
+        if exec_names:
+            exec_text = "、".join(exec_names)
+            if outcome.messages:
+                combined = " ".join(str(m or "") for m in outcome.messages).lower()
+                if not any(n.lower() in combined for n in exec_names):
+                    updated = f"{outcome.messages[-1]}（已交给 {exec_text} 执行）"
+                    outcome.messages[-1] = updated
+                    bindings = outcome.pending_speech_bindings.get(session_id) or []
+                    if bindings and bindings[-1] is not None:
+                        old_b = bindings[-1]
+                        new_b = _replace_dc(old_b, text=updated)
+                        bindings[-1] = new_b
+                        for idx, seg in enumerate(outcome.generated_speech):
+                            if seg is old_b:
+                                outcome.generated_speech[idx] = new_b
+                                break
+            else:
+                outcome.add_speech(f"已交给 {exec_text} 开始处理。")
     if parent_task_id and parent_task_id == getattr(outcome, 'agent_report_id', ''):
         outcome.agent_report_delegated = True
     setattr(action, "_commitment_created", {"goal": goal, "task_id": task_id})
