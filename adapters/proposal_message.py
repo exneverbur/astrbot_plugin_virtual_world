@@ -75,6 +75,8 @@ async def send(engine, event, window, content, fallback):
     # Only this path renders the frozen details. Arming also requires a successful receipt.
     pending.presented = True
     rows = list(sections(pending))
+    if not rows:
+        return await fallback(None)
     plain = '\n\n'.join([*(text for text, _ in rows), content])
     raw = getattr(getattr(event, 'message_obj', None), 'raw_message', None)
     target = window.group or window.user
@@ -87,7 +89,7 @@ async def send(engine, event, window, content, fallback):
         name = state.bot_current_nickname or state.bot_base_nickname or event.get_self_id()
         nodes = []
         previews = 0
-        for text, media in [*rows, (content, '')]:
+        for text, media in rows:
             parts = [dict(type='text', data=dict(text=text))]
             if media and previews < 6:
                 try:
@@ -113,5 +115,9 @@ async def send(engine, event, window, content, fallback):
     if result is False or isinstance(result, dict) and result.get('status') == 'failed':
         return await fallback(plain)
     if isinstance(result, dict) and result.get('message_id'):
+        try:
+            await fallback(None)
+        except Exception:
+            pass
         return result
     return SendReceipt(target=window.session, status=SEND_UNKNOWN)
