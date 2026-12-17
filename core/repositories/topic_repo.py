@@ -2614,6 +2614,9 @@ def record_segment_receipt(conn: sqlite3.Connection, segment_id: str, *, status:
         row = _outbox_row(conn, segment_id)
         if row is None:
             raise ValueError('unknown segment')
+        if error == 'yielded_to_input' and status == 'cancelled':
+            if row['status'] != 'generated' or row['attempt_count'] != 0:
+                return row  # An attempted send cannot be withdrawn as an unsent draft.
         if row['status'] in ('accepted', 'delivered') and status not in ('accepted', 'delivered'):
             raise ValueError('successful receipt cannot be downgraded')
         if row['status'] == 'delivered' and status == 'accepted':

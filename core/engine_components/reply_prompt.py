@@ -12,7 +12,8 @@ from ..generation_topics import GenerationTopicContext
 from .. import memory_supersede
 from ..response_variation import DIRECT_LEAD, ResponseBrief, TeaseGate, tease_lead
 from .. import topic_steer
-from ..state import WorldState
+from ..state import WorldState, chat_item_is_fresh
+from .reply_stream import INSTRUCTION, allow_bubbles
 
 if TYPE_CHECKING:
     from .reply_pipeline import ReplySubsystem
@@ -31,6 +32,7 @@ class RetryState:
     variation_record: dict[str, Any] = field(default_factory=dict)
     variation_direct_only: bool = False
     variation_banter_off: bool = False
+    whole_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +48,10 @@ class ReplyPrompt:
     generation_context: GenerationTopicContext
     topic_snapshot: list[dict[str, Any]]
     topic_source_snapshot: dict[str, str]
+    bubbles: bool = False
+    context_keys: tuple[str, ...] = ()
+    dialogue: str = ""
+    variation_record: dict[str, Any] = field(default_factory=dict)
 
 
 def _turn_notes(
@@ -75,9 +81,6 @@ def _turn_notes(
     density = self.speech_density_hint(state, direct=True)
     if density:
         extra_notes.append(density)
-    # 「这一批要一起回应」那句话跟在消息本身后面（core/prompt.py 拼
-    # user prompt 时写），别放在这儿：这些 notes 渲染在提示词最末尾，
-    # 离那一批隔了几十行，"这几句"就没有指代对象了。
     extra_notes = extra_notes or None
     missing = self.extra_reminders(state, ctx=ctx)
     if missing:
@@ -209,12 +212,34 @@ async def _recall_for_reply(self: ReplySubsystem, state: WorldState, ctx):
         raise
 
 
+def _conversation_view(self: ReplySubsystem, turn: ReplyTurn, state: WorldState):
+    """展示批次只负责阅读和引用，不加入调度队列、决策输入或任务授权。"""
+    session = turn.ctx.session_id
+    until, seq = self._watermark(state, session)
+    background = self.chat_context_for_reply(
+        state, turn.ctx, exclude_entries=self.reply_batch_entries(turn.batch)
+    )
+    # 同一窗口按留档顺序合流；触发消息保留适配器注解，不拿原始正文覆盖。
+    positions = {key: i for i, row in enumerate(state.recent_chat) if (key := self.event_key_of(row))}
+    history, current = [], list(turn.batch)
+    for row in background:
+        if (self._chat_origin(row, state) != session or row.get('is_self') or row.get('recalled')
+                or not chat_item_is_fresh(row, replied_until=until, replied_seq=seq)):
+            # 新消息已另列。历史末行即便是她自己，也不能据此推断“之后没有人接”。
+            history.append(dict(row, _reply_history=True) if row.get('is_self') else row)
+            continue
+        current.append(dict(row, origin=session, user_name=row.get('name'), wall_at=row.get('at'),
+                            trigger=False))
+    current.sort(key=lambda row: positions.get(self.event_key_of(row), len(state.recent_chat)))
+    return history, current
+
+
 async def prepare_prompt(
     self: ReplySubsystem, turn: ReplyTurn, state: WorldState, retry: RetryState,
     history: list[dict[str, Any]] | None,
 ) -> ReplyPrompt:
     """由调用方持有会话锁。一次性取现场、引用编号和候选，不能挪到模型返回后。"""
-    ctx, batch = turn.ctx, turn.batch
+    ctx = turn.ctx
     decision_id, input_event_ids = turn.decision_id, turn.input_event_ids
     node = self.node(state.node_id) or self.node(self.default_node_id())
     extra_notes, steer_gate = _turn_notes(self, turn, state, retry)
@@ -278,6 +303,7 @@ async def prepare_prompt(
         except Exception:
             reply_notes["skills_block"] = ""
     self._mark_timeline(ctx, 'runtime_ready')
+    background, current = _conversation_view(self, turn, state)
     system_prompt = self.prompts.build_autonomous_system_prompt(
         persona_text=persona_text,
         state=state,
@@ -285,11 +311,7 @@ async def prepare_prompt(
         available_tools=self.available_tools(),
         memories=memories,
         engagement_hint=self.engagement.hint(state),
-        recent_chat=self.chat_context_for_reply(
-            state,
-            ctx,
-            exclude_entries=self.reply_batch_entries(batch),
-        ),
+        recent_chat=background,
         other_context=ctx.other_context,
         extra_notes=extra_notes,
         max_messages=say_limit,
@@ -323,27 +345,33 @@ async def prepare_prompt(
         cold_split=self._cold_split_active(),
         **reply_notes,
     )
-    user_prompt = _user_prompt(self, turn, state, meme_presets)
     node_id = state.node_id
+    bubbles = not retry.whole_only and allow_bubbles(self, turn, node_id=node_id, blocked=blocked_actions, limit=say_limit, rows=current)
+    user_prompt, dialogue = _user_prompt(self, turn, state, meme_presets, current, bubbles)
+    if bubbles:
+        system_prompt += INSTRUCTION % say_limit
     # 留一份"实际发出去的完整请求"：调试页看的就是它（见 preview_last_reply_request）
     self._remember_prompt_snapshot(
         session_id=ctx.session_id,
         system_prompt=system_prompt,
         user_prompt=user_prompt,
         contexts=history,
-        batch=batch,
+        batch=current,
         chat_rows=list(state.recent_chat),
     )
     return ReplyPrompt(
         system_prompt=system_prompt, user_prompt=user_prompt, persona_text=persona_text,
         node_id=node_id, say_limit=say_limit, blocked_actions=blocked_actions,
         generation_context=generation_context, topic_snapshot=topic_snapshot,
-        topic_source_snapshot=topic_source_snapshot,
+        topic_source_snapshot=topic_source_snapshot, bubbles=bubbles,
+        dialogue=dialogue,
+        context_keys=tuple(key for row in current if (key := self.event_key_of(row))),
+        variation_record=dict(retry.variation_record),
     )
 
 
-def _user_prompt(self: ReplySubsystem, turn: ReplyTurn, state: WorldState, meme_presets: list) -> str:
-    ctx, batch, decision_id = turn.ctx, turn.batch, turn.decision_id
+def _user_prompt(self: ReplySubsystem, turn: ReplyTurn, state: WorldState, meme_presets: list, batch: list, bubbles: bool) -> tuple[str, str]:
+    ctx, decision_id = turn.ctx, turn.decision_id
     # 在下一次 await 之前取走：这一轮真正该用的现场
     reply_scene = str(getattr(self.prompts, "last_runtime_block", "") or "")
     # 用户 m10689：引用要能"说编号"就不怕同名/重名（群里两个 yuki）。
@@ -377,7 +405,8 @@ def _user_prompt(self: ReplySubsystem, turn: ReplyTurn, state: WorldState, meme_
     preset_store[str(decision_id)] = list(meme_presets or [])
     while len(preset_store) > 32:
         preset_store.pop(next(iter(preset_store)), None)
-    return self.prompts.build_reply_user_prompt(
+    user_prompt = self.prompts.build_reply_user_prompt(
+        bubbles=bubbles,
         entries=reply_entries,
         is_private=ctx.is_private,
         addressing=self.reply_addressing(state, ctx),
@@ -387,3 +416,13 @@ def _user_prompt(self: ReplySubsystem, turn: ReplyTurn, state: WorldState, meme_
         # 第 5 层原样搬过来（见上面 runtime_in_user=True）
         scene=reply_scene,
     )
+    # 用同一份只读条目，不在异步记账时重读 recent_chat，也不带跨窗背景、地图或动作。
+    dialogue = ''
+    if self._cold_split_active() and len(reply_entries) > 1:
+        lines, _ = self.prompts.render_chat_rows(
+            reply_entries, 320, now=self.prompts._now(), forward_short=False,
+            current_session=ctx.session_id,
+        )
+        trigger = next((i for i, row in enumerate(reply_entries, 1) if row.get('is_trigger')), len(reply_entries))
+        dialogue = f'触发消息：第 {trigger} 条。\n' + '\n'.join(lines)
+    return user_prompt, dialogue

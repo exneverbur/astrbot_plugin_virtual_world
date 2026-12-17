@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 from .. import agency as agency_rules
@@ -14,6 +15,7 @@ from ._base import (
     MERGE_MAX_TEXTS,
     MessageContext,
     REPLY_INTERRUPTED,
+    ReplyAccounting,
     ReplyOutcome,
     TickOutcome,
     _thought_text,
@@ -31,6 +33,10 @@ def new_outcome(self: ReplySubsystem, turn: ReplyTurn, prompt: ReplyPrompt) -> T
     ctx, decision_id, input_event_ids = turn.ctx, turn.decision_id, turn.input_event_ids
     topic_snapshot, topic_source_snapshot = prompt.topic_snapshot, prompt.topic_source_snapshot
     outcome = TickOutcome(session_id=ctx.session_id)
+    if ctx.receipt_driven:
+        outcome.accounting = ReplyAccounting(
+            session_id=ctx.session_id, user_id=ctx.user_id, user_name=ctx.user_name, dialogue=prompt.dialogue,
+        )
     # 这一轮是**针对哪条会话**发生的：回显、工具执行、附带的图都跟它走。
     # 以前这里不设，落到 `_image_home` 的兜底就成了"代表会话"——群里的问题
     # 被回答在私聊就是这么来的（用户报的真机问题，2026-10-17）。
@@ -65,19 +71,20 @@ def new_outcome(self: ReplySubsystem, turn: ReplyTurn, prompt: ReplyPrompt) -> T
 async def apply_plan(
     self: ReplySubsystem, turn: ReplyTurn, state: WorldState, plan: ReplyPlan,
     outcome: TickOutcome, *, started: float, persona_text: str,
-    variation_record: dict[str, Any],
+    variation_record: dict[str, Any], confirmed_decision: agency_rules.AgencyDecision | None = None,
 ) -> ReplyOutcome | None:
     """持锁执行。晚到消息可能废弃本次发言，检查通过前不能写聊天记录。"""
     ctx, parsed = turn.ctx, plan.parsed
     echo_marker = await self._event_marker(state)
-    actions = await _execute(self, ctx, state, plan, outcome)
+    actions = await _execute(self, ctx, state, plan, outcome, confirmed_decision=confirmed_decision)
     if isinstance(actions, ReplyOutcome):
         return actions
     interrupted = await _late_interrupt(self, turn, state, outcome, started)
     if interrupted is not None:
         return interrupted
     await _extension_output(self, ctx, state, parsed, outcome)
-    intimate = await _remember_turn(self, ctx, state, parsed, actions, outcome, echo_marker)
+    intimate = await _remember_turn(self, ctx, state, parsed, actions, outcome, echo_marker,
+                                    already_recorded=confirmed_decision is not None)
     await _record_topics(self, turn, state, parsed)
     await _account_turn(
         self, ctx, state, parsed, actions, outcome, intimate=intimate,
@@ -95,9 +102,18 @@ def _immediate_reply(actions: list[PlannedAction], parsed: ParseResult, session:
     return actions
 
 
+def agency_preview(self, ctx, state, parsed):
+    """只读预判。即时发言在首句前判定一次，收尾不得重掷。"""
+    kind = agency_rules.normalize_kind(parsed.request_kind)
+    profile = None
+    if kind and kind not in agency_rules.AGENCY_HARD_KINDS and ctx.user_id:
+        profile = self.profiles.view(ctx.session_id, ctx.user_id)
+    return self._agency_gate(state, parsed, profile, now=self._now())
+
+
 async def _execute(
     self: ReplySubsystem, ctx: MessageContext, state: WorldState, plan: ReplyPlan,
-    outcome: TickOutcome,
+    outcome: TickOutcome, *, confirmed_decision: agency_rules.AgencyDecision | None = None,
 ) -> list[PlannedAction] | ReplyOutcome:
     parsed, actions, finish_reason = plan.parsed, plan.actions, plan.finish_reason
     node = self.node(state.node_id) or self.node(self.default_node_id())
@@ -144,18 +160,7 @@ async def _execute(
         agency_kind = agency_rules.normalize_kind(
             getattr(parsed, "request_kind", "")
         )
-        # 没说要什么 / 求助 / 急事这三种情况，判定必然是照做——不必为了拿一个
-        # 只会被丢掉的 profile 去读一次关系存档（这是绝大多数轮次）。
-        agency_profile = None
-        if (
-            agency_kind
-            and agency_kind not in agency_rules.AGENCY_HARD_KINDS
-            and ctx.user_id
-        ):
-            agency_profile = self.profiles.view(ctx.session_id, ctx.user_id)
-        decision = self._agency_gate(
-            state, parsed, agency_profile, now=self._now()
-        )
+        decision = confirmed_decision or agency_preview(self, ctx, state, parsed)
         # 用户 m00001：说出口的「等会儿」必须先落成一条真待办，才允许她这么回。
         # 落库失败就退回 comply——宁可不摆架子，也不许说一句兑现不了的承诺。
         decision = await self._commitment_decision(state, parsed, decision)
@@ -200,6 +205,10 @@ async def _execute(
         await self._apply_topic_steer(state, ctx, parsed, outcome=outcome)
     except Exception as exc:  # noqa: BLE001 —— 记不上账也不能挡住这一轮发言
         self._log("debug", f"话题层这一步没走成，按接话处理：{exc}")
+    if confirmed_decision is not None:
+        # 只有经确认的本窗纯 say 才走这里；发件箱、留档已逐句完成。
+        self._mark_timeline(ctx, 'actions_done')
+        return actions
     # 对方明确要求停下时，先把她的动作/安排停掉，再执行这一轮的动作
     await self.apply_cancel(state, parsed.cancel, ctx.text, outcome)
     actions = _immediate_reply(actions, parsed, ctx.session_id)
@@ -223,7 +232,8 @@ async def _late_interrupt(
     ctx_key, restarts = turn.ctx_key, turn.restarts
     # 「只要还没发出去就能打断」：动作这一段可能花很久，期间来的新消息
     # 仍然可以把这一轮作废——注意这时她的话还没写进留档、更没发出去。
-    if restarts >= MERGE_MAX_RESTARTS:
+    # 慢动作前已送达的发言不能再按“整轮未发生”释放；新输入留给下一轮。
+    if outcome.live_messages or restarts >= MERGE_MAX_RESTARTS:
         return None
     # 取候选会把消息标记为已挑选；不允许打断时要原样留给下一轮。
     request = self.cancel_requested(ctx.session_id)
@@ -345,48 +355,26 @@ async def _extension_output(
 
 async def _remember_turn(
     self: ReplySubsystem, ctx: MessageContext, state: WorldState, parsed: ParseResult,
-    actions: list[PlannedAction], outcome: TickOutcome, echo_marker: int,
+    actions: list[PlannedAction], outcome: TickOutcome, echo_marker: int, *, already_recorded: bool = False,
 ) -> bool:
-    # 她这次说出去的话也要进聊天上下文：下一轮提示词里才有「你最近说过的话」，
-    # 模型才知道自己刚用了什么说法，才能被要求换一种。
-    # 已经即时发出去的那几句也算她说过（不然她刚说"等我两分钟"就不记得了）。
-    # 这一轮动笔前的草稿（reasoning）跟着记进去：下一轮渲染时挂在她的台词后面
-    # （「［你当时心里想的：…］」），跨轮次的意图才接得上——见 core/prompt.py
-    # 的 render_chat_rows。整轮共用一份草稿，所以每条都传同一个值。
-    said_thought = _thought_text(parsed.reasoning)
-    # v3.1.0 随机打错字 + 正字自纠：直接注入到待发送与待记账的发言序列中，
-    # 下面 note_chat 会连错字和纠正字一起写入聊天记录，让她在后续回合知道自己刚才打错了字。
-    # 错字注入移至扩展 reply_replace 之后，避免把错字带入扩展扩写正文
-    at_records_for_chat = [
-        {
-            "id": str(uid),
-            "name": self._user_label(state, str(uid)) or str(uid),
-            "self": False,
-        }
-        for uid in list(getattr(outcome, "at_targets", []) or [])
-        if str(uid).strip()
-    ]
-    for seg_idx, message in enumerate(outcome.said_messages()):
-        recorded = state.note_chat(
-            user_id="__self__",
-            name=state.bot_current_nickname or state.bot_base_nickname or "你",
-            text=message,
-            now=self._now(),
-            keep=self.chat_history_limit(),
-            is_self=True,
-            thought=said_thought,
-            at=at_records_for_chat if seg_idx == 0 and at_records_for_chat else None,
-            origin=ctx.session_id,
-        )
-        state.note_reply(message, session_id=ctx.session_id)
-        self.note_dialogue(state, text=message, is_self=True)
-        # 这句话是在哪个会话里说的：留档只有一份，来源要标出来。
-        # 用 note_chat 的返回值定位那一条（重复没记时是 None → 什么都不改）
-        self._tag_chat_origin(state, ctx.session_id, recorded)
+    # 宿主的普通气泡须等最终改写和平台回执；即时发言已由动作路径发送。
+    messages = outcome.live_messages if ctx.receipt_driven else outcome.said_messages()
+    if not already_recorded:
+        remember_speech(self, state, ctx.session_id, messages, parsed.reasoning, outcome.at_targets)
     # 水位线不在这里推进：改成**确实发出去之后**由发送方通知
     # （见 main.py 里的 mark_chat_replied_by_session）。这样被丢弃的、
     # 或发送失败的回复不会把"这批消息已经回过"记下来，下一轮还会看到它们。
-    self.note_chat_note(state, parsed.chat_note, ctx.session_id)
+    if outcome.accounting is None:
+        self.note_chat_note(state, parsed.chat_note, ctx.session_id)
+    else:
+        outcome.accounting.draft = tuple(outcome.said_messages())
+        outcome.accounting.chat_note = parsed.chat_note
+        outcome.accounting.memory = parsed.memory
+        outcome.accounting.open_topic = parsed.open_topic
+        outcome.accounting.own_topic = parsed.own_topic
+        outcome.accounting.own_topic_done = parsed.own_topic_done
+        outcome.accounting.intent = parsed.intent
+        outcome.accounting.has_open_topics = bool(state.open_topics)
     # 这一轮算不算"亲密互动"：亲昵口吻 / 肢体接触动作走更宽的效价量程
     # （闲聊那本账一点没松，见 _intimate_turn）。
     intimate = self._intimate_turn(state, parsed, actions)
@@ -395,7 +383,8 @@ async def _remember_turn(
     if parsed.valence_delta:
         self._apply_valence_delta(state, parsed.valence_delta, intimate=intimate)
     # 「他还有件没说完的事」：记下来，之后到点可以接一句
-    self.note_open_topic(state, ctx, parsed.open_topic)
+    if outcome.accounting is None:
+        self.note_open_topic(state, ctx, parsed.open_topic)
     # 「你心里搁着的事」：她自己的事，挂着，会自己淡掉
     if parsed.heart_knot:
         self.note_heart_knot(state, parsed.heart_knot, about=str(ctx.user_id or ""))
@@ -411,29 +400,8 @@ async def _remember_turn(
     # 「他道歉了 / 补上了」：那笔账划掉
     if parsed.forgive:
         self.resolve_grudge(state, user_id=str(getattr(ctx, "user_id", "") or ""))
-    # 「我自己答应过的事」：她自己的账本，跟 open_topic 正好对称
-    if parsed.own_topic:
-        self.note_own_topic(
-            state,
-            parsed.own_topic,
-            user_id=str(getattr(ctx, "user_id", "") or ""),
-            user_name=str(getattr(ctx, "user_name", "") or ""),
-            session_id=str(getattr(ctx, "session_id", "") or ""),
-        )
-    if parsed.own_topic_done:
-        self.mark_own_topic_done(
-            state, user_id=str(getattr(ctx, "user_id", "") or "")
-        )
-    # C（T12 Step 2 修）：她自己说"我要去做某件事"才算她自己的打算。
-    # 以前这一步是系统从 own_topics 里猜的；现在只有回复里真的写了 intent
-    # 才立（空话/占位在解析层就被挡掉了，见 json_actions._parse_self_intent）。
-    if parsed.intent:
-        await self._note_self_intention(
-            state,
-            parsed.intent,
-            session_id=str(getattr(ctx, "session_id", "") or ""),
-        )
-    self.mark_open_topics_asked(state, ctx)
+    if outcome.accounting is None:
+        await _remember_promises(self, state, ctx, parsed)
     # 对方的口吻：模型判的优先，没判才用关键词表兜底（表只认字面，会认错反话）
     # 带上"谁说的"：同样一句难听的，亲近的人说她更受伤（见 _tone_magnitude）
     await self._apply_tone_pulse(
@@ -455,7 +423,8 @@ async def _remember_turn(
     self._mark_reply_addressing(state, ctx, parsed.addressing)
     await self._echo_events_since(state, outcome, echo_marker)
     # 模型顺手给的总结只当"写记忆时的提示"，不单独落成一条记忆
-    self.note_memory_hint(state, parsed.memory)
+    if outcome.accounting is None:
+        self.note_memory_hint(state, parsed.memory)
     return intimate
 
 
@@ -505,6 +474,63 @@ async def _record_topics(
         )
 
 
+async def _remember_promises(self, state, ctx, parsed):
+    # 「我自己答应过的事」：她自己的账本，跟 open_topic 正好对称
+    if parsed.own_topic:
+        self.note_own_topic(
+            state,
+            parsed.own_topic,
+            user_id=str(getattr(ctx, "user_id", "") or ""),
+            user_name=str(getattr(ctx, "user_name", "") or ""),
+            session_id=str(getattr(ctx, "session_id", "") or ""),
+        )
+    if parsed.own_topic_done:
+        self.mark_own_topic_done(
+            state, user_id=str(getattr(ctx, "user_id", "") or "")
+        )
+    # C（T12 Step 2 修）：她自己说"我要去做某件事"才算她自己的打算。
+    # 以前这一步是系统从 own_topics 里猜的；现在只有回复里真的写了 intent
+    # 才立（空话/占位在解析层就被挡掉了，见 json_actions._parse_self_intent）。
+    if parsed.intent:
+        await self._note_self_intention(
+            state,
+            parsed.intent,
+            session_id=str(getattr(ctx, "session_id", "") or ""),
+        )
+    self.mark_open_topics_asked(state, ctx)
+
+
+def spawn_cold(self, job):
+    task = asyncio.create_task(self._run_cold_accounting(job))
+    self._cold_tasks.add(task)
+    task.add_done_callback(self._cold_tasks.discard)
+
+
+async def confirm_accounting(engine, outcome: ReplyOutcome, session_id: str, lines: list[str]):
+    """本窗最后一次回执后消费一次；外发到别处的内容不属于这里。"""
+    pending = getattr(outcome, 'accounting', None)
+    if pending is None or pending.session_id != session_id:
+        return
+    outcome.accounting = None
+    if not lines:
+        return
+    job = pending.job
+    if pending.draft == tuple(lines):
+        if (pending.chat_note or pending.memory or pending.open_topic or pending.has_open_topics
+                or pending.own_topic or pending.own_topic_done or pending.intent):
+            async with engine.session_state(session_id) as state:
+                engine.note_chat_note(state, pending.chat_note, session_id)
+                engine.note_memory_hint(state, pending.memory)
+                engine.note_open_topic(state, pending, pending.open_topic)
+                await _remember_promises(engine, state, pending, pending)
+    elif job:
+        # 改写、拒收、未知或让话：不能采用含未发尾句的整轮摘要。
+        job['inline_filled'].update(memory=False, chat_note=False, open_topic=False, own_topic=False)
+    if job:
+        job['bot_messages'] = list(lines)
+        spawn_cold(engine, job)
+
+
 async def _account_turn(
     self: ReplySubsystem, ctx: MessageContext, state: WorldState, parsed: ParseResult,
     actions: list[PlannedAction], outcome: TickOutcome, *, intimate: bool,
@@ -516,7 +542,7 @@ async def _account_turn(
         # 上一版写在内存 dict 里，而且写用 ctx.session_id、读用 state.session_id。
         self._mark_variation(state, int(getattr(state, "chat_seq", 0) or 0))
     # v3.1.0 冷路径异步记账：热路径保留 intent 与核心回复，事后记账（记忆/好感/话题等）
-    # 捕获当前 mood_version 乐观锁快照后异步丢给打杂模型处理。
+    # 冻结 mood_version；宿主回执模式先挂到结果上，发送完成后再启动。
     self._maybe_spawn_cold_accounting(
         state=state,
         ctx=ctx,
@@ -588,3 +614,34 @@ async def _account_turn(
         place=ctx.session_id,
         origin_session=ctx.session_id,
     )
+
+
+def remember_speech(self, state, session_id, messages, reasoning, at_targets):
+    """调用者持有会话锁。只在决定发送结果后更新三个对话视图。"""
+    thought = _thought_text(reasoning)
+    at_records_for_chat = [
+        {
+            "id": str(uid),
+            "name": self._user_label(state, str(uid)) or str(uid),
+            "self": False,
+        }
+        for uid in list(at_targets or [])
+        if str(uid).strip()
+    ]
+    for seg_idx, message in enumerate(messages):
+        recorded = state.note_chat(
+            user_id="__self__",
+            name=state.bot_current_nickname or state.bot_base_nickname or "你",
+            text=message,
+            now=self._now(),
+            keep=self.chat_history_limit(),
+            is_self=True,
+            thought=thought,
+            at=at_records_for_chat if seg_idx == 0 and at_records_for_chat else None,
+            origin=session_id,
+        )
+        state.note_reply(message, session_id=session_id)
+        self.note_dialogue(state, text=message, is_self=True)
+        # 这句话是在哪个会话里说的：留档只有一份，来源要标出来。
+        # 用 note_chat 的返回值定位那一条（重复没记时是 None → 什么都不改）
+        self._tag_chat_origin(state, session_id, recorded)

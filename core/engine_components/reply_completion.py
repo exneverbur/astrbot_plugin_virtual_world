@@ -50,8 +50,7 @@ async def finish_turn(
                 self._apply_reply_replacement(outcome, str(picked), session_id=ctx.session_id, raw=raw_text)
             else:
                 # 静默：连"只说给别的会话"的那几句也一起收掉——这一轮她什么都没发。
-                # 但"她回过话"这件事必须照常记：水位线要推进（见 ReplyOutcome.silenced），
-                # 不然世界以为这批消息没被回过，下一轮会把同一批原样再喂一遍。
+                # 只消费本次调度，不推进实际发言水位线。
                 outcome.messages = []
                 outcome.routed = {}
                 outcome.routed_images = {}
@@ -63,7 +62,7 @@ async def finish_turn(
     if by_model:
         # 她自己说了这一轮不开口：要说的话在解析时已经丢掉（别的动作上面照常跑完了），
         # 这里只把这一轮标成"回过话但不发声"。交给调用方的语义和扩展静默一样
-        # （推进水位线、别再发、也别落回主人格），日志上靠 silent_by_model 区分是谁的主意。
+        # （结束调度、别再发、也别落回主人格），日志上靠 silent_by_model 区分是谁的主意。
         silenced = True
     if outcome.said_messages() and not silenced:
         async with self.session_state(ctx.session_id) as locked_state:
@@ -84,7 +83,7 @@ async def finish_turn(
                 "reply.sent",
                 session_id=str(ctx.session_id or ""),
                 payload={
-                    "messages": list(outcome.messages),
+                    "messages": list(outcome.said_messages()),
                     "silenced": bool(silenced),
                     "user_id": str(ctx.user_id or ""),
                 },
@@ -99,6 +98,12 @@ async def finish_turn(
         topic_source_snapshot=topic_source_snapshot,
         topic_request_text=ctx.text, topic_request_event_id=ctx.event_key,
         incoming_text=str(ctx.text or ""),
+        receipt_driven=ctx.receipt_driven, context_keys=prompt.context_keys,
+        accounting=outcome.accounting,
+        yield_between_bubbles=bool(ctx.receipt_driven and plan.actions and not silenced
+            and all(a.type == 'say' and not a.send_to for a in plan.actions)
+            and not (outcome.routed or outcome.routed_images or outcome.live_messages
+                     or outcome.recall_quirks or pending or outcome.debug_messages)),
         expects_reply=parsed.expects_reply,
         addressed_user=str(ctx.user_id or ""),
         pending_speech_bindings={target: list(rows) for target, rows in outcome.pending_speech_bindings.items()},
@@ -113,7 +118,7 @@ async def finish_turn(
         silenced=silenced,
         silent_by_model=by_model,
         silent_reason=reason,
-        # 静默时水位线按它推进：只算当前会话，别处那几句已经被收掉了
+        # 静默时只标记调度处理完毕：只算当前会话，别处那几句已经被收掉了
         replied_sessions=[str(ctx.session_id)] if silenced else [],
         messages=list(outcome.messages),
         # 已经即时发出去的那几句：调用方别再发一遍，但日志与额度要算上

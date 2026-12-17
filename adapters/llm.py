@@ -77,6 +77,7 @@ class AstrBotLLM:
         contexts: list[dict] | None,
         images: list[str] | None,
         kwargs: dict[str, Any],
+        bubble_stream: Any = None,
     ) -> Any:
         """用流式接口拿完整回答，失败或空回答返回 ``None``（调用方回退非流式）。
 
@@ -115,6 +116,13 @@ class AstrBotLLM:
                 piece = getattr(chunk, "completion_text", "") or ""
                 if piece:
                     pieces.append(piece)
+                    if bubble_stream is not None:
+                        await bubble_stream.feed(piece)
+                        if bubble_stream.stopped:
+                            close = getattr(stream, 'aclose', None)
+                            if close:
+                                await close()
+                            break
                 continue
             final = chunk
         if final is not None and (getattr(final, "completion_text", "") or ""):
@@ -143,6 +151,7 @@ class AstrBotLLM:
         temperature: float | None = None,
         max_tokens: int | None = None,
         image_urls: list[str] | None = None,
+        bubble_stream: Any = None,
     ) -> LLMReply:
         context = self.plugin.context
         provider_id = (self.provider_id or self.plugin.llm_provider_id or "").strip()
@@ -174,14 +183,18 @@ class AstrBotLLM:
                         system_prompt=system_prompt,
                         contexts=list(contexts) if contexts else None,
                         images=images or None,
-                        kwargs=kwargs,
+                        kwargs=kwargs, bubble_stream=bubble_stream,
                     )
                 except Exception as exc:
+                    if bubble_stream is not None and bubble_stream.claimed:
+                        return LLMReply(ok=False, error=f"分段回答中断：{type(exc).__name__}")
                     # Upstream exception bodies may contain secrets or model inputs.
                     reason = type(exc).__name__
                 else:
                     reason = "没有可用的流式回答（接口不可用或返回空内容）"
                 if response is None:
+                    if bubble_stream is not None and bubble_stream.claimed:
+                        return LLMReply(ok=False, error="分段回答未完成")
                     await self._record_stream_fallback(session_id, provider_id, reason)
             if response is None:
                 response = await context.llm_generate(

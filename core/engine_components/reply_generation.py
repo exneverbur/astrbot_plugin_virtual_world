@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
@@ -10,6 +11,7 @@ from ..generation_topics import bind_generation_actions
 from ..json_actions import ParseResult, PlannedAction, parse_action_payload
 from ..response_variation import validate_variation
 from ..state import WorldState
+from .reply_stream import BubbleStream, retry_bad_header, whole_reply
 from ._base import REPLY_INTERRUPTED, REPLY_LLM_WAIT_SECONDS, ReplyOutcome
 
 if TYPE_CHECKING:
@@ -22,6 +24,7 @@ if TYPE_CHECKING:
 class ModelReply:
     raw: str
     started: float
+    retry_whole: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +36,21 @@ class ReplyPlan:
     silent_reason: str
 
 
+@dataclass(slots=True)
+class ActiveReply:
+    started: float
+    keys: frozenset[str]
+    task: asyncio.Task
+    interrupted: bool = False
+
+    def interrupt(self, incoming, key):
+        if (self.interrupted or self.task.done() or not key or key in self.keys
+                or incoming.get('picked') or incoming.get('absorbed') or incoming.get('interrupt_ignored')
+                or float(incoming.get('at') or 0) <= self.started):
+            return
+        self.interrupted = self.task.cancel()
+
+
 async def generate(
     self: ReplySubsystem, turn: ReplyTurn, state: WorldState, prompt: ReplyPrompt,
     history: list[dict[str, Any]] | None,
@@ -41,6 +59,7 @@ async def generate(
     ctx, batch, decision_id = turn.ctx, turn.batch, turn.decision_id
     system_prompt, user_prompt = prompt.system_prompt, prompt.user_prompt
     blocked_actions = prompt.blocked_actions
+    stream = BubbleStream(self, turn, prompt) if prompt.bubbles else None
     # 时间线打点（用户 m30538：34.4s 那段拆不开）：``llm_start`` 落在
     # "提示词拼好、真正发请求"之前，``llm_done`` 用 finally 保证模型返回或
     # 抛错都打上。其余准备、委托、续接与写库在各自边界单独计时。
@@ -53,32 +72,57 @@ async def generate(
     started = time.monotonic()
     # 生成是最慢的一步：新消息进来时不能等它写完整段才作废，
     # 这里让这次调用和取消请求赛跑（被取消时立刻放弃等待）。
+    request = self._ask_llm(
+        ctx.session_id,
+        system_prompt,
+        user_prompt,
+        contexts=history,
+        image_urls=list(ctx.image_urls) or None,
+        **({"bubble_stream": stream} if stream is not None else {}),
+        call_kind="vw_reply",
+        stage="reply",
+        persona_id=str(getattr(ctx, "persona_id", "") or ""),
+        # 这一轮**真的**进去了哪几块（后面调试页按它显示 included）
+        included=self._reply_included_blocks(state, ctx, blocked_actions),
+        # 没进去的逐条给理由：关着 / 没工具 / 预算 / 没图片 / 没候选 / 权限受限
+        excluded=self._reply_excluded_blocks(state, ctx, blocked_actions),
+    )
+    # 只取消本轮模型等待。相同用户组的工具、私聊和群聊可能共用 state_key。
+    active = ActiveReply(started, frozenset(prompt.context_keys), asyncio.create_task(request))
+    self._reply_generations[ctx.session_id] = active
     try:
-        raw_ok, raw = await self._await_cancellable(
-            ctx.session_id,
-            self._ask_llm(
-                ctx.session_id,
-                system_prompt,
-                user_prompt,
-                contexts=history,
-                image_urls=list(ctx.image_urls) or None,
-                call_kind="vw_reply",
-                stage="reply",
-                persona_id=str(getattr(ctx, "persona_id", "") or ""),
-                # 这一轮**真的**进去了哪几块（后面调试页按它显示 included）
-                included=self._reply_included_blocks(state, ctx, blocked_actions),
-                # 没进去的逐条给理由：关着 / 没工具 / 预算 / 没图片 / 没候选 / 权限受限
-                excluded=self._reply_excluded_blocks(state, ctx, blocked_actions),
-            ),
-            what="这一轮回复",
-            timeout=REPLY_LLM_WAIT_SECONDS,
-        )
+        try:
+            raw_ok, raw = await self._await_cancellable(
+                ctx.session_id, active.task, what="这一轮回复", timeout=REPLY_LLM_WAIT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            if not active.interrupted or asyncio.current_task().cancelling():
+                raise
+            raw_ok, raw = False, None
+    except asyncio.CancelledError:
+        if stream is not None and stream.attempted:
+            await self.db.call('seal_outbox', decision_id, now=self._now())
+        raise
     except Exception as exc:  # noqa: BLE001 - 生成炸了按失败处理，别吞掉
         self._log("warning", f"这一轮生成没走成：{exc}")
         raw_ok, raw = True, None
     finally:
+        if self._reply_generations.get(ctx.session_id) is active:
+            self._reply_generations.pop(ctx.session_id)
         self._mark_timeline(ctx, "llm_done")
-    if not raw_ok or self.cancel_pending(ctx.session_id):
+    if active.interrupted:
+        raw_ok, raw = False, None  # 即使 Provider 吞掉取消，也不采用旧稿。
+    if stream is not None:
+        try:
+            spoken = await stream.finish(raw, not raw_ok or self.cancel_pending(ctx.session_id))
+        except (Exception, asyncio.CancelledError):
+            if stream.attempted:
+                await self.db.call('seal_outbox', decision_id, now=self._now())
+            raise
+        if spoken is not None:
+            self.finish_meme_exposures(ctx, delivered=raw is not None)
+            return spoken
+    if not raw_ok or self.cancel_pending(ctx.session_id) or (stream and stream.status == 'yielded'):
         # 只有等待模型期间被抢断才计入连续打断次数，两种情况都必须回退决策。
         if not raw_ok:
             self._note_interrupt(ctx.session_id)
@@ -102,7 +146,13 @@ async def generate(
         return ReplyOutcome(ok=False, error="大模型调用失败")
     # 请求确实发出去了（附件已经跟着提交）：认领到的这一次出现就此封死。
     self.finish_meme_exposures(ctx, delivered=True)
-    return ModelReply(raw=raw, started=started)
+    normalized = whole_reply(raw, prompt.say_limit, enabled=stream is not None)
+    if normalized is None:
+        if stream is not None and not stream.attempted and retry_bad_header(raw, prompt.say_limit):
+            return ModelReply(raw='', started=started, retry_whole=True)
+        await self.db.call('finish_decision', decision_id, 'failed', now=self._now())
+        return ReplyOutcome(ok=False, error='即时发言格式不符合本轮约定')
+    return ModelReply(raw=normalized, started=started)
 
 
 def retry_as_direct(
@@ -274,7 +324,7 @@ async def parse_plan(
     by_model = bool(parsed.silent)
     reason = str(parsed.silent_reason or "") if by_model else ""
     if by_model:
-        # 这一轮**算她回过话**：水位线要推进（不然同一批消息下一轮会被原样再喂一遍），
+        # 只结束本轮调度，不推进实际发言水位线，
         # 也**不能记成"接管失败"**——那是我们这边出了问题，这是她自己的选择。
         self._log(
             "debug",

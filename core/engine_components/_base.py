@@ -899,12 +899,32 @@ MEMORY_REFUSAL_HINTS = (
 )
 
 
+@dataclass(slots=True)
+class ReplyAccounting:
+    """只活到本窗投递收尾：输入冻结，输出等平台回执后再填。"""
+
+    session_id: str
+    user_id: str
+    user_name: str
+    dialogue: str = ''
+    job: dict[str, Any] | None = None
+    draft: tuple[str, ...] = ()
+    memory: str = ''
+    chat_note: str = ''
+    open_topic: str = ''
+    own_topic: str = ''
+    own_topic_done: bool = False
+    intent: str = ''
+    has_open_topics: bool = False
+
+
 @dataclass
 class TickOutcome:
     """一次 tick 对某个会话产生的可见结果。"""
 
     session_id: str
     messages: list[str] = field(default_factory=list)
+    accounting: ReplyAccounting | None = field(default=None, init=False, repr=False)
     confirmed_live_receipts: list[SendReceipt] = field(default_factory=list)
     confirmed_live_segment_ids: list[str] = field(default_factory=list)
     confirmed_live_records: list[dict[str, Any]] = field(default_factory=list)
@@ -1346,6 +1366,12 @@ class MessageContext:
     event_id: str = ""
     """平台不给 message_id 时，由监听侧生成、存在 event extra 里的稳定内部 id。"""
 
+    receipt_driven: bool = False
+    """宿主逐段确认后才记发言；纯引擎调用保留原交付约定。"""
+
+    bubble_sender: Any = None
+    """仅普通本窗回复可用的宿主分段发送端口。"""
+
     timeline_marker: Any = None
     """可选：给这条回复的时间线打点用的回调（``marker(name)``）。
 
@@ -1387,6 +1413,11 @@ class ReplyOutcome:
     live_messages: list[str] = field(default_factory=list)
     """已经**当场发出去**的几句（慢动作之前先说的）：调用方别再发一遍。"""
 
+    receipt_driven: bool = False
+    yield_between_bubbles: bool = False
+    context_keys: tuple[str, ...] = ()  # 仅用于发言后的可见范围，不是决策输入
+    accounting: ReplyAccounting | None = field(default=None, repr=False)
+    stream_status: str = ""
     task_control_reply: bool = False
     live_sent: bool = False
     """这一轮是不是已经即时发过话了：收尾那条就不用再引用她的消息。"""
@@ -1460,12 +1491,11 @@ class ReplyOutcome:
     """同上，按会话分开的图片。"""
 
     silenced: bool = False
-    """她这一轮**回过话**，但一个字都没发出去。
+    """这轮调度已处理，但一个字都没发出去。
 
     两种来源：扩展的 ``reply_replace`` 把她的话收了，或者**她自己**写了
     ``response: false``（是不是她自己的主意看 ``silent_by_model``）。
-    调用方要照常推进「回过话」的水位线 / 已读游标，也不能落回主人格——
-    不然世界以为这批消息没被回过，下一轮会原样再喂一遍。
+    只标记触发已处理，不推进发言水位线，也不能落回主人格。
     """
 
     silent_reason: str = ""

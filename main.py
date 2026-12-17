@@ -622,11 +622,16 @@ from .web import EditorAuth, WebControllers, _register_web_apis as _bind_web_api
 
 from .adapters.plugin_components import PluginComponents, components_for
 
+
+class _DebugEcho(str):
+    """与同文聊天气泡区分，调试回显不进入人格聊天历史。"""
+
+
 @register(
     PLUGIN_NAME,
     "exneverbur",
     "给 Bot 一个私有空间、动作、日程、场景记忆和工具能力，让 ta 像住在群里一样生活。",
-    "3.1.0",
+    "4.0.0",
 )
 class VirtualWorldPlugin(Star):
     @staticmethod
@@ -763,6 +768,8 @@ class VirtualWorldPlugin(Star):
         不能再打断它自己（用户 m19362）。"""
         self._reply_session: dict[str, str] = {}
         """锁被**哪个会话**占着（用户 m19936）：只有同一个会话的新消息才打断它。"""
+        self._bubble_gaps: dict[str, asyncio.Event] = {}
+        """只在两句之间登记。按原始窗口唤醒打字停顿，不取消已经开始的投递。"""
         self._reply_retries: dict[str, asyncio.Task] = {}
         """被打断之后排着的补偿重试（每个会话一条），见 :meth:`_schedule_interrupt_retry`。"""
         self._reply_seen: dict[str, dict[str, float]] = {}
@@ -1352,9 +1359,11 @@ class VirtualWorldPlugin(Star):
         text = str(event.get_message_str() or "")
         if _is_command(text) or _is_command_event(event):
             return False
-        return bool(
-            event.is_wake_up() or _is_at_bot(event) or event.is_private_chat()
-        )
+        # AstrBot sets is_wake for any matching listener, including our observer.
+        # Those messages are background, not requests; router reinjections are explicit.
+        wake = getattr(event, 'is_at_or_wake_command', None)
+        return bool(event.is_private_chat() or _is_at_bot(event) or _is_soft_wake(event)
+                    or (event.is_wake_up() if wake is None else wake))
 
     async def _she_is_asleep(self, session_id: str) -> bool:
         """她现在是不是睡着（只读一次会话状态；读不到就当醒着，别把回复卡掉）。"""
@@ -1398,6 +1407,27 @@ class VirtualWorldPlugin(Star):
             return True
         seen[identity] = now
         return False
+
+    def _interrupt_chat_generation(self, session_id, event, incoming) -> bool:
+        """本窗正在生成或等待下一句时只做局部处理，不写同组共享的动作取消表。"""
+        active = getattr(self.engine, '_reply_generations', {}).get(session_id)
+        gap = getattr(self, '_bubble_gaps', {}).get(session_id)
+        if active is None and gap is None:
+            return False
+        if not incoming or not self.engine._interrupt_pending() or not self.engine.interrupt_allowed(session_id):
+            return True
+        key = self._reply_lock_key(session_id)
+        identity = _reply_identity(event)
+        if identity and identity == self._reply_owner.get(key):
+            return True
+        if active is not None:
+            active.interrupt(incoming, self.engine.event_key_of(incoming))
+            if not active.interrupted:
+                return True
+        # 末行没有换行时，最后一句在模型任务结束后才解析，此时也要能让话。
+        if gap is not None and not any(incoming.get(k) for k in ('absorbed', 'picked', 'interrupt_ignored')):
+            gap.set()
+        return True
 
     def _reply_lock(self, session_id: str) -> asyncio.Lock:
         key = self._reply_lock_key(session_id)
@@ -1455,12 +1485,15 @@ class VirtualWorldPlugin(Star):
             and not same_message
             and same_session
             and getattr(self, "engine", None) is not None
+            and not self._interrupt_chat_generation(
+                session_id, event, event.get_extra(VW_INCOMING_EXTRA, None) if event and hasattr(event, 'get_extra') else None
+            )
         ):
             # 连着被打断太多次就先让她说完（上限与窗口在 engine 里：3 次 / 180 秒）。
             # 用户 m09726：不要在提示词里加限制，把原来那条上限复用上就行。
             allowed = True
             try:
-                allowed = bool(self.engine.interrupt_allowed(session_id))
+                allowed = bool(self.engine.interrupt_allowed(session_id) and self.engine._interrupt_pending())
             except Exception:  # noqa: BLE001 - 判断不了就当允许，别挡住这一条
                 allowed = True
             if allowed:
@@ -1469,6 +1502,9 @@ class VirtualWorldPlugin(Star):
                     # request_cancel 返回本次登记的请求；同一事件循环内立即标记来源。
                     if isinstance(request, dict):
                         request["source"] = "incoming_message"
+                        incoming = event.get_extra(VW_INCOMING_EXTRA, None) if event else None
+                        if incoming:
+                            request["event_key"] = self.engine.event_key_of(incoming)
                 except Exception as exc:  # noqa: BLE001 - 取消请求发不出去不该挡住这一条
                     if self.debug:
                         self.logger.info(f"[virtual_world] 发不出取消请求：{exc}")
@@ -1568,6 +1604,7 @@ class VirtualWorldPlugin(Star):
             user_name=str(last.get("user_name") or ""),
             text="\n".join(texts),
             raw_text="\n".join(texts),
+            receipt_driven=True,
             is_wake=True,
             is_mentioned=True,
             is_private=":FriendMessage:" in session_id
@@ -1596,7 +1633,9 @@ class VirtualWorldPlugin(Star):
             # 又被新消息抢了 / 模型没给话：这一批还在队列里，下一轮会带上，不再重试
             return
         receipt = await self.messenger.send_text(session_id, lines)
-        if not receipt:
+        lines = await self._remember_confirmed(outcome, session_id, lines, receipt)
+        await self._finish_reply_accounting(outcome, session_id, [*getattr(outcome, 'live_messages', ()), *lines])
+        if not lines:
             self.logger.debug(
                 f"[virtual_world] 补偿回复没发出去：{getattr(receipt, 'error', '')}"
             )
@@ -2014,6 +2053,7 @@ class VirtualWorldPlugin(Star):
             router=_router_view(event),
             # 引擎不认宿主的事件对象：把"往这条消息的 extra 里追加一个打点"包成
             # 回调带进去，`handle_reply` 才能把 llm_start / llm_done 打进同一条时间线。
+            receipt_driven=True,
             timeline_marker=lambda name: _timeline_mark(event, name),
         )
 
@@ -2156,6 +2196,7 @@ class VirtualWorldPlugin(Star):
                 event.stop_event()
                 await self._report_timeline(event, session_id, "并入上一条")
                 return
+            quoted = ''
             # Snapshot pending questions before normal planning. Never let this input approve
             # a question it just created, or dispatch the same task again as ordinary chat.
             try:
@@ -2200,6 +2241,12 @@ class VirtualWorldPlugin(Star):
                                        str(getattr(event, 'message_str', '') or ''))
             _timeline_mark(event, "reply_start")
             history = self._reply_history(req)
+            if (awake_at_start and not quoted and not ctx.image_urls and not ctx.meme_images
+                    and not ctx.reply_to
+                    and not getattr(attachments, 'pending', None)
+                    and not any(r.message == attachments.message for r in getattr(attachments, 'refs', ()))
+                    and self._allows_bubbles(event)):
+                ctx.bubble_sender = self._bubble_sender(event)
             # 阶段A3：她那一侧不是我们发的那几句，按 bot_external 留痕
             # （只记账，不改历史、不据此跳过这一轮）。
             _note_unknown_direct_sends(self.engine, history, session_id)
@@ -2224,7 +2271,7 @@ class VirtualWorldPlugin(Star):
             # 醒着开始、回出来时她已经睡了：这句不发。
             # 2026-10-19 真机：23:28 有人 @ 她，模型卡了 1454 秒，23:52 回出来时她已经在睡，
             # 群里照样收到一句「这花田配白墙黑瓦有点好看」——就是漏了这个复查。
-            if awake_at_start and await self._she_is_asleep(session_id):
+            if awake_at_start and not getattr(outcome, 'stream_status', '') and await self._she_is_asleep(session_id):
                 for target in list(getattr(outcome, "replied_sessions", []) or []) or [session_id]:
                     try:
                         await self.engine.mark_reply_batch_processed(
@@ -2242,7 +2289,7 @@ class VirtualWorldPlugin(Star):
                     event, session_id, "生成期间她睡着了，这句话不发了"
                 )
                 return
-            echo = list(getattr(outcome, "debug_messages", []) or [])
+            echo = [_DebugEcho(x) for x in getattr(outcome, "debug_messages", []) or []]
             # 这一轮工具 / 指令生成出来的图（生图动作走的就是这里）
             made_images = list(getattr(outcome, "images", []) or [])
             # 她这一轮要说的话：当前会话一份，另外可能还有"只说给别处"的
@@ -2270,7 +2317,7 @@ class VirtualWorldPlugin(Star):
                 # 这一轮**算她回过话**，但一条都不发。两种情况：
                 #   - 扩展把她的独立发言静默了（正文由扩展自己写、自己发）；
                 #   - 她自己写了 response: false（不想接这句话，原因记在 silent_reason）。
-                # 水位线都必须照推，否则世界以为这批消息没被回过，下一轮会把同一批原样再喂一遍。
+                # 只结束这次调度；没有实际发言，新增对话仍然保留。
                 targets = list(getattr(outcome, "replied_sessions", []) or [])
                 for target in targets or [session_id]:
                     try:
@@ -2334,7 +2381,9 @@ class VirtualWorldPlugin(Star):
                         payload_bindings = None
                 else:
                     payload = self._merge_with_echo(bridged, outcome, echo)
-                sent_ok = True
+                stream_status = getattr(outcome, 'stream_status', '')
+                sent_ok = stream_status != 'failed'
+                yielded = stream_status == 'yielded'
                 # Freeze every deferred artifact before the first receipt can terminalize the batch.
                 if payload_bindings is not None:
                     for index, binding in enumerate(payload_bindings):
@@ -2375,7 +2424,12 @@ class VirtualWorldPlugin(Star):
                         generation_bindings=payload_bindings,
                         recall_quirks=dict(getattr(outcome, "recall_quirks", {}) or {}),
                     )
-                    sent_ok = bool(receipt) and not receipt.partial
+                    if getattr(outcome, 'receipt_driven', False):
+                        pending_lines = await self._remember_confirmed(outcome, session_id, payload, receipt)
+                    statuses = {r.get('status') for r in receipt.segment_receipts}
+                    yielded = yielded or ('cancelled' in statuses and statuses <= {
+                        'cancelled', SEND_ACCEPTED, SEND_DELIVERED})
+                    sent_ok = sent_ok and bool(receipt) and (not receipt.partial or yielded)
                     if sent_ok:
                         arm_download(self.engine, attachments, payload, receipt, require_presentation=True)
                         if getattr(outcome, 'task_control_reply', False):
@@ -2386,6 +2440,9 @@ class VirtualWorldPlugin(Star):
                                                               session_id=session_id, replied=True)
                     if payload_bindings is None:
                         await self.engine.record_topic_reply_receipt(outcome, session_id, payload, receipt, finish=False)
+                await self._finish_reply_accounting(
+                    outcome, session_id, [*live_lines, *(pending_lines if payload else [])]
+                )
                 # 说给别处的那些：逐条投到那个会话（不带引用——那条消息不在这里）
                 # 投失败的目标**不算回过话**：水位线不推进，它下一轮还会被当成新的
                 failed_targets: set[str] = {session_id} if not sent_ok else set()
@@ -2396,6 +2453,7 @@ class VirtualWorldPlugin(Star):
                 for target, texts in routed.items():
                     try:
                         routed_receipt = await self.engine.send_topic_routed_text(outcome, target, list(texts))
+                        await self._remember_confirmed(outcome, target, texts, routed_receipt, routed=True)
                         if (
                             not routed_receipt
                             or routed_receipt.partial
@@ -2458,7 +2516,7 @@ class VirtualWorldPlugin(Star):
                     # 追问（用户 m27236 / m28281）：等不等由她写在回话的 JSON 里
                     # （`expects_reply`），这里只照着起算。放在"确认发出去了"之后：
                     # 平台没收下的话不该起算，不然她会追问一句对方根本没看见的话。
-                    expecting = getattr(outcome, "expects_reply", None)
+                    expecting = False if yielded or stream_status == 'interrupted' or not sent_ok else getattr(outcome, "expects_reply", None)
                     try:
                         frow = await self.engine.note_own_speech(
                             session_id,
@@ -2504,7 +2562,9 @@ class VirtualWorldPlugin(Star):
                         f"messages={live_lines + pending_lines}"
                     )
                 event.stop_event()
-                await self._report_timeline(event, session_id, "已回复")
+                reason = ("已让出话轮" if yielded else "生成中断，已保留发言" if stream_status == 'interrupted'
+                          else "已回复" if sent_ok else "发送未全部确认")
+                await self._report_timeline(event, session_id, reason)
                 return
             if str(getattr(outcome, "error", "")) == REPLY_INTERRUPTED:
                 # 这一轮被新消息打断：作废，不补一句也不交给主人格——
@@ -2556,7 +2616,8 @@ class VirtualWorldPlugin(Star):
                 await self._fire_hook(event, "OnAfterMessageSentEvent")
             await self._note_takeover_fallback(session_id, outcome)
             event.stop_event()
-            await self._report_timeline(event, session_id, "接管没生效")
+            reason = "发送未确认" if getattr(outcome, 'stream_status', '') == 'failed' else "接管没生效"
+            await self._report_timeline(event, session_id, reason)
             return
 
     async def _trim_tools(self, session_id: str, req) -> None:
@@ -2595,6 +2656,61 @@ class VirtualWorldPlugin(Star):
             self.logger.debug(f"[virtual_world] 调试回显发送失败：{exc}")
             return False
 
+    def _allows_bubbles(self, event) -> bool:
+        """需要整段否决、改写或装饰的插件不能在发送后才收到正文。"""
+        if not getattr(getattr(self.engine, 'llm', None), 'streaming', False):
+            return False
+        try:
+            from .extensions.base import WorldExtension
+            for ext in self.engine.extensions._extensions.values():
+                for name in ('guard_reply', 'transform_reply'):
+                    if getattr(getattr(ext, name), '__func__', None) is not getattr(WorldExtension, name):
+                        return False
+            if self.reply_hook_bridge:
+                from astrbot.core.star.star_handler import EventType, star_handlers_registry
+                for hook in (EventType.OnLLMResponseEvent, EventType.OnDecoratingResultEvent):
+                    handlers = star_handlers_registry.get_handlers_by_event_type(hook, plugins_name=event.plugins_name)
+                    # 宿主的群历史持久化和本插件的防二次回复守卫不改写正文，
+                    # 仍在结束时对实际发出的前缀调用一次。其余钩子要求整轮处理。
+                    observers = {(__name__, 'on_host_result'),
+                                 ('astrbot.builtin_stars.astrbot.main', 'persist_llm_response')}
+                    if any((h.handler_module_path, h.handler_name) not in observers for h in handlers):
+                        return False
+            return True
+        except Exception:
+            return False
+
+    async def _wait_bubble_gap(self, session_id: str, delay: float) -> None:
+        """只缩短发前停顿；唤醒后仍由发送端复查是否应让话。"""
+        if delay <= 0 or self.engine._latest_incoming_at(session_id) > 0:
+            return
+        gap = self._bubble_gaps[session_id] = asyncio.Event()
+        try:
+            await asyncio.wait_for(gap.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            if self._bubble_gaps.get(session_id) is gap:
+                self._bubble_gaps.pop(session_id)
+
+    def _bubble_sender(self, event):
+        session = event.unified_msg_origin
+        due = 0.0
+
+        async def send(binding):
+            nonlocal due
+            await self._wait_bubble_gap(session, due - time.monotonic())
+            if (await self._she_is_asleep(session) or not self._allows_bubbles(event)
+                    or self.engine.cancel_pending(session) or self.engine._latest_incoming_at(session) > 0):
+                return None
+            # 从这里起即使宿主回调报错也不能再交回默认模型。
+            event.stop_event()
+            receipt = await self._send_reply(event, [binding.text], generation_bindings=[binding],
+                                             operation_id=binding.context.decision_id)
+            due = time.monotonic() + self.typing_delay_for(binding.text)
+            return receipt
+        return send
+
     async def _send_live_say(self, session_id: str, message: str) -> SendReceipt:
         """把她说出口的这一句立刻发出去（引擎在慢动作开始前调它）。
 
@@ -2620,6 +2736,34 @@ class VirtualWorldPlugin(Star):
             sent = SendReceipt(target=session_id, status=SEND_UNKNOWN if isinstance(exc, (TimeoutError, ConnectionError)) else SEND_FAILED)
         self._live_say_tail[session_id] = body if sent else ""
         return sent
+
+    async def _finish_reply_accounting(self, outcome, session_id, lines):
+        from .core.engine_components.reply_effects import confirm_accounting
+        try:
+            await confirm_accounting(self.engine, outcome, session_id, lines)
+        except Exception as exc:
+            self.logger.warning(f'[virtual_world] 回复已投递，记账失败：{type(exc).__name__}')
+
+    async def _remember_confirmed(self, outcome, session_id, texts, receipt, *, routed=False):
+        """Persist what the platform accepted, not the draft before hooks or an unsent tail."""
+        if not getattr(outcome, 'receipt_driven', False):
+            return texts if receipt else []
+        from .core.engine_components.reply_effects import remember_speech
+        segments = getattr(receipt, 'segment_receipts', ()) or ()
+        confirmed = {row['index']: row for row in segments
+                     if row.get('status') in (SEND_ACCEPTED, SEND_DELIVERED)}
+        whole = not segments and bool(receipt) and not getattr(receipt, 'partial', False)
+        lines = [confirmed.get(i, {}).get('spoken_text', text) for i, text in enumerate(texts)
+                 if (i in confirmed or whole) and not isinstance(text, _DebugEcho)]
+        if lines:
+            try:
+                async with self.engine.session_state(session_id) as state:
+                    remember_speech(self.engine, state, session_id, lines, outcome.reasoning,
+                                    [] if routed else outcome.at_targets)
+            except Exception as exc:
+                # Never turn a local memory failure into a retry of a real send.
+                self.logger.warning(f'[virtual_world] 发言已确认，写入聊天上下文失败：{type(exc).__name__}')
+        return lines
 
     async def _send_reply(
         self,
@@ -2668,7 +2812,31 @@ class VirtualWorldPlugin(Star):
         )
         from .adapters import proposal_message
         proposal_window = proposal_message.current(event, session_id)
+        may_yield = (getattr(topic_outcome, 'yield_between_bubbles', False) and not refs
+                     and not getattr(proposal_window, 'pending', None) and not recall_quirks
+                     and self.engine._interrupt_pending() and self.engine.interrupt_allowed(session_id))
+
+        async def pause_after(content: str) -> None:
+            delay = self.typing_delay_for(content)
+            if may_yield:
+                await self._wait_bubble_gap(session_id, delay)
+            elif delay > 0:
+                await asyncio.sleep(delay)
+
         for index, content in enumerate(pending):
+            if (index and may_yield and self.engine._latest_incoming_at(session_id) > 0
+                    and all(r['status'] in (SEND_ACCEPTED, SEND_DELIVERED) for r in segment_receipts[:index])):
+                # A new eligible input gets the floor. Never requeue the already spoken prefix.
+                for j in range(index, len(pending)):
+                    binding = generation_bindings[j] if generation_bindings is not None else None
+                    sid = (f'{binding.segment_id}:0' if binding is not None else
+                           f'{operation_id}:trusted:{j}:0' if generation_bindings is not None else
+                           f'{operation_id}:{j}')
+                    row = await self.engine.db.call('record_segment_receipt', sid,
+                        status='cancelled', error='yielded_to_input', now=time.time())
+                    segment_receipts[j].update(segment_id=sid, status=row['status'])
+                break
+
             if self.messenger.blocked(session_id):
                 # 刚发送失败过：不再往下试，免得把队列越堆越长
                 break
@@ -2688,6 +2856,7 @@ class VirtualWorldPlugin(Star):
                     recalled_ok = bool(q_ids) and await self.messenger.recall_message(session_id, q_ids[0])
                     if not recalled_ok and quirk.get("followup_text"):
                         fb_text = str(quirk["followup_text"])
+                        segment_receipts[index]["spoken_text"] = fb_text
                         if generation_bindings is not None and generation_bindings[index] is not None:
                             binding = generation_bindings[index]
                             async def phase_send_fallback():
@@ -2705,9 +2874,7 @@ class VirtualWorldPlugin(Star):
                                 if phase_receipt.status in {SEND_ACCEPTED, SEND_DELIVERED}:
                                     self.messenger.mark_sent(session_id)
                                     if index < len(pending) - 1:
-                                        delay = self.typing_delay_for(content)
-                                        if delay > 0:
-                                            await asyncio.sleep(delay)
+                                        await pause_after(content)
                             except Exception as exc:
                                 segment_receipts[index].update(segment_id=f'{binding.segment_id}:0', status=SEND_UNKNOWN)
                                 self.messenger.mark_failed(session_id, exc)
@@ -2719,9 +2886,7 @@ class VirtualWorldPlugin(Star):
                         self.messenger.mark_sent(session_id)
                         if index == len(pending) - 1:
                             break
-                        delay = self.typing_delay_for(content)
-                        if delay > 0:
-                            await asyncio.sleep(delay)
+                        await pause_after(content)
                         continue
                 except Exception:
                     pass
@@ -2739,6 +2904,7 @@ class VirtualWorldPlugin(Star):
                 async def fallback(text):
                     if text is not None:
                         chain[-1] = Plain(text=text)
+                        segment_receipts[index]["spoken_text"] = text
                     return await event.send(MessageChain(chain))
                 return await proposal_message.send(self.engine, event, proposal_window, content, fallback)
 
@@ -2756,9 +2922,7 @@ class VirtualWorldPlugin(Star):
                     if phase_receipt.status in {SEND_ACCEPTED, SEND_DELIVERED}:
                         self.messenger.mark_sent(session_id)
                         if index < len(pending) - 1:
-                            delay = self.typing_delay_for(content)
-                            if delay > 0:
-                                await asyncio.sleep(delay)
+                            await pause_after(content)
                 except Exception as exc:
                     segment_receipts[index].update(segment_id=f'{binding.segment_id}:0', status=SEND_UNKNOWN)
                     self.messenger.mark_failed(session_id, exc)
@@ -2791,9 +2955,7 @@ class VirtualWorldPlugin(Star):
                 continue
             if index == len(pending) - 1:
                 break  # 最后一条不用再等
-            delay = self.typing_delay_for(content)
-            if delay > 0:
-                await asyncio.sleep(delay)
+            await pause_after(content)
 
         image_receipt = None
         if refs and not self.messenger.blocked(session_id):
@@ -2921,7 +3083,7 @@ class VirtualWorldPlugin(Star):
         for slot in range(len(raw) + 1):
             result.extend(buckets.get(slot, []))
             if slot < len(raw):
-                result.extend(self.split_messages([raw[slot]]))
+                result.extend(self.split_messages([bridged[slot]]))
         return result
 
     async def _bridge_reply_hooks(
@@ -3463,6 +3625,10 @@ class VirtualWorldPlugin(Star):
         # 时间线：这一刻才算"这条消息到了"。她被 @ 之后要等多久才开口，
         # 起点在这里——中间那段是宿主 / 路由 / 前一条回复占着管线
         self._timeline_note_arrival(event, session_id)
+        # The router copies extras on reinjection. Preserve the local monotonic clock;
+        # never trust the platform timestamp or move a delayed item back in queue order.
+        if hasattr(event, 'get_extra') and event.get_extra('vw_first_observed', None) is None:
+            event.set_extra('vw_first_observed', time.monotonic())
         # 用户 m09264：这里**不**记"旧台词作废"——来了条消息不等于她要回。作废的
         # 触发点是"又发起了一次新的模型请求"，那个标记写在 engine.handle_reply
         # 真正发请求之前（以及自主 / 日程 / 事件各自那一轮的开头）。
@@ -3478,7 +3644,16 @@ class VirtualWorldPlugin(Star):
                     raw_text,
                     identity=_incoming_identity(event, raw_text),
                 )
+                if _is_soft_wake(event):
+                    first = event.get_extra('vw_first_observed', None)
+                    if isinstance(first, (int, float)) and 0 < first <= incoming['at']:
+                        incoming['quiet_at'] = first
                 event.set_extra(VW_INCOMING_EXTRA, incoming)
+                # 先于数据库、世界锁和宿主串行钩子；只读去重表，不抢占后面真正接管的名额。
+                identity = _reply_identity(event)
+                seen = self._reply_seen.get(self._reply_lock_key(session_id), {}).get(identity, 0)
+                if time.time() - seen > REPLY_DUPLICATE_TTL_SECONDS:
+                    self._interrupt_chat_generation(session_id, event, incoming)
                 # 输入事实落库（阶段 A1）：身份相同就是同一个事件，重复投递只留一行；
                 # 登记失败也照常往下走（它只是留痕，不影响要不要回这一条）
                 await self.engine.remember_source_event(incoming)

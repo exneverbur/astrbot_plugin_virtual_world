@@ -835,8 +835,9 @@ class RuntimeContextLayer(PromptLayerComponent):
                 )
             at = float(item.get("at", 0) or 0.0)
             stamp = self._chat_time(at, now)
-            number = item.get("quote_no")
-            prefix = f"[{number}] " if isinstance(number, int) and number > 0 else ""
+            # 同人连发仍然只写一次名字。按正文、续行的顺序列出各自编号。
+            numbers = [str(one.get("quote_no") or "–") for one in group]
+            prefix = f"[{', '.join(numbers)}] " if any(one.get("quote_no") for one in group) else ""
             out.append(f"- {prefix}[{stamp}] {who}: {body}")
         out.extend(echo_notes)
         return out, marks_used
@@ -1062,7 +1063,9 @@ class RuntimeContextLayer(PromptLayerComponent):
         # 她刚说完没人接的时候，@ 是更早的历史命中——拿它去盖"没人接"，
         # 模型会以为那句话是对她说的，于是追着自己那一句重新解释一遍。
         # 最后一条不是她说的时，mention 仍然优先（那确实是冲她来的）。
-        if last_is_self:
+        if last_is_self and fresh[-1].get("_reply_history"):
+            address_line = "这些是你之前说过的话；之后收到的新消息在下面的待回复区。\n"
+        elif last_is_self:
             address_line = (
                 "这几条的最后一句是**你自己刚说的**，之后没有人接："
                 "这不是新的对话输入，别把它当成有人在跟你说话，"

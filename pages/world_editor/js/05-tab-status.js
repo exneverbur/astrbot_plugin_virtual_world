@@ -756,10 +756,10 @@ function renderStatusSections(data, stateLabel) {
   );
   statusLine(
     runtimeBox,
-    "未回应",
-    `本会话 ${Number(data.chat_unreplied_count || 0)} 行没回、${
+    "对话上下文",
+    `上次发言后新增 ${Number(data.chat_unreplied_count || 0)} 行，历史 ${
       Number(data.chat_replied_count || 0)
-    } 行已回（留档 ${data.chat_history_count || 0} 条）`,
+    } 行（留档 ${data.chat_history_count || 0} 条）`,
   );
   const chatNote = String(data.chat_note || "").trim();
   statusLine(

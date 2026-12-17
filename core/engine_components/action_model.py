@@ -130,6 +130,7 @@ async def _ask_llm(
     included: list[str] | None = None,
     excluded: list[tuple[str, str]] | None = None,
     source: str = "constructed",
+    bubble_stream: Any = None,
 ) -> str | None:
     """所有 VW 侧模型调用的**唯一出口**（P0-1 的观测点）。
 
@@ -170,6 +171,7 @@ async def _ask_llm(
         if internal and callable(getattr(type(port), 'generate_background', None)):
             generate = port.generate_background
         reply = await generate(
+            **({"bubble_stream": bubble_stream} if bubble_stream is not None else {}),
             session_id=session_id,
             system_prompt=system_prompt,
             prompt=prompt,

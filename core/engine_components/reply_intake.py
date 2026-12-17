@@ -91,13 +91,16 @@ async def begin_turn(self: ReplySubsystem, ctx: MessageContext) -> ReplyTurn | R
     # 「合并重启」：她还在调模型时又来了新消息，就把几条并成一次请求重新发起。
     # 只在还没开始发送的窗口里做（最多 MERGE_MAX_RESTARTS 次），所以不会有"说了半句又改口"。
     # 先等一个「安静期」：对方连着打字就等他打完，一起回（新消息会刷新计时）
-    # 真的 @ 了她（群里的 @）就不等：@ 的意思是现在答我。私聊不算——那里
-    # 连着打三行是常态，合并窗口正是为它准备的。
+    # Only genuine router releases get credit for a batch, never ambient messages or a direct @.
     direct_mention = bool(ctx.is_mentioned and not ctx.is_private)
+    rows = (ctx.router or {}).get('batch') or []
+    routed_batch = bool(ctx.is_soft_wake and not direct_mention and len(rows) > 1
+                        and any(row.get('released') for row in rows))
     wait_started = time.monotonic()
-    await self._wait_for_quiet(ctx.session_id, direct=direct_mention)
+    await self._wait_for_quiet(ctx.session_id, direct=direct_mention,
+                               private=ctx.is_private, routed_batch=routed_batch)
     # 这一轮要回的就是一个**显式 batch**：触发她的那条 + 安静期里并进来的几条。
-    # batch 是这一轮唯一的数据源（排序 / 去重 / 渲染 / 释放都看它），
+    # batch 是调度和决策输入的唯一来源；阅读范围另由 reply_prompt 合并，
     # 后面合并重启也只是往同一个 batch 里追加。
     batch = self._start_reply_batch(ctx)
     ctx_key = ctx.event_key
@@ -116,6 +119,11 @@ async def begin_turn(self: ReplySubsystem, ctx: MessageContext) -> ReplyTurn | R
     for record in batch:
         record["absorbed"] = True
         record["picked"] = True
+    # 排队时的取消只针对尚未纳入本轮的新输入，不应取消已合并的整批。
+    request = self.cancel_requested(ctx.session_id)
+    if (request and request.get('source') == 'incoming_message'
+            and request.get('event_key') in {self.event_key_of(r) for r in batch if self.event_key_of(r)}):
+        self.clear_cancel_request(ctx.session_id)
     if self.is_event_command(ctx.text):
         # 「/vw event h」这种指令是开关，不是他说的话：原样交给她，她会一本正经地
         # 回一句"你怎么又敲这指令"。换成一句世界内的话，让她按"他刚把这一场开了起来"往下接。

@@ -598,7 +598,7 @@ class ReplySubsystem(EngineComponent):
             self._log("warning", f"写 incoming_absorbed 失败：{exc}")
 
     def pending_reply_count(self, session_id: str) -> int:
-        """这个会话还有几条消息在等着被回（诊断/日志用，不参与判定）。"""
+        """尚未消费的调度触发数。不是模型看到的待回复消息数。"""
 
         scope = self.merge_scope(session_id)
         origin = str(session_id or "")
@@ -644,15 +644,17 @@ class ReplySubsystem(EngineComponent):
     def _latest_incoming_at(self, session_id: str) -> float:
         """这个"她"最近一条还在等着的消息是什么时候到的（安静期用）。"""
 
+        return max(self._pending_stamps(session_id), default=0.0)
+
+    def _pending_stamps(self, session_id: str) -> list[float]:
         queue = self._pending_replies.get(self.merge_scope(session_id)) or []
-        stamps = [
-            float(item.get("at") or 0.0)
+        return [
+            float(item.get("quiet_at") or item.get("at") or 0.0)
             for item in queue
             if not item.get("absorbed")
             and not item.get("picked")
             and str(item.get("session") or "") == str(session_id or "")
         ]
-        return max(stamps) if stamps else 0.0
 
     def _abort_records(
         self, session_id: str, records: list[dict[str, Any]]
@@ -747,6 +749,7 @@ class ReplySubsystem(EngineComponent):
         for record in records:
             if not isinstance(record, dict):
                 continue
+            record.pop('trigger', None)  # 上轮触发者被合并后只作前文，不抢新一轮的身份。
             record["absorbed"] = False
             record["picked"] = False
             if not any(item is record for item in queue):
@@ -904,7 +907,8 @@ class ReplySubsystem(EngineComponent):
             )
         return entries
 
-    async def _wait_for_quiet(self, session_id: str, *, direct: bool = False) -> None:
+    async def _wait_for_quiet(self, session_id: str, *, direct: bool = False,
+                              private: bool = False, routed_batch: bool = False) -> None:
         """安静期：先等几秒看对方还有没有下文；有新消息就重新计时（有硬顶）。
 
         这是"像真人打字"的核心——连发两句她会听完一起回，而不是答一句、再答一句。
@@ -934,13 +938,14 @@ class ReplySubsystem(EngineComponent):
                 cap if cap > 0 else window,
                 float(getattr(style, "mention_wait_max_seconds", DIRECT_MERGE_MAX_SECONDS) or 0.0),
             )
-        deadline = time.monotonic() + (cap if cap > 0 else window)
+        first = min(self._pending_stamps(session_id), default=time.monotonic())
+        deadline = first + (cap if cap > 0 else window)
         while True:
-            latest = self._latest_incoming_at(session_id)
-            now = time.monotonic()
-            if latest <= 0 or (now - latest) >= window or now >= deadline:
+            delay = reply_batch.quiet_delay(self._pending_stamps(session_id), time.monotonic(),
+                window=window, deadline=deadline, private=private, routed_batch=routed_batch)
+            if delay <= 0:
                 return
-            await asyncio.sleep(min(0.25, max(0.05, latest + window - now)))
+            await asyncio.sleep(min(0.25, delay))
 
     def _apply_reply_replacement(
         self, outcome: ReplyOutcome, picked: str, *, session_id: str = "", raw: str = ""
@@ -1151,9 +1156,21 @@ class ReplySubsystem(EngineComponent):
         for attempt in range(MERGE_MAX_RESTARTS + 1 + REPLY_GUARD_RETRIES):
             async with self.session_state(ctx.session_id) as state:
                 prompt = await prepare_prompt(self, turn, state, retry, history)
+            # 在召回/拼提示词期间收到的待回消息，不值得为旧提示词发起一次请求。
+            if self._latest_incoming_at(ctx.session_id) > 0:
+                changed = await reply_intake.merge_arrivals(self, turn, attempt=attempt, started=turn.wait_started)
+                if isinstance(changed, ReplyOutcome):
+                    return changed
+                if changed:
+                    continue
             result = await reply_generation.generate(self, turn, state, prompt, history)
             if isinstance(result, ReplyOutcome):
                 return result
+            if result.retry_whole:
+                # 尚未投递的坏首帧：丢弃原文，用原人格与现场按整轮协议重问一次。
+                retry.whole_only = True
+                self._log('debug', '即时首帧不完整，回退到整轮回复')
+                continue
             raw = result.raw
             # 扩展可以判"这一轮是废的"（模型丢了一句"我不能生成这类内容"）：
             # 不解析、不执行、不发送，直接重问一次；问满次数就这一轮不出声。
@@ -1583,7 +1600,8 @@ class ReplySubsystem(EngineComponent):
             "user_name": str(getattr(ctx, "user_name", "") or ""),
             "is_private": bool(getattr(ctx, "is_private", False)),
             "user_text": str(getattr(ctx, "text", "") or ""),
-            "bot_messages": list(outcome.said_messages()),
+            "dialogue": outcome.accounting.dialogue if outcome.accounting else "",
+            "bot_messages": [] if outcome.accounting else list(outcome.said_messages()),
             "persona_brief": str(persona_text or "")[:300],
             "existing_open_topics": [
                 str(item.get("text") or "")
@@ -1603,12 +1621,10 @@ class ReplySubsystem(EngineComponent):
             "now_ts": float(self._now()),
             "inline_filled": inline_filled,
         }
-        try:
-            task = asyncio.create_task(self._run_cold_accounting(job))
-        except RuntimeError:
-            return
-        self._cold_tasks.add(task)
-        task.add_done_callback(self._cold_tasks.discard)
+        if outcome.accounting is not None:
+            outcome.accounting.job = job
+        else:
+            reply_effects.spawn_cold(self, job)
 
     async def drain_cold_tasks(self) -> None:
         """等待所有在飞冷路径记账任务结束（主要用于测试与优雅停机）。"""
@@ -1634,6 +1650,7 @@ class ReplySubsystem(EngineComponent):
             is_private=bool(job.get("is_private", False)),
             user_text=str(job.get("user_text") or ""),
             bot_messages=list(job.get("bot_messages") or []),
+            dialogue=str(job.get("dialogue") or ""),
             now=now_dt,
             persona_brief=str(job.get("persona_brief") or ""),
             existing_open_topics=list(job.get("existing_open_topics") or []),

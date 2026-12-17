@@ -344,7 +344,7 @@ def last_request_preview(snapshots: Iterable[dict[str, Any]], session_id: str) -
     ]
     keys = [str(item) for item in (snapshot.get("batch_keys") or [])]
     texts = [str(item) for item in (snapshot.get("batch_texts") or [])]
-    parts.append("本轮 batch 的事件身份（按到达顺序）：")
+    parts.append("本轮新增对话（含未触发回复的消息，按到达顺序）：")
     for index, key in enumerate(keys):
         text = texts[index] if index < len(texts) else ""
         parts.append(f"· {key or '（无身份）'}：{text}")

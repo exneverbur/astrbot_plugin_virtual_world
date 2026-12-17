@@ -1307,8 +1307,7 @@ class OutboundContextSubsystem(EngineComponent):
         for item in state.recent_chat or []:
             if self._chat_origin(item, state) != target:
                 continue
-            if self.event_key_of(item) in set(state.processed_event_ids.get(target, [])):
-                continue
+            # 静默只结束调度，不代表她已经开口；仍保留在本窗新增对话中。
             if not chat_item_is_fresh(item, replied_until=until, replied_seq=seq):
                 continue
             pending.append(item)
@@ -2039,6 +2038,8 @@ class OutboundContextSubsystem(EngineComponent):
         keys = {str(item['event_id']) for item in decision.get('inputs', [])}
         if not keys:
             return
+        # 快照包含她读过但未触发调度的旁观消息；生成期间新到的消息不在内。
+        keys.update(getattr(outcome, 'context_keys', ()))
         # 确认发出去了：这一批的正文记成"已答复"（同一句话再投一遍时靠它兜）
         self._note_replied_batch_texts(session_id)
         async with self.session_state(session_id) as state:
@@ -2114,7 +2115,7 @@ class OutboundContextSubsystem(EngineComponent):
         fresh: list[dict[str, Any]] = []
         answered: list[dict[str, Any]] = []
         for item in here:
-            fresh_flag = chat_item_is_fresh(
+            fresh_flag = not item.get('is_self') and not item.get('recalled') and chat_item_is_fresh(
                 item, replied_until=until, replied_seq=seq
             )
             (fresh if fresh_flag else answered).append(item)

@@ -998,6 +998,8 @@ class VirtualWorldEngine:
         """这一轮醒着的期间已经查过分集要不要收口了：省掉每个 tick 都读一次 kv。"""
 
         self._pending_replies: dict[str, list[dict[str, Any]]] = {}
+        # 按原窗口隔离，不使用会话组共享的动作取消表。
+        self._reply_generations: dict[str, Any] = {}
         # 连着被打断的次数（按"她"记，带时间窗）：刷屏时先让她把话说完
         self._interrupt_streak: dict[str, tuple[int, float]] = {}
         # 空拍原因的内存计数（不落盘）：`QUIET_IDLE_REASONS` 那几类不写时间线，
@@ -3493,8 +3495,9 @@ class VirtualWorldEngine:
     def reply_batch_entries(self, batch: list[dict[str, Any]], *, chat_rows: list[dict[str, Any]] | None=None) -> list[dict[str, Any]]:
         return subsystems_for(self).reply_pipeline.reply_batch_entries(batch, chat_rows=chat_rows)
 
-    async def _wait_for_quiet(self, session_id: str, *, direct: bool=False) -> None:
-        return await subsystems_for(self).reply_pipeline._wait_for_quiet(session_id, direct=direct)
+    async def _wait_for_quiet(self, session_id: str, *, direct: bool=False, private: bool=False, routed_batch: bool=False) -> None:
+        return await ReplySubsystem._wait_for_quiet(subsystems_for(self).reply_pipeline, session_id,
+            direct=direct, private=private, routed_batch=routed_batch)
 
     def _apply_reply_replacement(self, outcome: ReplyOutcome, picked: str, *, session_id: str='', raw: str='') -> None:
         return subsystems_for(self).reply_pipeline._apply_reply_replacement(outcome, picked, session_id=session_id, raw=raw)
@@ -3522,7 +3525,7 @@ class VirtualWorldEngine:
         return ReplySubsystem._mark_timeline(ctx, name)
 
     async def handle_reply(self, ctx: MessageContext, *, history: list[dict[str, Any]] | None=None) -> ReplyOutcome:
-        return await subsystems_for(self).reply_pipeline.handle_reply(ctx, history=history)
+        return await ReplySubsystem.handle_reply(subsystems_for(self).reply_pipeline, ctx, history=history)
 
     @staticmethod
     def _reply_needs_repair(parsed: ParseResult, actions: list[PlannedAction]) -> bool:
@@ -5278,13 +5281,13 @@ class VirtualWorldEngine:
     async def _knowledge_note(self, text: str, state: WorldState) -> str:
         return await subsystems_for(self).action_agent._knowledge_note(text, state)
 
-    async def _ask_llm(self, session_id: str, system_prompt: str, prompt: str, contexts: list[dict[str, Any]] | None=None, image_urls: list[str] | None=None, *, call_kind: str='vw_reply', stage: str='', persona_id: str='', included: list[str] | None=None, excluded: list[tuple[str, str]] | None=None, source: str='constructed') -> str | None:
+    async def _ask_llm(self, session_id: str, system_prompt: str, prompt: str, contexts: list[dict[str, Any]] | None=None, image_urls: list[str] | None=None, *, call_kind: str='vw_reply', stage: str='', persona_id: str='', included: list[str] | None=None, excluded: list[tuple[str, str]] | None=None, source: str='constructed', bubble_stream: Any=None) -> str | None:
         # Call the class implementation directly rather than resolving it through the
         # transparent component proxy. Tests/extensions may wrap this public seam on the
         # engine instance and call the previously-bound method; proxy lookup would see that
         # same instance override again and recurse instead of reaching the model port.
         agent = subsystems_for(self).action_agent
-        return await ActionAgentSubsystem._ask_llm(agent, session_id, system_prompt, prompt, contexts, image_urls, call_kind=call_kind, stage=stage, persona_id=persona_id, included=included, excluded=excluded, source=source)
+        return await ActionAgentSubsystem._ask_llm(agent, session_id, system_prompt, prompt, contexts, image_urls, call_kind=call_kind, stage=stage, persona_id=persona_id, included=included, excluded=excluded, source=source, bubble_stream=bubble_stream)
 
     def _reply_included_blocks(self, state: WorldState, ctx: Any, blocked_actions: set[str]) -> list[str]:
         return subsystems_for(self).action_agent._reply_included_blocks(state, ctx, blocked_actions)

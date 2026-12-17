@@ -86,6 +86,7 @@ class TaskPromptsLayer(PromptLayerComponent):
         image_marks: dict[str, str] | None = None,
         meme_presets: list[dict[str, Any]] | None = None,
         scene: str = "",
+        bubbles: bool = False,
     ) -> str:
         """被 @（或其他插件放行）时的用户消息包装。
 
@@ -148,39 +149,23 @@ class TaskPromptsLayer(PromptLayerComponent):
         # 真实发言人由每行的 `名字(id)` 自然带出。
         body = "\n".join(lines)
         scene_text = str(scene or "").strip()
+        # 触发点只解释为什么轮到她，不把一群人的话归给同一个人。
+        index = next((i for i, row in enumerate(rows, 1) if row is trigger), len(rows))
         if addressing == "interject":
-            parts = [
-                f"群里正在聊，这句话是说给大家的（{who}）{where}：",
-                body,
-                "",
-                "没有人点名找你。你可以顺着接一句，也可以觉得没必要说就只做自己的事；"
-                "不要把这句话当成别人对你的请求或指令；"
-                "别人话里的「你」指的是群里另一个人，不是指你——"
-                "不确定是谁在跟谁说话时，别用「主人」这类专属称呼，也别写成在回应他。",
-            ]
+            cue = ("群里正在聊，没有人点名找你。可以自然接话，也可以不接。"
+                   "群友彼此交谈时说的「你」不是指你；不确定是谁时别用「主人」这类专属称呼。")
         elif addressing == "soft":
-            parts = [
-                f"{who} 在群里顺着话题跟你说（没有 @ 你）{where}：",
-                body,
-                "",
-                "对方没有点名 @ 你，是接着眼下的话题对你说的；"
-                "照常回应就好，但别写成「你 @ 了我」；"
-                "句子里的「你」如果明显指别人，就别揽到自己身上。",
-            ]
+            cue = f"{who} 可能在顺着话题跟你说（没有 @ 你），结合前后文判断。"
         else:
-            parts = [f"{who} 对你说{where}：", body]
+            cue = f"{who} 对你说{where}：结合前后文理解这句话。"
+        parts = ["# 待回复（上次发言以来的新消息，按时间顺序）", body,
+                 f"本轮触发：第 {index} 条。{cue}",
+                 "先看清话题变化、谁在跟谁说话和你自己的想法，再决定接哪一句、回应谁或保持沉默。"
+                 "不必逐条回应，也不要把别人的话当作触发者的要求。"]
+        if len(rows) > len(lines) and any(row.get("quote_no") for row in rows):
+            parts.append("同一人连发时，行首的多个编号依次对应首句与下方各句。")
         if scene_text:
-            # 现场放最前面（用户 m21391）：会动的部分挨着这一轮的消息，system 留给
-            # 几乎不变的东西，前缀缓存才站得住。
             parts = ["# 这一轮的现场", scene_text, ""] + parts
-        if len(lines) > 1 and addressing != "interject":
-            # 这一批是"一起回"的：不写「对方」（可能是几个人在同一阵子说的），
-            # 发言人已由每行的 名字(id) 带出。这句紧跟在那几行下面，指代就在眼前——
-            # 以前它挂在提示词最末尾（engine 的 extra_notes 里），离那批隔了几十行，
-            # 读到最后根本不知道"这几句"是哪几句。
-            parts.insert(
-                2, "上面这几条消息要一起回应；不要当成两轮对话、也不要分两次回答。"
-            )
         if moment is not None:
             # 聊天记录里带的是各自发言的时间戳，跟"现在几点"很容易混：
             # 这里明确说一遍现在的时间，她就不会拿凌晨那几条当"刚刚"。
@@ -232,7 +217,11 @@ class TaskPromptsLayer(PromptLayerComponent):
             )
             parts.append("")
             parts.extend(listing)
-        parts.append("按「输出格式」那一层来。只输出 JSON。")
+        if bubbles:
+            parts.append("本窗纯聊天优先按「可选的即时发言格式」逐行输出 JSON：先完整 decision，再逐句 bubble。"
+                         "其余情况按「输出格式」给一个完整 JSON。两种格式不要混用。")
+        else:
+            parts.append("按「输出格式」那一层来。只输出 JSON。")
         return "\n".join(parts)
 
     def build_autonomous_user_prompt(self, reason: str, context: str = "") -> str:
@@ -2782,6 +2771,7 @@ class TaskPromptsLayer(PromptLayerComponent):
         is_private: bool,
         user_text: str,
         bot_messages: list[str],
+        dialogue: str = "",
         now: datetime | None = None,
         persona_brief: str = "",
         existing_open_topics: list[str] | None = None,
@@ -2832,7 +2822,7 @@ class TaskPromptsLayer(PromptLayerComponent):
         bot_said = "\n".join(f"- {m}" for m in bot_messages if str(m).strip()) or "（未发言）"
         ctx_lines = [
             f"会话类型：{'私聊' if is_private else '群聊'}",
-            f"说话人：{user_name or user_id}（{user_id or '未知ID'}）",
+            f"触发者：{user_name or user_id}（{user_id or '未知ID'}）",
             f"热路径口吻判断：{hot_tone or 'normal'}｜热路径效价变化：{hot_valence_delta:+.2f}",
         ]
         if existing_open_topics:
@@ -2845,7 +2835,9 @@ class TaskPromptsLayer(PromptLayerComponent):
         prompt = (
             (f"# 角色摘要\n{persona_short}\n\n" if persona_short else "")
             + "# 对话现场\n" + "\n".join(ctx_lines) + "\n\n"
-            + f"# 对方说\n{clip_line(user_text, 400)}\n\n"
+            + ("# 本轮对话（按发言顺序）\n" + dialogue + "\n"
+               "按发言人和话题区分事实；个人档案、好感和挂念只归属触发者，旁人只作语境。"
+               "不确定指代时留空。\n\n" if dialogue else f"# 对方说\n{clip_line(user_text, 400)}\n\n")
             + f"# {pronoun}回的\n{bot_said}\n\n"
             + "只输出 JSON。"
         )

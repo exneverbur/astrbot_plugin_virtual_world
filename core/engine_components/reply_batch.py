@@ -95,3 +95,20 @@ def take_merge_candidates(
         item["picked"] = True
         picked.append(item)
     return picked
+
+
+def quiet_delay(stamps, now, *, window, deadline, private=False, routed_batch=False):
+    """Debounce only pending inputs, using their original monotonic arrival times."""
+    if not stamps or window <= 0 or now >= deadline:
+        return 0.0
+    stamps = sorted(stamps)
+    quiet = window
+    if private:
+        # Short first pause; preserve space for a slower multi-message contribution.
+        gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+        scale = max(1.0, window / 5.0)
+        quiet = min(window, max(3.25 * scale, max(gaps) * 1.5) if gaps else 2.6 * scale)
+    elif routed_batch and len(stamps) == 1:
+        # The router already selected a batch. A separate pending wake still gets its full window.
+        quiet = min(window, 1.5)
+    return max(0.0, min(deadline, stamps[-1] + quiet) - now)
