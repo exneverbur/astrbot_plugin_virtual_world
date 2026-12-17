@@ -209,8 +209,15 @@ def bridge_decision(result, allowed):
     return task_bridge.Decision(action, answer=answer, reason=short(result.get('reason')), resolved_from='model')
 
 
-FORMATS = {'.pdf', '.docx', '.xlsx', '.pptx', '.md', '.txt', '.csv', *MEDIA_FORMATS,
-           '.py', '.js', '.ts', '.html', '.css', '.json'}
+FORMATS = {
+    '.pdf', '.docx', '.xlsx', '.pptx', '.md', '.txt', '.csv', '.tsv', '.rtf', '.epub',
+    *MEDIA_FORMATS,
+    '.svg', '.html', '.htm', '.css', '.scss', '.less', '.xml', '.json', '.jsonl',
+    '.yaml', '.yml', '.toml', '.ini', '.cfg', '.sql', '.graphql', '.tex', '.mmd',
+    '.py', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue', '.svelte',
+    '.java', '.kt', '.go', '.rs', '.c', '.h', '.cpp', '.hpp', '.cs', '.rb', '.php', '.swift', '.r',
+    '.zip', '.tar', '.gz',
+}
 
 
 def delivery(result, *, history=False):

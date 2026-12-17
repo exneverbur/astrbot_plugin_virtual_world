@@ -113,7 +113,12 @@ def text_delivery_body(reply: str, expected_name: str) -> str:
     return item['content']
 
 
-TEXT_OUTPUTS = {'.txt', '.md', '.csv', '.json', '.py', '.html', '.css', '.js', '.ts'}
+TEXT_OUTPUTS = {
+    '.txt', '.md', '.csv', '.tsv', '.rtf', '.svg', '.html', '.htm', '.css', '.scss', '.less',
+    '.xml', '.json', '.jsonl', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.sql', '.graphql',
+    '.tex', '.mmd', '.py', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue', '.svelte',
+    '.java', '.kt', '.go', '.rs', '.c', '.h', '.cpp', '.hpp', '.cs', '.rb', '.php', '.swift', '.r',
+}
 
 
 def text_bundle(reply, expected):

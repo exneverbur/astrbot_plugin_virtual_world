@@ -38,14 +38,14 @@ async def _resume_request(
         return
     resume_id = str(params.get("resume_task_id") or "").strip()
     if not resume_id or parent_task_id:
-        await report(False, "恢复任务须指定原任务号，不能同时指定来源任务。", speak=False)
+        await report(False, "恢复任务须指定原任务号，不能同时指定来源任务。", speak=True)
         return
     original = await self.db.call('get_agent_task', resume_id)
     if actor and not self.is_owner(actor) and agent_ledger.checkpoint_of(original).get('requested_by') != actor:
         return
     resumed = await self.resume_agent_task(session_id, resume_id, ready_only=True)
     if not resumed.get("ok"):
-        await report(False, str(resumed.get("reason") or "这条任务未恢复。"), speak=False, tid=resume_id)
+        await report(False, str(resumed.get("reason") or "这条任务未恢复。"), speak=True, tid=resume_id)
         return
     task = resumed["task"]
     setattr(action, "_commitment_created", {"goal": task["goal"], "task_id": resume_id})
@@ -61,7 +61,7 @@ async def _can_dispatch(
         try:
             recent = await self.db.call("list_agent_tasks", session_id=session_id, limit=200)
         except Exception:
-            await report(False, "暂时无法核对已有任务，本轮未派单。", speak=False)
+            await report(False, "暂时无法核对已有任务，本轮未派单。", speak=not eff_autonomous)
             return False
         key = goal_key(goal)
         for prior in recent or []:
@@ -241,7 +241,7 @@ async def _delivery_contract(
         if intent == 'retry':
             index = answer.get('index')
             if type(index) is not int or not 0 <= index < len(candidates):
-                await report(False, '无法核实重试来源，未派单。', speak=False)
+                await report(False, '无法核实重试来源，未派单。', speak=not eff_autonomous)
                 return
             if (answer.get('policy', 'auto') == 'auto'
                     and await self.db.call('kv_get', agent_ledger.delivery_hold_key(candidates[index]))):
@@ -309,7 +309,7 @@ async def _delivery_contract(
                 contract['recalled'] = [agent_learning.token(item) for item in methods]
                 contract['methods'] = agent_learning.selections(methods, answer)
         if contract is None:
-            await report(False, '没能核实原始委托的交付范围，暂不派单。', speak=False)
+            await report(False, '没能核实原始委托的交付范围，暂不派单。', speak=not eff_autonomous)
             return
     elif parent_row and getattr(outcome, 'agent_review_active', False):
         parent_cp = agent_ledger.checkpoint_of(parent_row)
@@ -805,7 +805,7 @@ async def _run_agent_task(
     except Exception as exc:
         briefs.pop(task_id, None)
         self._log('warning', f'Agent 任务入队失败：{exc}')
-        await report(False, '这件事没能入队，尚未开始执行。', speak=False)
+        await report(False, '这件事没能入队，尚未开始执行。', speak=not eff_autonomous)
         return
     if eff_autonomous and chain_round == 1:
         state.proactive_agent_count = int(getattr(state, 'proactive_agent_count', 0) or 0) + 1
