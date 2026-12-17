@@ -238,7 +238,7 @@ async def _answer(engine, session, user, body, quote_id, message_id, competing, 
             attach(pending.tasks,groups)
             await agent_queue.enqueue(agent,pending.tasks,agent._now(), replacement=pending.replacement)
             await agent_queue.pump(agent)
-            labels = {'astrbot': 'AstrBot', 'codex': 'Codex', 'dsh': 'DSH'}
+            labels = {'astrbot': 'AstrBot', 'codex': 'Codex', 'dsh': 'DSH', 'agy': 'Antigravity'}
             exec_names = list(dict.fromkeys(
                 labels.get(ledger.executor_id_of(t), ledger.executor_id_of(t))
                 for t in pending.tasks if ledger.executor_id_of(t)

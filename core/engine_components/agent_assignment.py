@@ -812,7 +812,7 @@ async def _run_agent_task(
     await agent_queue.pump(self, initial=(task_id, params, eff_depth))
     if not eff_autonomous:
         from dataclasses import replace as _replace_dc
-        exec_labels = {"astrbot": "AstrBot", "codex": "Codex", "dsh": "DSH"}
+        exec_labels = {"astrbot": "AstrBot", "codex": "Codex", "dsh": "DSH", "agy": "Antigravity"}
         exec_names = list(dict.fromkeys(
             exec_labels.get(agent_ledger.executor_id_of(t), agent_ledger.executor_id_of(t))
             for t in tasks if agent_ledger.executor_id_of(t)

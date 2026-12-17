@@ -38,6 +38,8 @@ def _candidates(kind):
     if os.name == 'nt':
         if kind == 'dsh':
             yield Path.home() / 'AppData/Local/Programs/DeepSeek Harness/resources/runtime/cli/bin/dsh.cmd'
+        elif kind == 'agy':
+            yield Path.home() / 'AppData/Local/agy/bin/agy.exe'
         else:
             yield from _store_codex()
             # npm shims are scripts. Locate the bundled native binary instead.
@@ -59,7 +61,8 @@ def _trusted_install(kind, path):
     if os.name == 'nt':
         roots = [Path(os.getenv('ProgramFiles') or 'C:/Program Files'),
                  Path(os.getenv('ProgramFiles(x86)') or 'C:/Program Files (x86)'),
-                 Path.home() / 'AppData/Local/Programs', Path.home() / 'AppData/Roaming/npm']
+                 Path.home() / 'AppData/Local/Programs', Path.home() / 'AppData/Local/agy',
+                 Path.home() / 'AppData/Roaming/npm']
     else:
         roots = [Path('/usr'), Path('/opt'), Path('/Applications'), Path.home() / '.local/bin']
     return any(root in path.parents for root in roots)
@@ -69,7 +72,8 @@ def _launcher(kind, path, manual):
     if not path.is_absolute() or str(path).startswith(('\\\\', '//')) or '..' in path.parts:
         return (), {}
     if os.name == 'nt':
-        if path.name.lower() not in (('dsh.exe', 'dsh.cmd') if kind == 'dsh' else ('codex.exe',)):
+        expected = ('dsh.exe', 'dsh.cmd') if kind == 'dsh' else ('agy.exe',) if kind == 'agy' else ('codex.exe',)
+        if path.name.lower() not in expected:
             return (), {}
     elif path.name != kind or not os.access(path, os.X_OK):
         return (), {}
@@ -100,7 +104,7 @@ def _launcher(kind, path, manual):
 
 
 def discover(kind, manual=''):
-    if kind not in ('codex', 'dsh'):
+    if kind not in ('codex', 'dsh', 'agy'):
         raise ValueError('未知的本地执行器')
     paths = [Path(manual)] if manual else _candidates(kind)
     for path in paths:
@@ -125,4 +129,6 @@ def path_hint(kind):
         return f'指定 AstrBot 所在主机上 {kind} 可执行文件的绝对路径，不含参数。' + note
     if kind == 'codex':
         return '指定 codex.exe 的完整路径。商店版位于安装目录的 app\\resources 下。请勿填写目录、快捷方式或 codex.cmd。' + note
+    if kind == 'agy':
+        return '指定 agy.exe 的完整路径（默认位于 %LOCALAPPDATA%\\agy\\bin\\agy.exe），不是桌面程序 Antigravity.exe。' + note
     return '指定 dsh.exe 或安装目录中 resources\\runtime\\cli\\bin\\dsh.cmd 的完整路径，不是桌面程序 DeepSeek Harness.exe。' + note

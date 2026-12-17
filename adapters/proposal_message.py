@@ -25,7 +25,7 @@ def sections(pending):
         yield '补充资料 · ' + pending.amendment, ''
     else:
         for i, step in enumerate(agent_proposal.steps(pending), 1):
-            name = {'astrbot': 'AstrBot', 'codex': 'Codex', 'dsh': 'DSH'}.get(step['executor'], step['executor'])
+            name = {'astrbot': 'AstrBot', 'codex': 'Codex', 'dsh': 'DSH', 'agy': 'Antigravity'}.get(step['executor'], step['executor'])
             lines = [f"{i}. {name} · {step['goal']}"]
             if step.get('after'):
                 lines.append('接续步骤：' + '、'.join(str(j+1) for j in step['after']))

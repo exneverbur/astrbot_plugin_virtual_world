@@ -4,7 +4,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import time
 from pathlib import Path
+
+_AGY_CACHE: tuple[float, dict[str, list[str]]] = (0.0, {})
+_AGY_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max']
 
 
 def _read(path: Path) -> str:
@@ -116,8 +121,60 @@ def _dsh():
     return current, choices
 
 
+def _agy():
+    global _AGY_CACHE
+    settings_path = Path.home() / '.gemini/antigravity-cli/settings.json'
+    try:
+        cfg = json.loads(_read(settings_path)) if settings_path.is_file() else {}
+    except (ValueError, RecursionError):
+        cfg = {}
+    default = _identifier(cfg.get('model')) if isinstance(cfg, dict) else ''
+    now = time.monotonic()
+    choices: dict[str, list[str]] = {}
+    if _AGY_CACHE[1] and now < _AGY_CACHE[0]:
+        choices = {k: list(v) for k, v in _AGY_CACHE[1].items()}
+    else:
+        from .agent_cli_discovery import local_command
+        cmd, extra = local_command('agy')
+        if cmd:
+            try:
+                res = subprocess.run(
+                    (*cmd, 'models'), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, timeout=10, env={**os.environ, **extra},
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                )
+                if res.returncode == 0:
+                    for raw_line in res.stdout.decode('utf-8', 'replace').splitlines():
+                        line = raw_line.strip()
+                        if not line or line.startswith('Fetching'):
+                            continue
+                        model_id = _identifier(line.split('\t', 1)[0].split()[0])
+                        if model_id:
+                            choices[model_id] = list(_AGY_EFFORTS)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if choices:
+            _AGY_CACHE = (now + 60.0, {k: list(v) for k, v in choices.items()})
+    if not choices:
+        for fallback_id in (
+            'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-high',
+            'gemini-4-carbon-medium', 'gemini-4-carbon-high',
+            'gemini-4-neon-medium', 'gemini-4-neon-high',
+            'gemini-pro-orchestrator',
+        ):
+            choices[fallback_id] = list(_AGY_EFFORTS)
+    if default:
+        choices.setdefault(default, list(_AGY_EFFORTS))
+    return default, choices
+
+
 def model_catalog(kind):
-    default, choices = _codex() if kind == 'codex' else _dsh()
+    if kind == 'codex':
+        default, choices = _codex()
+    elif kind == 'agy':
+        default, choices = _agy()
+    else:
+        default, choices = _dsh()
     return {'default': default, 'choices': [{'id': k, 'efforts': v} for k, v in choices.items()]}
 
 

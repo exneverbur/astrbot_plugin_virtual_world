@@ -1,5 +1,5 @@
 /* Agent detail and executor settings share the existing editor's authenticated API. */
-const agentExecutorNames = { astrbot: "AstrBot 官方 Agent", codex: "Codex", dsh: "DeepSeek Harness" };
+const agentExecutorNames = { astrbot: "AstrBot 官方 Agent", codex: "Codex", dsh: "DeepSeek Harness", agy: "Antigravity" };
 const _executorSvgUri = (svg) => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 const agentExecutorIcons = {
   astrbot: _executorSvgUri(
@@ -888,8 +888,8 @@ const CLI_INSTALL_TARGETS = [
   },
   {
     id: "agy",
-    name: "Antigravity CLI (agy)",
-    summary: "官方独立 CLI 二进制，安装后需完成 Google OAuth 登录",
+    name: "Antigravity",
+    summary: "官方独立 CLI 二进制（agy），安装后需完成 Google OAuth 登录",
     envVar: "SOLIS_AGY_CLI",
   },
 ];
@@ -1127,7 +1127,7 @@ function renderAgentExecutors(host, data) {
   routing.value = data.routing_prompt || "";
   routing.rows = 4;
   routing.maxLength = 4000;
-  routing.placeholder = "例如：代码实现优先使用 Codex；资料整理和轻量脚本优先使用 DeepSeek Harness。这里只提供偏好，最终由她结合任务判断。";
+  routing.placeholder = "例如：代码实现优先使用 Codex；综合研究与网页/报告制作优先使用 Antigravity；资料整理和轻量脚本优先使用 DeepSeek Harness。这里只提供偏好，最终由她结合任务判断。";
   for (const control of [select, access, permission, contacts]) {
     control.addEventListener("change", () => markDirty("executors"));
   }

@@ -18,8 +18,8 @@ from .agent_cli_models import codex_config, validate_effort
 from .agent_tools import ARTIFACT_WRITE_TOOL, TIER_ARTIFACT, TIER_CODE
 from .ports import AgentRunResult, AgentStepRecord
 
-EXECUTOR_NAMES = {"astrbot": "AstrBot 官方 Agent", "codex": "Codex", "dsh": "DeepSeek Harness"}
-LOCAL_EXECUTORS = ("codex", "dsh")
+EXECUTOR_NAMES = {"astrbot": "AstrBot 官方 Agent", "codex": "Codex", "dsh": "DeepSeek Harness", "agy": "Antigravity"}
+LOCAL_EXECUTORS = ("codex", "dsh", "agy")
 SETTINGS_KEY = "agent-executor-settings-v1"
 DSH_QUOTA_MESSAGE = "DSH 当前模型的账户余额不足或额度已用尽（QUOTA），请检查账户余额或更换模型。"
 MAX_LINE = 1024 * 1024
@@ -205,6 +205,23 @@ def _codex_args(policy, model, effort, *, reflection=False):
             '--skip-git-repo-check', '--ephemeral', '--json', '-')
 
 
+def _agy_args(policy, model, effort, *, reflection=False):
+    flags = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands']
+    if policy == 'danger-full-access' and not reflection:
+        flags.append('--dangerously-skip-permissions')
+    elif policy == 'workspace-write' and not reflection:
+        flags.extend(('--mode', 'accept-edits', '--sandbox'))
+    else:
+        flags.append('--sandbox')
+    if model:
+        if not isinstance(model, str) or model.startswith('-'):
+            raise ValueError('请检查 Antigravity 模型设置。')
+        flags.extend(('--model', model))
+    if effort:
+        flags.extend(('--effort', effort))
+    return tuple(flags)
+
+
 def _dsh_args(policy, model, provider, effort, *, directory=None, live=False):
     args = ('headless', '--json', '--permission-mode', policy, '--approval-policy', 'never', '-')
     config = {k: v for k, v in [('model', model), ('provider', provider), ('reasoningEffort', effort)] if v}
@@ -246,7 +263,7 @@ def _probe_version(kind, command, extra):
         return {"ok": False, "reason": "启动超时，请检查本机 CLI。"}
     except OSError:
         return {"ok": False, "reason": "命令无法启动，请检查宿主账号的运行权限。"}
-    version = re.fullmatch(rb"(?:(?:codex-cli|dsh) )?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]{1,32})?)", result.stdout.strip())
+    version = re.fullmatch(rb"(?:(?:codex-cli|dsh|agy) )?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]{1,32})?)", result.stdout.strip())
     if result.returncode or not version:
         return {"ok": False, "reason": "未取得有效版本，请检查 CLI 安装。"}
     return {"ok": True, "version": version[1].decode("ascii")}
@@ -295,6 +312,8 @@ async def _probe_local_model(kind, version, model_settings, command, extra) -> d
     with tempfile.TemporaryDirectory(prefix="solis-connection-check-") as workdir:
         if kind == 'codex':
             args = _codex_args('read-only', model, effort)
+        elif kind == 'agy':
+            args = _agy_args('read-only', model, effort)
         else:
             args, _ = _dsh_args('read-only', model, provider, effort, directory=workdir)
         try:
@@ -311,7 +330,9 @@ async def _probe_local_model(kind, version, model_settings, command, extra) -> d
 
         async def collect() -> None:
             assert proc.stdin is not None and proc.stdout is not None
-            proc.stdin.write(prompt.encode("utf-8"))
+            payload = (json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+                       if kind == 'agy' else prompt)
+            proc.stdin.write(payload.encode("utf-8"))
             await proc.stdin.drain()
             proc.stdin.close()
             async for raw in proc.stdout:
@@ -357,6 +378,12 @@ def _native_turn(kind, args, native_id):
         if not re.fullmatch(r'[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}', native_id):
             raise ValueError('invalid thread')
         return (*flags, 'resume', native_id, '-')
+    if kind == 'agy':
+        if not native_id:
+            return args
+        if not re.fullmatch(r'[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}', native_id):
+            raise ValueError('invalid conversation')
+        return (*args, '--conversation', native_id)
     if not native_id:
         return args
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}', native_id):
@@ -428,6 +455,29 @@ class _CliProgress:
             reason = event.get('reason')
             if isinstance(reason, dict):
                 await self._finish('', reason.get('kind') == 'completed')
+        elif event.get('event') == 'step_update':
+            upd = event.get('step_update')
+            if not isinstance(upd, dict):
+                return
+            stype = str(upd.get('step_type') or '')
+            state = str(upd.get('state') or '')
+            if stype in ('', 'user_input'):
+                return
+            if stype == 'agent_response':
+                if state == 'DONE':
+                    await self._finish('', True)
+                elif '' not in self.pending:
+                    await self._start('', '模型请求', 'model')
+                return
+            call_id = f"agy:{upd.get('step_index', '')}:{stype}"
+            name = stype if re.fullmatch(r'[\w.:/-]{1,128}', stype) else 'Antigravity 工具'
+            await self._start(call_id, name, 'tool')
+            if state in ('DONE', 'ERROR', 'CANCELLED'):
+                await self._finish(call_id, state == 'DONE')
+        elif event.get('event') == 'result':
+            res = event.get('result')
+            ok = isinstance(res, dict) and res.get('status') == 'SUCCESS'
+            await self._finish('', ok)
 
 
 class RunEvents:
@@ -443,8 +493,55 @@ class RunEvents:
         self.turn = 0
         self.last_text = ""
         self.native_id = ""
+        self._agy_buf = ""
 
     def consume(self, event: dict[str, Any]) -> tuple[int, str] | None:
+        if self.kind == 'agy':
+            ev = event.get('event')
+            cid = event.get('conversation_id')
+            if isinstance(cid, str) and cid:
+                if self.native_id and self.native_id != cid:
+                    self.failed = True
+                self.native_id = cid
+            if ev == 'step_update':
+                upd = event.get('step_update')
+                if isinstance(upd, dict):
+                    stype = upd.get('step_type')
+                    if stype == 'user_input' and upd.get('state') == 'DONE':
+                        self.turn += 1
+                    elif stype == 'agent_response':
+                        delta = upd.get('text_delta')
+                        if isinstance(delta, str) and delta:
+                            self._agy_buf = (self._agy_buf + delta)[:16000]
+                        if upd.get('state') == 'DONE' and self._agy_buf.strip():
+                            self.last_text = self._agy_buf
+                            return self.turn or 1, self.last_text
+            elif ev == 'result':
+                res = event.get('result')
+                if isinstance(res, dict):
+                    rcid = res.get('conversation_id')
+                    if isinstance(rcid, str) and rcid:
+                        if self.native_id and self.native_id != rcid:
+                            self.failed = True
+                        self.native_id = rcid
+                    status = str(res.get('status') or '')
+                    self.ok = status == 'SUCCESS'
+                    err = str(res.get('error') or '')
+                    if err:
+                        low = err.lower()
+                        if 'auth' in low or 'login' in low or 'credential' in low or 'sign in' in low:
+                            self.error = 'missing_credential'
+                        elif 'quota' in low or 'rate limit' in low:
+                            self.error = 'quota'
+                    self.failed = self.failed or not self.ok or bool(self.error)
+                    resp = res.get('response')
+                    final_body = resp if isinstance(resp, str) and resp.strip() else self._agy_buf
+                    if self.ok and isinstance(final_body, str) and final_body.strip():
+                        self.text = final_body[:16000]
+                        if self.text != self.last_text:
+                            self.last_text = self.text
+                            return self.turn or 1, self.last_text
+            return None
         kind = event.get("type")
         text = None
         if ((self.kind == 'codex' and kind == 'thread.started') or
@@ -629,7 +726,7 @@ class LocalCliExecutor:
             # SOLIS owns all writes in text-delivery mode.
             policy = 'read-only'
         live = None
-        if native and dialogue is not None and Path(command[0]).is_absolute():
+        if native and dialogue is not None and self.executor_id in ('codex', 'dsh') and Path(command[0]).is_absolute():
             live = LiveTurn(self, request, policy)
         native_output = None
         if self.executor_id == "codex":
@@ -654,6 +751,12 @@ class LocalCliExecutor:
                     native_output = Path(stream.name)
                 args = (*args[:-1], '--output-last-message', str(native_output), '-')
             patch_file = None
+        elif self.executor_id == "agy":
+            try:
+                args = _agy_args(policy, self.model, self.reasoning_effort, reflection=reflection)
+            except ValueError as exc:
+                return AgentRunResult(error='local_executor_config_failed', final_text=str(exc))
+            patch_file = None
         else:
             try:
                 args, patch_file = _dsh_args(policy, self.model, self.provider, self.reasoning_effort, live=bool(live))
@@ -673,7 +776,7 @@ class LocalCliExecutor:
                 if self.executor_id == 'dsh':
                     # No user-installed tools, session or shared DSH work history.
                     env.update(HOME=str(task_dir), USERPROFILE=str(task_dir), DSH_HOME=str(task_dir))
-                else:
+                elif self.executor_id == 'codex':
                     args = (*args[:-1], '--ignore-rules', '-c', 'features.shell_tool=false', '-')
             if self.executor_id != "dsh":
                 env.pop("DEEPSEEK_API_KEY", None)
@@ -708,7 +811,10 @@ class LocalCliExecutor:
         async def drive() -> None:
             async def feed() -> None:
                 try:
-                    proc.stdin.write((request.system_prompt + "\n\n" + request.prompt).encode("utf-8"))
+                    full_prompt = request.system_prompt + "\n\n" + request.prompt
+                    payload = (json.dumps({"event": "user", "message": {"content": full_prompt}}, ensure_ascii=False) + "\n"
+                               if self.executor_id == 'agy' else full_prompt)
+                    proc.stdin.write(payload.encode("utf-8"))
                     await proc.stdin.drain()
                 except (BrokenPipeError, ConnectionResetError):
                     pass
