@@ -5,7 +5,12 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from . import agent_tasks as agent_ledger
-from .defaults import DEFAULT_AGENT_MAX_STEPS
+from .defaults import (
+    DEFAULT_AGENT_MAX_STEPS,
+    DEFAULT_AGENT_TOTAL_SECONDS,
+    DEFAULT_AGENT_TOOL_TIMEOUT,
+    DEFAULT_INDEX_BATCH_SECONDS,
+)
 
 AGENT_SECTION_TASK_LIMIT = 10
 
@@ -34,9 +39,9 @@ def empty_agent_section() -> dict[str, Any]:
             "reason": "插件配置未接入",
         },
         "budgets": {
-            "query_total_seconds": 600.0,
-            "request_timeout_seconds": 60.0,
-            "index_batch_seconds": 30,
+            "query_total_seconds": DEFAULT_AGENT_TOTAL_SECONDS,
+            "request_timeout_seconds": DEFAULT_AGENT_TOOL_TIMEOUT,
+            "index_batch_seconds": DEFAULT_INDEX_BATCH_SECONDS,
         },
         "max_steps": DEFAULT_AGENT_MAX_STEPS,
         "tools": {
@@ -98,18 +103,19 @@ def apply_budgets(section: dict[str, Any], agent_cfg: Any, retrieval: Any) -> No
         return as_number(value, default, cast)
 
     section["budgets"] = {
+        "max_parallel_tasks": max(1, min(8, budget("max_parallel_tasks", "max_parallel_tasks", 3, int))),
         "query_total_seconds": budget(
-            "query_total_seconds", "query_total_budget_seconds", 600.0, float
+            "query_total_seconds", "query_total_budget_seconds", DEFAULT_AGENT_TOTAL_SECONDS, float
         ),
         "request_timeout_seconds": budget(
-            "request_timeout_seconds", "request_timeout_seconds", 60.0, float
+            "request_timeout_seconds", "request_timeout_seconds", DEFAULT_AGENT_TOOL_TIMEOUT, float
         ),
         # 索引那两个还是检索那边的（B3 不改索引语义，只借来显示）
         "index_request_timeout_seconds": as_number(
             pick(retrieval, "index_request_timeout_seconds", 20.0), 20.0, float
         ),
         "index_batch_seconds": as_number(
-            pick(retrieval, "index_batch_seconds", 30), 30, int
+            pick(retrieval, "index_batch_seconds", DEFAULT_INDEX_BATCH_SECONDS), DEFAULT_INDEX_BATCH_SECONDS, int
         ),
     }
     section["max_steps"] = budget(
@@ -144,11 +150,13 @@ def ledger_view(
 ) -> dict[str, Any]:
     """SQL 查询先按会话组过滤再限量，空会话组不可退化为全量查询。"""
     scope = {"session_ids": session_ids} if session_ids is not None else {}
-    tasks = raw_db.list_agent_tasks(limit=AGENT_SECTION_TASK_LIMIT, **scope)
+    tasks = raw_db.list_agent_tasks(limit=AGENT_SECTION_TASK_LIMIT, work_center=True, **scope)
     items = []
     for row in tasks or []:
         item = agent_ledger.task_view(row)
         execution = active(item["id"])
+        if item['status'] == 'queued':
+            item['can_cancel'] = True
         if execution and not item["done"]:
             item["can_cancel"] = execution.can_cancel
             item["can_instruct"] = execution.can_instruct

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+import shutil
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -280,7 +281,7 @@ class AstrBotMessenger:
             sent_ids: list[str] = []
             failed = False
             for text in texts:
-                segment = [{"type": "text", "text": str(text)}]
+                segment = [{"type": "text", "data": {"text": str(text)}}]
                 try:
                     result = await call(
                         "send_private_msg",
@@ -509,7 +510,7 @@ class AstrBotMessenger:
         errors: list[str] = []
         for text in texts:
             payload = {"user_id": int(uid) if uid.isdigit() else uid,
-                       "message": [{"type": "text", "text": str(text)}]}
+                       "message": [{"type": "text", "data": {"text": str(text)}}]}
             result = None
             try:
                 result = await call("send_private_msg", **payload)
@@ -691,7 +692,7 @@ class AstrBotMessenger:
             self.mark_failed(session_id, exc)
             return SendReceipt(
                 target=session_id,
-                status=SEND_FAILED,
+                status=SEND_UNKNOWN,
                 segments=1,
                 attachments=len(refs),
                 error=f"{type(exc).__name__}: {exc}",
@@ -700,13 +701,25 @@ class AstrBotMessenger:
             self.mark_sent(session_id)
         return SendReceipt(
             target=session_id,
-            status=SEND_ACCEPTED if result else SEND_FAILED,
+            status=SEND_ACCEPTED if result else SEND_UNKNOWN if result is None else SEND_FAILED,
             platform_message_ids=_result_message_ids(result),
             error="" if result else "平台没有接收这批图片",
             segments=1,
             sent_segments=1 if result else 0,
             attachments=len(refs),
         )
+
+    def _voice_needs_file(self, session_id: str, ref: str) -> bool:
+        # OneBot's Record serializer converts compressed local audio to WAV with ffmpeg.
+        # Choose the file route before submitting anything if conversion is unavailable.
+        if not ref.lower().endswith(('.mp3', '.ogg', '.flac')) or not Path(ref).is_absolute():
+            return False
+        platform = session_id.partition(':')[0]
+        try:
+            name = self.plugin.context.get_platform_inst(platform).meta().name
+        except (AttributeError, KeyError):
+            name = platform
+        return name == 'aiocqhttp' and not shutil.which('ffmpeg')
 
     async def send_record(self, session_id: str, audios: list[str]) -> SendReceipt:
         """把语音发到会话里（合成语音的工具 / 指令走这条路，用户 m20677）。
@@ -732,15 +745,23 @@ class AstrBotMessenger:
         ids: list[str] = []
         error = ""
         for ref in refs:
-            chain = MessageChain(chain=[Record(file=ref)])
-            try:
-                result = await self.plugin.context.send_message(session_id, chain)
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"
-                result = None
+            result = False
+            if not self._voice_needs_file(session_id, ref):
+                chain = MessageChain(chain=[Record(file=ref)])
+                try:
+                    result = await self.plugin.context.send_message(session_id, chain)
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+                    result = None
+            if result is None:
+                # 可能已经投出；回执丢失时不能再以文件形式重复投递。
+                return SendReceipt(target=session_id, status=SEND_UNKNOWN, attachments=len(refs),
+                                   segments=len(refs), sent_segments=sent, error=error or '缺少语音回执')
             if not result:
-                # 平台不认 Record（或文件不在）：退成当文件发，别把这一段丢在地上
+                # 仅在尚未提交或明确未受理时退成文件。
                 fallback = await self.send_file(session_id, ref)
+                if fallback.status == SEND_UNKNOWN:
+                    return fallback
                 if getattr(fallback, "status", "") == SEND_ACCEPTED:
                     sent += 1
                 else:
@@ -804,7 +825,7 @@ class AstrBotMessenger:
             self.mark_failed(session_id, exc)
             return SendReceipt(
                 target=session_id,
-                status=SEND_FAILED,
+                status=SEND_UNKNOWN,
                 segments=1,
                 attachments=1,
                 error=f"{type(exc).__name__}: {exc}",
@@ -813,7 +834,7 @@ class AstrBotMessenger:
             self.mark_sent(session_id)
         return SendReceipt(
             target=session_id,
-            status=SEND_ACCEPTED if result else SEND_FAILED,
+            status=SEND_ACCEPTED if result else SEND_UNKNOWN if result is None else SEND_FAILED,
             platform_message_ids=_result_message_ids(result),
             error="" if result else "平台没有接收这个文件",
             segments=1,

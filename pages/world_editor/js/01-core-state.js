@@ -38,8 +38,9 @@ const ui = {
   editRevision: 0,
   // 保存正在进行（防重复提交；不是"退出编辑"的意思）
   saving: false,
-  // 有未保存改动的**域**：world / schedules / sessions（保存只提交真正改过的）
+  // 有未保存改动的**域**：world / schedules / sessions / executors
   dirtyDomains: new Set(),
+  domainRevisions: new Map(),
   events: {},
   // 素材页当前页签：谈资 / 表情包（离开再回来保持上次选择）
   materialPane: "topics",
@@ -167,7 +168,8 @@ const ui = {
     // 分页（用户 m45903）：cursors[i] 是第 i+1 页的 before 游标，第 1 页是 0
     page: 1,
     cursors: [0],
-    // 当前停在哪一页签：tools / external / overview / work / learning / drafts / runs
+    executorForm: null,
+    // 当前停在哪一页签：tools / executors / overview / work / learning / drafts / runs
     pane: "work",
   },
   // 事件页分栏与档案筛选状态

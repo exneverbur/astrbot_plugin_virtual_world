@@ -341,12 +341,46 @@ function agentFactCards(agent) {
     techGrid.appendChild(blk);
   };
 
-  addTechBlock("执行预算", [
-    ["单次任务上限", `${num(budgets.query_total_seconds, 600)} 秒`],
-    ["单步调用超时", `${num(budgets.request_timeout_seconds, 60)} 秒`],
-    ["单任务最大步数", `${num(info.max_steps, 32)} 步`],
-    ["索引批量上限", `${num(budgets.index_batch_seconds, 30)} 秒`],
-  ]);
+  const budgetBox = el("div", "agent-tech-block agent-budget");
+  budgetBox.appendChild(el("h4", "", "执行预算"));
+  const addBudget = (key, label, unit, fallback, min, max) => {
+    const isIndex = key === "index_batch_seconds";
+    const section = isIndex ? world.topics?.retrieval : world.agent;
+    const row = el("label", "agent-budget-row");
+    const input = document.createElement("input");
+    input.type = "number";
+    input.inputMode = "numeric";
+    input.min = String(min);
+    input.max = String(max);
+    input.step = "1";
+    input.required = true;
+    input.setAttribute("aria-label", `${label}（${unit}）`);
+    let saved = section?.[key] ?? budgets[key] ?? fallback;
+    input.value = String(saved);
+    input.addEventListener("change", () => {
+      if (!input.validity.valid) {
+        input.value = String(saved);
+        toast(`${label}应为 ${min}–${max} 的整数，已恢复原值。`);
+        return;
+      }
+      if (input.valueAsNumber === Number(saved)) return;
+      const current = ui.config.world;
+      const dest = isIndex ? ((current.topics ??= {}).retrieval ??= {}) : (current.agent ??= {});
+      dest[key] = saved = input.valueAsNumber;
+      markDirty("world", "advanced");
+    });
+    input.addEventListener("keydown", e => { if (e.key === "Enter") input.blur(); });
+    row.append(el("span", "", label), input, el("span", "muted", unit));
+    budgetBox.appendChild(row);
+  };
+  addBudget("query_total_seconds", "单次任务时限", "秒", 1800, 1, 86400);
+  addBudget("request_timeout_seconds", "单次工具超时", "秒", 120, 5, 86400);
+  addBudget("max_parallel_tasks", "最大并行任务数", "项", 3, 1, 8);
+  addBudget("max_steps", "单次任务步数上限", "步", info.max_steps ?? 64, 1, 1000);
+  budgetBox.appendChild(el("p", "muted", "每个会话组共用并行额度，超出后自动排队。任务时限包含模型等待。工具超时和步数仅适用于官方 Agent，Codex 和 DSH 单次最长运行 1 小时。"));
+  addBudget("index_batch_seconds", "谈资索引每批时限", "秒", 60, 1, 600);
+  budgetBox.appendChild(el("p", "muted", "后台为谈资建立语义索引，每批单独计时，不占用任务时限。"));
+  techGrid.appendChild(budgetBox);
 
   const idxRows = [
     ["向量模型", index.embedding_configured === true ? "已配置" : "未配置"],
@@ -468,15 +502,60 @@ function scheduleAgentWorkRefresh() {
     try {
       const data = await apiGet("state", { session: sessionId });
       if (isCurrent()) {
+        ui.status = data;
         renderAgentWork(data.agent);
-        if (agentTraceRoute?.live && !agentTraceRoute.loading) agentTraceRoute.refresh(true);
       }
     } catch (error) {
-      // Keep the last snapshot on transient errors; manual refresh reports the error.
+      // 概览读取失败时保留原卡片，仍独立刷新当前对话的进度。
     } finally {
-      if (isCurrent()) scheduleAgentWorkRefresh();
+      if (isCurrent()) {
+        scheduleAgentWorkRefresh();
+        const trace = typeof agentTraceRoute !== "undefined" && agentTraceRoute;
+        if (trace?.live && trace.scope === sessionId && !trace.loading) trace.refresh(true);
+      }
     }
   }, 4000);
+}
+
+function agentQueueDetail(item) {
+  const plan = item.plan;
+  const parts = [];
+  if (plan?.id) {
+    parts.push(`第 ${plan.index + 1}/${plan.count} 项`);
+    if (plan.predecessors?.length) parts.push(`承接第 ${plan.predecessors.map(n => n + 1).join("、")} 项`);
+    if (plan.intermediate) parts.push("仅供后续步骤使用");
+  }
+  if (item.status === "queued") {
+    if (item.not_before * 1000 > Date.now()) parts.push(`${new Date(item.not_before * 1000).toLocaleString()} 后执行`);
+    if (item.priority) parts.push("优先");
+  }
+  return parts.join(" · ");
+}
+
+function agentWorkSections(tasks) {
+  const sections = [[], [], []];
+  // Rows arrive newest first. Reverse before the stable priority sort for FIFO ties.
+  for (const task of tasks) {
+    const reviewing = ["reviewing", "pending_delivery", "retrying"].includes(task.report?.report_status);
+    const lane = task.status === "running" || reviewing ? 0 : task.done ? 2 : 1;
+    sections[lane].push(task);
+  }
+  const finished = new Set(tasks.filter(t => t.status === "succeeded" && t.report?.review_status === "reviewed").map(t => t.chain_root));
+  const rank = t => t.status !== "queued" ? 2 : (t.not_before * 1000 > Date.now() || t.plan?.after?.some(id => !finished.has(id))) ? 1 : 0;
+  sections[1].reverse().sort((a,b) => rank(a)-rank(b) || (b.priority||0)-(a.priority||0) || a.started_at-b.started_at);
+  let position = 0;
+  return sections.flatMap((items, lane) => {
+    const groups = new Map();
+    for (const item of items) {
+      const key = item.plan?.id || item.id;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push({item, position:lane === 1 && !rank(item) ? ++position : 0});
+    }
+    return [...groups.values()].flatMap((group, n) => group.map((entry, i) => ({...entry, lane,
+      heading: !n && !i ? `${["进行中", "等待执行", "已完成"][lane]} · ${items.length}` : "",
+      planTitle: !i && entry.item.plan?.title,
+    })));
+  });
 }
 
 function agentWorkCards(agent) {
@@ -498,24 +577,10 @@ function agentWorkCards(agent) {
   taskActions.appendChild(refreshBtn);
   taskHead.appendChild(taskActions);
   taskCard.appendChild(taskHead);
-  taskCard.appendChild(el("p", "ui-tool-section-sub", "同一委托的返工与复验合为一个会话，打开后查看每轮委托、回复和产物。"));
-
-  if (info.busy === true) {
-    const control = obj(info.control);
-    const current = taskItems.find(item => item.id === info.active_task_id);
-    const actions = [];
-    if (current?.can_cancel) actions.push("发送「算了」可叫停");
-    if (current?.can_instruct) actions.push("发送「改成…」可追加要求");
-    const tail = control.cancel
-      ? "（已请求停止，等待确认）"
-      : control.amend
-        ? `（已提交修改：${String(control.amend).slice(0, 36)}）`
-        : actions.length ? `（${actions.join("，")}）` : "";
-    const banner = el("div", "agent-live-banner");
-    banner.appendChild(el("span", "agent-dot run"));
-    banner.appendChild(el("span", "", `正在执行任务${tail}`));
-    taskCard.appendChild(banner);
-  }
+  const limit = info.budgets?.max_parallel_tasks ?? 3;
+  const running = taskItems.filter(t => t.status === "running").length;
+  const queued = taskItems.filter(t => t.status === "queued").length;
+  taskCard.appendChild(el("p", "ui-tool-section-sub", `执行中 ${running} · 排队 ${queued} · 每个会话组最多并行 ${limit} 项`));
 
   const taskNote = String(taskSec.note || "").trim();
   if (!taskSec || taskSec.supported !== true) {
@@ -526,8 +591,18 @@ function agentWorkCards(agent) {
     taskCard.appendChild(el("div", "ui-empty-note", "还没有执行过后台任务。"));
   } else {
     const list = el("div", "agent-item-list");
-    taskItems.forEach((raw, index) => {
-      const item = obj(raw);
+    list.classList.add("agent-work-queue");
+    agentWorkSections(taskItems).forEach(({item, lane, heading, planTitle, position}, index) => {
+      if (heading) {
+        const section = el("h3", `agent-work-section lane-${lane}`, heading);
+        section.dataset.agentWorkId = `lane:${lane}`;
+        list.appendChild(section);
+      }
+      if (planTitle) {
+        const title = el("div", "agent-work-plan", planTitle);
+        title.dataset.agentWorkId = `plan:${lane}:${item.plan.id}`;
+        list.appendChild(title);
+      }
       const row = el("div", "agent-item-row");
       row.dataset.agentWorkId = item.id ? `task:${item.id}` : `index:${index}`;
       const main = el("div", "agent-item-main");
@@ -540,7 +615,11 @@ function agentWorkCards(agent) {
       titleRow.appendChild(
         el("span", "agent-item-title", String(item.goal || "").trim() || String(item.id || "未命名任务")),
       );
+      if (item.plan?.id) row.classList.add("agent-plan-child");
+      if (position) titleRow.prepend(el("span", "agent-queue-number", `#${position}`));
       main.appendChild(titleRow);
+      const detail = agentQueueDetail(item);
+      if (detail) main.appendChild(el("div", "agent-item-sub agent-plan-detail", detail));
       const errText = String(item.note || item.error || "").trim();
       if (errText) main.appendChild(el("div", "agent-item-sub", errText));
       if (item.id) {
@@ -554,13 +633,13 @@ function agentWorkCards(agent) {
         && ["unknown", "partial", "failed", "blocked"].includes(report.report_status);
       if (report.report_status) {
         const labels = {
-          reviewing: "验收中", delegated: "已追派", pending_delivery: "等待投递", fallback_pending: "等待发送状态通知",
+          grouped: "随任务组汇报", reviewing: "验收中", delegated: "已追派", pending_delivery: "等待投递", fallback_pending: "等待发送状态通知",
           accepted: "发送接口已接受", partial: "部分投出", unknown: "投递结果未知", blocked: "已拦截",
           retrying: "正在补发", failed: report.retry_at ? "未投出，等待补发" : "未投出",
         };
         const parts = [report.fallback ? "状态通知" : "文字汇报", labels[report.report_status] || report.report_status];
         const review = { notice: "状态通知，未进入验收", invalid: "成品检查未通过", reviewed: "验收通过", delegated: "已要求返工", reject: "未通过验收", clarify: "等待补充信息", unconfirmed: "验收未确认" };
-        const attachment = { not_sent: "未发送附件", accepted: "附件接口已接受", unconfirmed: "附件投递未确认", not_requested: "未要求附件" };
+        const attachment = { withheld: "按要求不发送附件", not_sent: "附件未发送", accepted: "附件已受理", partial: "附件部分已受理", unconfirmed: "附件投递未确认" };
         if (review[report.review_status]) parts.push(review[report.review_status]);
         if (attachment[report.attachment_status]) parts.push(attachment[report.attachment_status]);
         if (report.retries) parts.push(`已补发 ${report.retries} 次`);
@@ -611,15 +690,15 @@ function agentWorkCards(agent) {
         meta.appendChild(controls);
       }
       if (item.id && active && item.can_cancel !== false) {
-        const stop = el("button", "ghost small", stopping ? "正在终止" : "停止");
+        const stop = el("button", "ghost small", stopping ? "正在终止" : item.status === "queued" ? "取消排队" : "停止");
         stop.type = "button";
         stop.disabled = stopping;
         stop.addEventListener("click", async () => {
           stop.disabled = true;
           try {
-            const result = await apiPost("agent/tasks/stop", { task_id: item.id });
+            const result = await apiPost("agent/tasks/stop", { task_id: item.id, session: item.session, scope: $("status-session")?.value || "" });
             if (result && result.ok === false) throw new Error(result.reason || "停止请求失败");
-            stop.textContent = "已请求停止";
+            stop.textContent = result?.status === "cancel" ? "已取消" : "已请求停止";
           } catch (error) {
             stop.disabled = false;
             stop.textContent = "重试停止";
@@ -1322,8 +1401,10 @@ function renderAgentPage(agent) {
   }
   const box = $("agent-cards");
   if (box) {
+    const expanded = box.querySelector?.(".agent-tech-details")?.open;
     box.innerHTML = "";
     agentFactCards(info).forEach((card) => box.appendChild(card));
+    if (expanded) box.querySelector(".agent-tech-details").open = true;
   }
   renderAgentWork(info);
   showAgentPane(ui.agent.pane || "work");
@@ -1555,6 +1636,7 @@ async function loadAgentPage() {
   }
   try {
     const data = await apiGet("state", { session: sessionId });
+    if (select.value !== sessionId) return;
     ui.status = data;
     renderAgentPage(data.agent);
   } catch (error) {

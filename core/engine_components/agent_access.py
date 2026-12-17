@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .. import agent_queue
+
 from pathlib import Path
 from typing import Any, Mapping
 from .. import agent_tasks as agent_ledger
@@ -224,13 +226,17 @@ def agent_capability_summary(self: ActionAgentSubsystem) -> str:
 def agent_task_busy(self: ActionAgentSubsystem, session_id: str) -> bool:
     """这个会话有没有 Agent 任务正在跑（页面与调试输出用）。"""
 
-    return bool(self._agent_task_in_flight.get(self.state_key(session_id)))
+    key = self.state_key(session_id)
+    return key in agent_queue.slots(self).values() or bool(self._agent_task_in_flight.get(key))
 
 
 def agent_task_id(self: ActionAgentSubsystem, session_id: str) -> str:
     """正在跑的任务号（没有就空串）。"""
 
     key = self.state_key(session_id)
+    ids = agent_queue.active_ids(self, session_id)
+    if ids:
+        return ids[0] if len(ids) == 1 else ""
     task_id = str(self._agent_task_ids.get(key) or "")
     execution = self.agent_executors.active(task_id)
     # 分组只共享世界和忙碌位，不共享任务控制权。
@@ -245,7 +251,7 @@ def agent_task_control(self: ActionAgentSubsystem, session_id: str) -> dict[str,
 
 
 def request_agent_task_control(
-    self: ActionAgentSubsystem, session_id: str, *, cancel: bool = False, amend: str = ""
+    self: ActionAgentSubsystem, session_id: str, *, cancel: bool = False, amend: str = "", task_id: str = ""
 ) -> dict[str, Any]:
     """让正在跑的任务知道：别再按原样做了。
 
@@ -254,7 +260,9 @@ def request_agent_task_control(
     永远 running 的行（2026-10-21 定下来的做法）。
     """
 
-    task_id = self.agent_task_id(session_id)
+    if task_id and task_id not in agent_queue.active_ids(self, session_id):
+        return {"ok": False, "reason": "任务未在当前窗口运行"}
+    task_id = task_id or self.agent_task_id(session_id)
     if not task_id:
         return {"ok": False, "reason": "现在没有正在做的事"}
     text = " ".join(str(amend or "").split())
@@ -266,6 +274,8 @@ def request_agent_task_control(
             return {"ok": False, "reason": "这件事正在停止，不能再追加要求。"}
         return {"ok": True, "task_id": task_id, "control": dict(item), "status": item.get("status", "queued")}
     execution = self.agent_executors.active(task_id)
+    if execution and execution.superseded_by:
+        return {"ok": False, "reason": "原任务已由新方案替换。"}
     if execution is None:
         status = "queued" if cancel else "inactive"
     else:
@@ -277,6 +287,8 @@ def request_agent_task_control(
         return {"ok": False, "task_id": task_id, "status": status, "reason": reason}
     item["status"] = status
     if cancel:
+        if execution and execution.replacement:
+            execution.replacement.close(self.agent_executors)
         item["cancel"] = True
         wakeup = getattr(self, "_background_agent_dispatch_wakeups", {}).get(task_id)
         if wakeup is not None:

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 DEFAULT_EXECUTOR_ID = "astrbot"
+TASK_TRACE_LIMIT = 200  # 详情与任务正文、状态事件的单任务保留上限一致。
 
 TASK_QUEUED = "queued"
 TASK_RUNNING = "running"
@@ -434,6 +435,12 @@ def checkpoint_of(task: Mapping[str, Any] | None) -> dict[str, Any]:
     return dict(data) if isinstance(data, Mapping) else {}
 
 
+def delivery_hold_key(task: Mapping[str, Any]) -> str:
+    """Withdrawal is scoped to one commission, including its internal review rounds."""
+    root = checkpoint_of(task).get('chain_root_id') or task['task_id']
+    return f'agent-attachment-hold:{root}'
+
+
 def wait_vw(
     task: Mapping[str, Any],
     *,
@@ -840,8 +847,8 @@ def executor_id_of(task: Mapping[str, Any]) -> str:
     return value if isinstance(value, str) else ""
 
 
-def task_view(task: Mapping[str, Any] | None) -> dict[str, Any]:
-    """给 ``agent_section()["tasks"]["items"]`` 的只读形状（页面直接渲染它）。"""
+def task_view(task: Mapping[str, Any] | None, *, detail: bool = False) -> dict[str, Any]:
+    """普通状态只带最近 20 步；单任务详情另带完成时间，供对话逐条定位。"""
 
     item = dict(task or {})
     status = _text(item.get("status"))
@@ -849,17 +856,24 @@ def task_view(task: Mapping[str, Any] | None) -> dict[str, Any]:
     checkpoint = checkpoint_of(item)
     active = checkpoint.get("active_progress") or [] if status == TASK_RUNNING else []
     step_log = sorted(
-        [*steps, *(checkpoint.get("model_progress") or []), *(checkpoint.get("interrupted_progress") or []),
+        [*steps, *(checkpoint.get("model_progress") or []), *(checkpoint.get("cli_progress") or []),
+         *(checkpoint.get("interrupted_progress") or []),
          *({"tool": entry["name"], "status": "running", "at": entry["started_at"],
             "started_at": entry["started_at"]} for entry in active)],
         key=lambda step: _float(step.get("at")),
     )
+    limit = TASK_TRACE_LIMIT if detail else 20
     view = {
         "id": _text(item.get("task_id")),
         "goal": _text(item.get("goal")),
         "executor_id": executor_id_of(item),
         "chain_root": _text(checkpoint.get('chain_root_id') or item.get('task_id')),
+        "plan": {key: value for key, value in (checkpoint.get('plan') or {}).items()
+                 if key in ('id', 'title', 'index', 'count', 'after', 'predecessors', 'intermediate')},
+        "not_before": _float(checkpoint.get('not_before')),
+        "priority": _float(checkpoint.get('priority')),
         "round": max(1, int(_float(checkpoint.get('chain_round')))),
+        "continued": checkpoint.get('worker_continued') is True,
         "initiator": _text(checkpoint.get('requested_by')),
         "permission": _text(checkpoint.get('permission')),
         "autonomous": checkpoint.get('autonomous') is True,
@@ -871,8 +885,9 @@ def task_view(task: Mapping[str, Any] | None) -> dict[str, Any]:
             {"tool": _text(step.get("tool")), "status": _text(step.get("status")),
              "summary": _text(step.get("summary"))[:200],
              "duration_ms": max(0.0, _float(step.get("duration_ms"))),
-             "started_at": _float(step.get("started_at"))}
-            for step in step_log[-20:]
+             "started_at": _float(step.get("started_at")),
+             **({"at": _float(step.get("at"))} if detail else {})}
+            for step in step_log[-limit:]
         ],
         "ok_steps": len([step for step in steps if _text(step.get("status")) == "ok"]),
         "note": _text(item.get("note")),

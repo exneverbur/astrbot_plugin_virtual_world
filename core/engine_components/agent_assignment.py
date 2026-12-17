@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .. import agent_queue
+
 import asyncio
 import json
 from pathlib import Path
@@ -9,7 +11,7 @@ from typing import Any, Callable, Mapping
 from .. import agent_artifacts as agent_files
 from .. import agent_tasks as agent_ledger
 from ..agent_local_cli import LOCAL_EXECUTORS
-from ..agent_dispatch import goal_key, origin_request
+from ..agent_dispatch import claim_commission, goal_key, is_chat_origin, mark_origin, origin_request
 from .. import task_bridge
 from .. import agent_supervision as supervision
 from .. import agent_tools as agent_policy
@@ -126,24 +128,183 @@ async def _dispatch_scope(
     return allowed, executor_id, permission, autonomous_origin
 
 
+async def _retry_candidates(self, session_id, requester):
+    """只提供同一发起人在原窗口的近期失败委托，不读取旧产物、执行会话或审批答复。"""
+    if not requester:
+        return []
+    now = self._now()
+    rows = await self.db.call('list_agent_tasks', session_id=session_id, limit=32)
+    candidates, seen = [], set()
+    for row in rows or []:
+        cp = agent_ledger.checkpoint_of(row)
+        if (row.get('session_id') != session_id or cp.get('requested_by') != requester
+                or cp.get('autonomous') or cp.get('plan') or not cp.get('criteria')
+                or not 0 <= now - float(row.get('updated_at') or 0) <= 86400):
+            continue
+        key = cp.get('retry_root') or cp.get('chain_root_id') or row['task_id']
+        if key in seen:
+            continue
+        seen.add(key)
+        if (row.get('status') not in (agent_ledger.TASK_FAILED, agent_ledger.TASK_BUDGET_EXHAUSTED)
+                or row.get('error') in ('owner_declined', 'extension_declined', 'owner_approval_expired',
+                                        agent_ledger.REASON_WAIT_EXPIRED)):
+            continue
+        candidates.append(row)
+        if len(candidates) == 4:
+            break
+    return candidates
+
+
+def _retry_view(row):
+    cp = agent_ledger.checkpoint_of(row)
+    return dict(request=agent_files.sample_text(cp['criteria'], 2000), goal=(cp.get('commission') or row['goal'])[:400],
+                files=cp.get('outputs', []), policy=cp.get('delivery_policy', 'legacy'),
+                send_files=cp.get('send_files', []))
+
+
+def _retry_contract(answer, row, request):
+    # Only the selected row supplies the contract. No session, tools, approval or files are copied.
+    cp = agent_ledger.checkpoint_of(row)
+    merged = dict(answer)
+    if answer.get('replace_files') is not True and cp.get('outputs'):
+        merged['files'] = cp['outputs']
+    if answer.get('policy', 'auto') == 'auto' and not answer.get('send_files'):
+        merged['policy'] = cp.get('delivery_policy', 'auto')
+        merged['send_files'] = cp.get('send_files', [])
+        if merged['send_files']:
+            merged['policy'] = 'only'
+    merged.setdefault('as_file', cp.get('as_file', False))
+    contract = supervision.delivery(merged)
+    if contract is None:
+        return None
+    criteria = cp['criteria'] + '\n本次补充（冲突以此为准）：' + request
+    if len(criteria) > 8000:
+        return None
+    contract.update(criteria=criteria, retry_of=row['task_id'],
+                    retry_root=cp.get('retry_root') or cp.get('chain_root_id') or row['task_id'],
+                    owner_check=cp.get('owner_check') is True)
+    return contract
+
+
 async def _delivery_contract(
     self: ActionAgentSubsystem, outcome: TickOutcome, *, session_id: str, requester: str, goal: str,
     parent_row: Mapping[str, Any] | None, parent_task_id: str, params: dict[str, Any], report: _Report,
+    state: WorldState, autonomous: bool,
 ) -> dict[str, Any] | None:
     """空契约代表没有额外交付约束，None 表示不能派单。"""
     contract = {}
     request = origin_request(session_id)
-    if request and not getattr(outcome, 'agent_review_active', False):
+    if is_chat_origin(session_id) and not autonomous and not getattr(outcome, 'agent_review_active', False):
         from .. import agent_learning
+        mark_origin(session_id, 'dispatch_start')
         methods = await agent_learning.shortlist(self, session_id, goal)
         data = {'mode': 'create', 'request': request, 'goal': goal, 'constraints': self._brief_constraints(params)}
+        if not request:
+            data['no_text'] = True
+        for flag in ('confirm', 'needs_inputs', 'split'):
+            if params.get(flag) is True:
+                data[flag] = True
+        registry = self.agent_executors
+        role = 'owner' if self.is_owner(requester) else 'member'
+        data.update(executors=[r['id'] for r in registry.describe() if r['available'] and
+                               registry.select(role, r['id']) == r['id']],
+                    default=registry.select(role), routing=registry.routing_prompt, local_time=agent_queue.local_time(self._now()))
+        from ..agent_dispatch import origin_attachments
+        origin = origin_attachments(session_id, requester)
+        if not request and not origin:
+            # A replayed chat batch without a bound sender/window cannot authorize a new task.
+            await report(False, '未能核实当前委托来源，没有新建任务。')
+            return
+        try:
+            candidates = [] if origin and origin.revision else await _retry_candidates(self, session_id, requester)
+        except Exception as exc:
+            self._log('warning', f'无法核对重试来源：{type(exc).__name__}')
+            await report(False, '暂时无法核对委托来源，未执行。', speak=False)
+            return
+        if candidates:
+            data['retries'] = [_retry_view(row) for row in candidates]
+        if origin and origin.revision:
+            data['previous'] = origin.revision
+        data['recent'] = await supervision.chat_context(self, session_id, requester, state=state)
         if methods:
             data['methods'] = [agent_learning.view(item) for item in methods]
-        answer = await supervision.ask(self, session_id, 'delivery', data)
-        contract = supervision.delivery(answer)
+        from .. import agent_inputs
+        answer, window = await agent_inputs.decide(self, session_id, requester, 'delivery', data)
+        mark_origin(session_id, 'dispatch_ready')
+        intent = answer.get('intent', 'new')
+        if intent == 'clarify':
+            await report(False, '委托指向或交付范围待确认，未派单。', speak=False)
+            question = supervision.short(answer.get('question'), 400)
+            if question:
+                outcome.add_speech(question)
+            return
+        if intent == 'retry':
+            index = answer.get('index')
+            if type(index) is not int or not 0 <= index < len(candidates):
+                await report(False, '无法核实重试来源，未派单。', speak=False)
+                return
+            if (answer.get('policy', 'auto') == 'auto'
+                    and await self.db.call('kv_get', agent_ledger.delivery_hold_key(candidates[index]))):
+                answer = {**answer, 'policy': 'withhold', 'send_files': []}
+            contract = _retry_contract(answer, candidates[index], request)
+            if contract is not None:
+                contract['owner_check'] |= params.get('owner_check') is True
+        elif intent == 'new':
+            if data.get('split') and not answer.get('plan'):
+                await report(False, '分工方案不完整，未改为单独执行。')
+                return
+            contract = supervision.delivery(answer)
+            delay = answer.get('delay_seconds', 0)
+            if type(delay) is not int or not 0 <= delay <= 2592000:
+                contract = None
+            if contract is not None and delay:
+                contract['not_before'] = self._now() + delay
+            if contract is not None and answer.get('plan') != [] and 'plan' in answer:
+                from ..agent_plan import validate
+                if parent_task_id or not validate(answer['plan'], contract['outputs'], data['executors']):
+                    await report(False, '分工、执行器或交付清单不一致，未启动本组任务。')
+                    return
+                contract['_plan'] = answer['plan']
+        else:
+            contract = None
         if contract is not None:
-            # Preserve the actual commission across review rounds, not the reviewer's paraphrase.
-            contract['criteria'] = request
+            try:
+                contract['_input_groups'] = agent_inputs.select(window,answer,contract.get('_plan'))
+                if data.get('needs_inputs') and not any(contract['_input_groups']):
+                    raise ValueError('missing_required_input')
+                if type(answer.get('confirm', False)) is not bool:
+                    raise ValueError('invalid confirmation')
+                # A quote is a reference, never an approval. The semantic decision must be
+                # supported by the same sender's actual prior words, or present the plan first.
+                evidence = supervision.short(answer.get('approval_quote'), 160)
+                needs_consent = not request and not (evidence and any(
+                    item.get('speaker') == 'sender' and not item.get('quoted') and evidence in item['text']
+                    for item in data['recent']))
+                if (needs_consent or data.get('confirm') or answer.get('confirm')
+                        or origin and origin.revision.get('force_confirm')):
+                    contract['_confirm'] = supervision.short(answer.get('question'), 280) or True
+            except ValueError as exc:
+                self._log('warning', f'委托资料或确认字段不一致：{exc}')
+                await report(False,'委托方案未通过核对，未启动任务。',speak=False)
+                question = await agent_inputs.assignment_issue(self, session_id, data['recent'])
+                if question:
+                    outcome.add_speech(question)
+                return
+            if origin and origin.revision:
+                old = origin.revision
+                original = old.get('request', '')
+                criteria = original + '\n本轮修订：' + request
+                if len(criteria) > 8000:
+                    await report(False, '修订内容超出委托长度限制，请重新说明完整要求。')
+                    return
+                contract['criteria'] = criteria
+                from ..agent_proposal import inherit_limits
+                inherit_limits(contract, origin.previous_tasks)
+                # Changing delivery restrictions or worker scope always needs a fresh preview.
+                if (any(step.get('policy') in ('withhold', 'only') or step.get('not_before')
+                        for step in old['steps']) or len(old['steps']) > 1 or contract.get('_plan')):
+                    contract['_confirm'] = contract.get('_confirm') or True
+            contract.setdefault('criteria', request or goal)
             if methods:
                 contract['recalled'] = [agent_learning.token(item) for item in methods]
                 contract['methods'] = agent_learning.selections(methods, answer)
@@ -155,8 +316,18 @@ async def _delivery_contract(
         if (parent_task_id != outcome.agent_last_task_id or parent_row.get('session_id') != session_id
                 or requester != str(parent_cp.get('requested_by') or '')):
             return
-        contract = {k: parent_cp[k] for k in ('outputs', 'criteria', 'send_requested', 'send_files', 'vw_answer', 'asked_count', 'owner_check', 'recalled', 'methods') if k in parent_cp}
+        retained = ('outputs', 'criteria', 'send_requested', 'send_files', 'delivery_policy', 'as_file',
+                    'plan', 'inputs', 'input_notes', 'retry_root', 'vw_answer', 'asked_count', 'owner_check', 'recalled', 'methods')
+        contract = {k: parent_cp[k] for k in retained if k in parent_cp}
+        changes = getattr(outcome, 'agent_review_changes', None)
+        if changes:
+            contract['input_notes'] = [*contract.get('input_notes', []), *changes['notes']]
+            contract['inputs'] = [*contract.get('inputs', []), *changes['items']]
         contract.setdefault('criteria', parent_row.get('goal') or '')
+        # 仅内部审阅可续接执行会话。用户参数中的 parent_task_id 不能授予读取历史的权限。
+        if parent_cp.get('worker_session'):
+            contract['worker_session'] = parent_cp['worker_session']
+            contract['worker_turn'] = parent_task_id
         contract['commission'] = parent_cp.get('commission') or parent_row.get('goal') or ''
     return contract
 
@@ -197,6 +368,44 @@ def _output_request(outputs: list[str], parent_cp: Mapping[str, Any] | None) -> 
     requested_name = single if not single.startswith('.') and Path(single).suffix.lower() in ('.txt', '.md') else ''
     requested_format = (single if single.startswith('.') else Path(single).suffix).lstrip('.') if not requested_name else ''
     return requested_format, requested_name
+
+
+async def _plan_tasks(self, outcome, task, plan, *, params, report):
+    """Construct independent briefs from one validated commission, not worker-provided identities."""
+    sid = task['session_id']
+    origin = agent_ledger.checkpoint_of(task)
+    ids = [task['task_id']] + [self._agent_new_task_id() for _ in plan[1:]]
+    tasks = []
+    for index, step in enumerate(plan):
+        executor = step['executor']
+        scope = await _dispatch_scope(self, outcome, session_id=sid, requester=origin['requested_by'],
+            parent_row=None, params={'executor': executor}, eff_autonomous=False, report=report)
+        if not scope:
+            return []
+        allowed, selected, permission, _ = scope
+        if not allowed or selected != executor or not self.agent_executors.available(executor):
+            raise ValueError('所选执行器或工具不可用，本组任务未启动。')
+        outputs = step['files']
+        internal = step.get('intermediate', False)
+        subset = [name for name in origin.get('send_files', []) if name in outputs]
+        policy = origin['delivery_policy']
+        if internal or (policy == 'only' and not subset):
+            policy, subset = 'withhold', []
+        fmt, name = _output_request(outputs, None)
+        goal = step['goal'].strip()
+        brief = agent_ledger.brief_from(goal=goal, session_id=sid, tools=sorted(allowed),
+            deliver='artifact' if outputs else 'report', constraints=agent_ledger.brief_from_row(task).constraints)
+        child = agent_ledger.build_task(sid, goal, now=task['created_at'], task_id=ids[index], brief=brief)
+        cp = dict(origin, executor_id=executor, chain_root_id=ids[index], outputs=outputs,
+            permission=permission if executor in LOCAL_EXECUTORS else 'astrbot', requested_format=fmt,
+            requested_text_name=name, delivery_policy=policy, send_files=subset,
+            send_requested=bool(outputs) and policy != 'withhold',
+            plan=dict(id=ids[0], title=task['goal'][:180], index=index, count=len(plan),
+                      after=[ids[i] for i in step.get('after', [])], predecessors=step.get('after', []),
+                      intermediate=internal))
+        child['checkpoint_json'] = json.dumps(cp, ensure_ascii=False)
+        tasks.append(child)
+    return tasks
 
 
 async def _agent_task_quota(self: ActionAgentSubsystem, session_id: str, *, now: float) -> tuple[bool, int, int]:
@@ -291,6 +500,9 @@ async def _parent_task_context(
     if not row or str(row.get("session_id") or "") != session_id:
         return None, ""
     parent = dict(row)
+    if agent_ledger.checkpoint_of(parent).get('worker_session'):
+        # 真实执行器由会话本身提供上下文，避免读一遍旧稿又塞入新提示。
+        return parent, ''
     parts: list[str] = []
     note = " ".join(str(parent.get("note") or "").split())
     if note:
@@ -313,18 +525,7 @@ async def _parent_task_context(
 def _read_artifact_preview(
     self: ActionAgentSubsystem, item: Mapping[str, Any], *, max_chars: int = 1000
 ) -> str:
-    path = agent_files.verified_path(item)
-    if path is None:
-        return ""
-    ext = path.suffix.lower()
-    if ext and ext not in (".md", ".txt", ".json", ".csv", ".py", ".yaml", ".yml", ".log", ".html", ".js", ".ts", ".css"):
-        return agent_files.sample_text(agent_files.document_preview(path), max_chars)
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as stream:
-            text = stream.read(agent_files.DEFAULT_MAX_BYTES).strip()
-    except OSError:
-        return ""
-    return agent_files.sample_text(text, max_chars)
+    return agent_files.read_preview(item, max_chars=max_chars)
 
 
 async def _run_agent_task(
@@ -368,11 +569,19 @@ async def _run_agent_task(
     chain_round = 1
     if parent_task_id:
         parent_row, prev_summary = await self._parent_task_context(parent_task_id, session_id=session_id)
+        if parent_row and not outcome.agent_review_active and is_chat_origin(session_id):
+            source = agent_ledger.checkpoint_of(parent_row)
+            if (not outcome.requester_user or source.get('requested_by') != outcome.requester_user
+                    or source.get('plan', {}).get('intermediate')):
+                parent_row = None
+            elif parent_row['status'] != agent_ledger.TASK_SUCCEEDED:
+                # A model-supplied parent ID cannot pick a retry or carry a previous attempt's context.
+                parent_task_id, parent_row, prev_summary = '', None, ''
         if parent_row:
             pcp = agent_ledger.checkpoint_of(parent_row)
             chain_root_id = str(pcp.get("chain_root_id") or parent_task_id)
             chain_round = max(1, int(pcp.get("chain_round") or 1)) + 1
-        else:
+        elif parent_task_id:
             chain_round = 2
     elif getattr(outcome, "agent_review_active", False) and int(getattr(outcome, "agent_chain_round", 0) or 0) > 0:
         parent_task_id = str(getattr(outcome, "agent_last_task_id", "") or "").strip()
@@ -447,6 +656,9 @@ async def _run_agent_task(
         goal=goal, eff_autonomous=eff_autonomous, chain_round=chain_round, started=started, report=report,
     ):
         return
+    if not eff_autonomous and not claim_commission(session_id):
+        await report(False, '本轮已受理委托，不重复派单。', speak=False)
+        return
     scope = await _dispatch_scope(
         self, outcome, session_id=session_id, requester=requester, parent_row=parent_row,
         params=params, eff_autonomous=eff_autonomous, report=report,
@@ -456,17 +668,41 @@ async def _run_agent_task(
     allowed, executor_id, permission, autonomous_origin = scope
     contract = await _delivery_contract(
         self, outcome, session_id=session_id, requester=requester, goal=goal, parent_row=parent_row,
-        parent_task_id=parent_task_id, params=params, report=report,
+        parent_task_id=parent_task_id, params=params, report=report, state=state, autonomous=autonomous_origin,
     )
     if contract is None:
         return
+    prior_constraints = contract.pop('_prior_constraints', [])
+    if contract.get('retry_of'):
+        prior = await self.db.call('get_agent_task', contract['retry_of'])
+        prior_cp = agent_ledger.checkpoint_of(prior)
+        if (not prior or prior.get('session_id') != session_id or prior_cp.get('requested_by') != requester
+                or agent_ledger.executor_id_of(prior) != executor_id):
+            await report(False, '重试来源或执行器不一致，请重新明确委托。')
+            return
+        if executor_id in LOCAL_EXECUTORS:
+            role = 'owner' if self.is_owner(requester) else 'member'
+            permission = self.agent_executors.permission(role, prior_cp)
+            if not self.agent_executors.legacy:
+                allowed = self.agent_executors.local_tools(executor_id, role, prior_cp)
+        allowed = agent_ledger.scoped_tools(prior, allowed)
+        prior_constraints = list(getattr(agent_ledger.brief_from_row(prior), 'constraints', ()))
+        original = prior_cp.get('commission') or prior['goal']
+        goal = f'原委托：{original}。本轮要求（以本轮变更为准）：{goal}'
+        parent_task_id, parent_row, prev_summary = '', None, ''
+        chain_root_id, chain_round = task_id, 1
+    confirm = contract.pop('_confirm', False)
+    input_groups = contract.pop('_input_groups', [])
+    plan = contract.pop('_plan', None)
     outputs = contract.get('outputs', [])
     previous = agent_ledger.checkpoint_of(parent_row) if parent_row and getattr(outcome, "agent_review_active", False) else None
+    if contract.get('worker_session'):
+        prev_summary = ''
     requested_format, requested_name = _output_request(outputs, previous)
     brief = agent_ledger.brief_from(
         goal=goal,
         deliver="artifact" if (outputs or requested_format or requested_name) else params.get("deliver") or self._brief_deliver_for(params),
-        constraints=self._brief_constraints(params),
+        constraints=list(dict.fromkeys([*prior_constraints, *self._brief_constraints(params)])),
         tools=sorted(str(name) for name in (allowed or {})),
         experiences=(),  # Never trust model-provided experience identifiers.
         session_id=session_id,
@@ -486,27 +722,13 @@ async def _run_agent_task(
             "或者宿主里没有这类工具）。",
         )
         return
-    quota_ok, used, limit = await self._agent_task_quota(
-        session_id, now=started
-    )
-    if not quota_ok:
-        briefs.pop(task_id, None)
-        await report(
-            False,
-            (
-                "干不了：这一小时开的任务到上限了"
-                f"（{int(used)}/{int(limit)} 个），过一会儿再说。"
-                if limit > 0
-                else "干不了：任务额度是 0（一个都不许开）。"
-            ),
-        )
-        return
     task = agent_ledger.build_task(
         session_id, goal, now=started, task_id=task_id, brief=brief
     )
     task["checkpoint_json"] = json.dumps(
         {
             "executor_id": executor_id,
+            "scheduled": True,
             "autonomous": bool(autonomous_origin),
             "permission": permission if executor_id in LOCAL_EXECUTORS else 'astrbot',
             "requested_format": requested_format,
@@ -529,28 +751,65 @@ async def _run_agent_task(
         briefs.pop(task_id, None)
         await _clarify_rework(self, outcome, task, session_id=session_id, requester=requester, contract=contract)
         return
-    busy_key = self.state_key(session_id)
-    if self._agent_task_in_flight.get(busy_key):
-        briefs.pop(task_id, None)
-        await report(False, "这个会话还有一件事没做完，未接收新任务。", speak=False)
-        return
-    self._agent_task_in_flight[busy_key] = True
     try:
-        saved = await self.db.call("save_agent_task", task={**task, "_new_dispatch": True}, now=started)
-        if not isinstance(saved, Mapping) or saved.get("task_id") != task_id:
-            raise RuntimeError("Agent task could not be persisted")
-    except (Exception, asyncio.CancelledError) as exc:
-        self._agent_task_in_flight.pop(busy_key, None)
+        tasks = [task]
+        if plan:
+            tasks = await _plan_tasks(self, outcome, task, plan, params=params, report=report)
+            briefs.pop(task_id, None)
+            if not tasks:
+                return
+        from ..agent_dispatch import origin_attachments
+        win = origin_attachments(session_id, requester)
+        if win and win.revision:
+            from ..agent_proposal import verify_scope
+            if verify_scope(win, tasks, input_groups):
+                confirm = confirm or True
+        if any(input_groups) or confirm:
+            from .. import agent_inputs, download_consent
+            cause = ''
+            mark_origin(session_id, 'inputs_start')
+            try:
+                if not win:
+                    raise ValueError('missing origin')
+                groups = await download_consent.prepare(self, win, input_groups, tasks, confirm=confirm)
+            except Exception as exc:
+                cause = str(exc) if type(exc) is ValueError and str(exc) in {
+                    'invalid task set', 'invalid source', 'over batch limit', 'no confirmation',
+                    'source unavailable', 'not an image', 'size mismatch', 'invalid selection',
+                } else type(exc).__name__
+                self._log('warning', f'委托取件失败：{cause}，候选 {len(win.refs) if win else 0}，'
+                          f'各步选用 {[len(g) for g in input_groups]}')
+                groups = None
+            mark_origin(session_id, 'inputs_ready')
+            if groups is None:
+                briefs.pop(task_id,None)
+                await report(False, '等待核对委托或资料，未派单。', speak=False)
+                if win and win.pending:
+                    question = win.pending.question
+                elif cause == 'no confirmation' or not any(input_groups):
+                    question = await supervision.notice(self, session_id, fact='本次方案未能确认，尚未提交，不要求重发资料。')
+                elif cause in ('FileNotFoundError', 'PermissionError', 'OSError'):
+                    question = await supervision.notice(self, session_id, fact='本机暂时无法读写资料，任务未启动。不是对方漏发附件，不要求重新上传。')
+                else:
+                    question = await agent_inputs.issue(self, session_id)
+                if question:
+                    outcome.add_speech(question)
+                return
+            download_consent.attach(tasks,groups)
+            self._log('debug', f'委托取件已核实：候选 {len(win.refs)}，各步交接 {[len(g) for g in groups]}')
+        await agent_queue.enqueue(self, tasks, started)
+    except ValueError as exc:
         briefs.pop(task_id, None)
-        if isinstance(exc, asyncio.CancelledError):
-            raise
-        self._log("warning", f"Agent 任务入队失败：{exc}")
-        await report(False, "这件事没能入队，尚未开始执行。", speak=False)
+        await report(False, str(exc))
         return
-
+    except Exception as exc:
+        briefs.pop(task_id, None)
+        self._log('warning', f'Agent 任务入队失败：{exc}')
+        await report(False, '这件事没能入队，尚未开始执行。', speak=False)
+        return
     if eff_autonomous and chain_round == 1:
-        state.proactive_agent_count = int(getattr(state, "proactive_agent_count", 0) or 0) + 1
-    self._launch_background_agent(saved, busy_key=busy_key, params=params, depth=eff_depth)
+        state.proactive_agent_count = int(getattr(state, 'proactive_agent_count', 0) or 0) + 1
+    await agent_queue.pump(self, initial=(task_id, params, eff_depth))
     if parent_task_id and parent_task_id == getattr(outcome, 'agent_report_id', ''):
         outcome.agent_report_delegated = True
     setattr(action, "_commitment_created", {"goal": goal, "task_id": task_id})

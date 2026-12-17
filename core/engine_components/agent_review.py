@@ -82,12 +82,18 @@ async def _build_agent_review_package(
         f"任务状态：{'已完成' if ok else '未完成/失败'}",
         f"协作轮次：第 {int(chain_round)}/{int(max_rounds)} 轮（剩余可追派次数：{int(followups_left)} 次）",
     ]
-    if task_id:
-        lines.append(f"任务编号：{task_id}")
     cp = agent_ledger.checkpoint_of(row)
-    if goal and not cp.get('parent_task_id'):
+    if goal and goal != (cp.get('criteria') or goal) and not cp.get('parent_task_id') and not cp.get('plan'):
         lines.append(f'任务目标：{goal}')
     lines.append(f"原始验收标准：{cp.get('criteria') or goal}；要求的全部成品：{cp.get('outputs', [])}")
+    if cp.get('plan'):
+        plan = cp['plan']
+        lines.append(f'组内第 {plan["index"]+1}/{plan["count"]} 项，承接 {len(plan["after"])} 个前置步骤。'
+                     f'只验收本项分工：{cp.get("commission") or goal} 及适用于它的原始约束，其他分工不算遗漏。')
+    if cp.get('inputs'):
+        lines.append('原始附件（不属于成品）：' + '、'.join(f['name'] for f in cp['inputs']))
+    if cp.get('input_notes'):
+        lines.append('任务补充要求（按时间排列，冲突处以最新要求验收，权限及交付范围不变）：' + '；'.join(cp['input_notes']))
     if cp.get('vw_answer'):
         lines.append(f"已经确认的补充资料：{cp['vw_answer']}")
     lines.append(f"结论摘要（执行器自述，不能代替实际证据）：{summary}")
@@ -96,7 +102,9 @@ async def _build_agent_review_package(
     if requested_suffix:
         lines.append(f'本次要求的成品格式是 {requested_suffix}，不得以其他文件代替。')
     if ok and agent_ledger.checkpoint_of(task).get('send_requested') is True:
-        lines.append('用户有附件请求。验收通过后由程序独立核对文件和投递回执。')
+        lines.append('附件由程序另行处理。message 只聊做好的内容。')
+    elif ok and _can_identify_finals(cp):
+        lines.append('没有预列文件。若确有本次用户委托所需且通过验收的正式成品，在 JSON 的 final_files 中列出实读清单中的准确文件名，程序会发回原会话。输入、资料、草稿、脚本中间件、无关或不确定的文件一律排除；没有成品就填 []。')
     else:
         lines.append('本次仅文字汇报，不发送附件，也不得声称已发送。')
 
@@ -121,7 +129,7 @@ async def _build_agent_review_package(
             size = int(item.get("size_bytes") or 0)
             sent_at = float(item.get("sent_at") or 0.0)
             sent_label = "已发送" if sent_at > 0 else "未发送"
-            lines.append(f"- {name}（artifact_id={aid}，{size} 字节，{sent_label}）")
+            lines.append(f"- {name}（{size} 字节，{sent_label}）")
             if preview_count < 10 and name:
                 preview = await asyncio.to_thread(self._read_artifact_preview, item, max_chars=min(18000, 36000 // len(artifacts)))
                 if preview:
@@ -130,6 +138,54 @@ async def _build_agent_review_package(
                         proof.append([aid, item['sha256']])
                     lines.append(f"  [{name} 正文预览，实读摘录，长文可能抽样]\n{preview}")
     return "\n".join(lines)
+
+
+def _can_identify_finals(cp):
+    # No default for old tasks, autonomous work, or opt-outs. Never send the directory wholesale.
+    return (not cp.get('plan') and not cp.get('outputs') and cp.get('delivery_policy') in ('auto', 'all')
+            and cp.get('criteria') and cp.get('requested_by') and not cp.get('autonomous'))
+
+
+def _delivery_list(cp, quality):
+    if _can_identify_finals(cp):
+        return quality.get('final_files', [])
+    return cp.get('outputs') or []
+
+
+async def _deliver_finals(self, state, outcome, task_id, cp):
+    quality = outcome.agent_quality
+    outputs = _delivery_list(cp, quality)
+    quality['attachment_status'] = 'not_sent'
+    outcome.agent_attachment_accepted = False
+    rows = await self.db.call('list_agent_artifacts', task_id=task_id, session_id=outcome.session_id, limit=50)
+    selected = await asyncio.to_thread(agent_files.select_outputs, rows or [], outputs)
+    if cp.get('send_files'):
+        selected = [r for r in selected if agent_files.requested(r['name'], cp['send_files'])]
+        if len(selected) != len(cp['send_files']):
+            selected = []
+    # Only bytes that were actually in the accepted review package may leave the session.
+    if cp.get('delivery_policy') and any(
+            [r['artifact_id'], r.get('sha256')] not in outcome.agent_read_proof for r in selected):
+        selected = []
+    accepted = []
+    quality['accepted_files'] = accepted
+    for item in selected:
+        outcome.agent_attachment_accepted = False
+        quality['attachment_status'] = 'not_sent'
+        await self._run_send_artifact(state, outcome, PlannedAction(
+            type=agent_ledger.SEND_ARTIFACT_ACTION_ID, params={'artifact_id': item['artifact_id']},
+        ))
+        if not outcome.agent_attachment_accepted:
+            break
+        accepted.append(item['name'])
+    if accepted and len(accepted) == len(selected):
+        # Keep the persona's review message. A successful transport receipt belongs to the dashboard.
+        quality['attachment_status'] = 'accepted'
+    else:
+        if accepted:
+            quality['attachment_status'] = 'partial'
+        # Skip the pre-delivery speech. The finish stage reports the real outcome once.
+        quality['message'] = ''
 
 
 async def _run_send_artifact(
@@ -172,9 +228,13 @@ async def _run_send_artifact(
         if reviewing:
             current = str(getattr(outcome, 'agent_last_task_id', '') or '')
             task = await self.db.call('get_agent_task', current) if current else None
+            checkpoint = agent_ledger.checkpoint_of(task)
             if (not task or task_id != current or task.get('session_id') != session_id
-                    or task.get('status') != agent_ledger.TASK_SUCCEEDED
-                    or agent_ledger.checkpoint_of(task).get('send_requested') is not True):
+                    or task.get('status') != agent_ledger.TASK_SUCCEEDED or checkpoint.get('autonomous')
+                    or (checkpoint.get('requested_by') and checkpoint['requested_by'] != outcome.requester_user)
+                    or checkpoint.get('delivery_policy') == 'withhold'
+                    or not (checkpoint.get('send_requested') is True
+                            or (_can_identify_finals(checkpoint) and outcome.agent_quality.get('final_files')))):
                 outcome.notes.append('验收阶段未获本任务的附件交付授权，不发送。')
                 return
         rows = list(await self.db.call('list_agent_artifacts', task_id=task_id, session_id=session_id,
@@ -192,9 +252,13 @@ async def _run_send_artifact(
     row_tid = str(picked.get('task_id') or '')
     row_name = str(picked.get("name") or "")
     if reviewing:
-        checkpoint = agent_ledger.checkpoint_of(task)
-        if (checkpoint.get('send_files') and row_name not in checkpoint['send_files']) or (
-                checkpoint.get('outputs') and not agent_files.requested(row_name, checkpoint['outputs'])):
+        if checkpoint.get('delivery_policy') and [picked['artifact_id'], picked.get('sha256')] not in outcome.agent_read_proof:
+            outcome.notes.append('该版本不在本次验收记录中，未发送。')
+            return
+        outputs = _delivery_list(checkpoint, outcome.agent_quality)
+        as_file = checkpoint.get('as_file') is True
+        if (checkpoint.get('send_files') and not agent_files.requested(row_name, checkpoint['send_files'])) or (
+                outputs and not agent_files.requested(row_name, outputs)):
             outcome.notes.append('不在原始交付清单内。')
             return
         requested = str(checkpoint.get("requested_format") or "")
@@ -206,20 +270,34 @@ async def _run_send_artifact(
         if not source or source.get("session_id") != session_id or source.get("status") != agent_ledger.TASK_SUCCEEDED:
             outcome.notes.append("未找到当前会话中已成功完成的原任务，不重发。")
             return
+        original = agent_ledger.checkpoint_of(source)
+        if original.get('plan', {}).get('intermediate'):
+            outcome.notes.append('接力资料不是可重发的正式成品。')
+            return
+        if original.get('requested_by') and original['requested_by'] != outcome.requester_user:
+            outcome.notes.append('仅原委托人可以要求重新发送。')
+            return
         report = await self.db.call('kv_get', f'agent-terminal-report:{row_tid}')
+        finals = original.get('outputs') or (report or {}).get('final_files') or []
+        if (finals and not agent_files.requested(row_name, finals)) or (original.get('delivery_policy') and (
+                not finals or [picked['artifact_id'], picked.get('sha256')] not in (report or {}).get('read_proof', []))):
+            outcome.notes.append('不在已验收的正式成品清单内。')
+            return
         if (not report or report.get('review_status') not in ('reviewed', 'accepted')
                 or (report.get('quality') or {}).get('decision') != 'accept'):
             outcome.notes.append('这版成果尚未通过验收，不发送。')
             return
         grant = supervision.delivery(await supervision.ask(self, session_id, 'delivery', {
             'mode': 'history', 'request': origin_request(session_id), 'candidate': row_name,
-            'goal': source.get('goal'), 'constraints': [],
-        }))
+            'goal': source.get('goal'),
+            'recent': await supervision.chat_context(self, session_id, outcome.requester_user, state=state),
+        }), history=True)
         if (not grant or not grant['send_requested'] or not origin_request(session_id)
                 or (grant['send_files'] and row_name not in grant['send_files'])
                 or (grant['outputs'] and not agent_files.requested(row_name, grant['outputs']))):
             outcome.notes.append('未能确认本次附件授权。')
             return
+        as_file = grant['as_file']
         requested = ''
     required = agent_files.delivery_suffix(requested)
     if required and Path(row_name).suffix.lower() != required:
@@ -229,7 +307,11 @@ async def _run_send_artifact(
     if path is None:
         outcome.notes.append(f"发产物没成：文件缺失、路径或内容与登记不符（{row_name}）。")
         return
-    sender = getattr(self.messenger, "send_file", None)
+    method = 'send_file' if as_file else agent_files.delivery_method(row_name)
+    sender = getattr(self.messenger, method, None)
+    if not callable(sender) and method != 'send_file':
+        method = 'send_file'
+        sender = getattr(self.messenger, method, None)
     if not callable(sender):
         outcome.notes.append("发产物没成：当前通道不支持发文件。")
         return
@@ -245,6 +327,9 @@ async def _run_send_artifact(
         outcome.notes.append('验收阶段不跨会话发送，也不重复交付已发送的附件。')
         return
     if reviewing:
+        if await self.db.call('kv_get', agent_ledger.delivery_hold_key(task)):
+            outcome.agent_quality['attachment_status'] = 'withheld'
+            return
         # Keep this guard even on timeout or a failed receipt write. Only a new
         # explicit user request can send this historical artifact again.
         claim = await self.db.call('kv_put_if_absent', f"agent-artifact-delivery:{picked['artifact_id']}",
@@ -256,22 +341,21 @@ async def _run_send_artifact(
         outcome.notes.append('本轮已尝试过该附件或授权已结束，不重复发送。')
         return
     try:
-        receipt = as_receipt(
-            await sender(
-                dest,
-                str(path),
-                name=row_name or path.name,
-                mime=str(picked.get("mime") or ""),
-            ),
-            target=dest,
-            attachments=1,
-        )
+        if reviewing:
+            outcome.agent_quality['attachment_status'] = 'unconfirmed'
+        if method == 'send_file':
+            result = await sender(dest, str(path), name=row_name or path.name, mime=str(picked.get('mime') or ''))
+        else:
+            result = await sender(dest, [str(path)])
+        receipt = as_receipt(result, target=dest, attachments=1)
     except Exception as exc:
         self._log("warning", f"审阅发产物失败：{exc}")
         outcome.notes.append(f"发产物失败（{row_name}）：{exc}")
         return
     status = str(getattr(receipt, "status", "") or "")
-    if status in (SEND_ACCEPTED, SEND_DELIVERED):
+    if reviewing and status == 'failed' and result is not None:
+        outcome.agent_quality['attachment_status'] = 'not_sent'
+    if status in (SEND_ACCEPTED, SEND_DELIVERED) and receipt.target == dest:
         outcome.agent_attachment_accepted = True
         try:
             marked = await self.db.call('mark_agent_artifact_sent', artifact_id=picked['artifact_id'], now=self._now())
@@ -490,6 +574,7 @@ async def _agent_tell_result(
         if not task or not agent_ledger.is_terminal(task):
             return
     has_task = task is not None
+    cp = agent_ledger.checkpoint_of(task) if has_task else {}
     followups_left = max(0, int(max_rounds) - int(chain_round)) if has_task else 0
     task_id = str((task or {}).get("task_id") or "").strip() if has_task else ""
     if task_id and task is not None and agent_ledger.is_terminal(task):
@@ -517,22 +602,29 @@ async def _agent_tell_result(
                 'extension_declined': '续时未获批准，这次任务已停止。',
             }.get(error, '这次任务已停止，不会继续执行。')
         if error in ('owner_approval_expired', agent_ledger.REASON_WAIT_EXPIRED):
-            cp = agent_ledger.checkpoint_of(task)
             if cp.get('wait_kind') == 'execution_extension':
                 message = '续时审批超时了，这次任务没有继续执行。'
             elif error == 'owner_approval_expired' or cp.get('wait_kind') == 'owner' or cp.get('owner_question_id'):
                 message = '审批超时了，这次任务没有执行。'
         elif task.get('status') == agent_ledger.TASK_FAILED and error != 'artifact_validation_failed' and agent_ledger.executor_id_of(task) in LOCAL_EXECUTORS:
             message = {
+                'dsh_quota_exhausted': 'DSH 当前模型的账户余额不足或额度已用尽，任务未完成。',
                 'dsh_missing_credential': '这次任务没有完成。DSH 没有取得模型凭据，请检查宿主启动环境。',
                 'local_executor_timeout': '本地执行器超时了，这次任务没有完成，未自动重跑。',
                 'local_executor_launch_failed': '本地执行器启动失败，请检查运行账号与命令路径。',
                 'executor_unavailable': '指定的本地执行器不可用，这次任务没有执行。',
             }.get(error, '本地执行器没有完成这次任务，请查看任务详情。')
+        if error == 'input_unavailable':
+            message = '任务附件无法读取或已变化，未继续。请对方重新发送资料。'
+        if error == 'dialogue_unavailable':
+            message = '原执行会话不可用，已停止，没有新开会话重做。'
         if not ok and error != 'artifact_validation_failed' and not message:
             message = '任务执行失败，未验收。'
         if message:
-            spoken = await supervision.notice(self, outcome.session_id, fact=message, goal=task.get('goal'))
+            spoken = '' if cp.get('plan') else await supervision.notice(
+                self, outcome.session_id, fact=message, goal=task.get('goal'),
+                recent=await supervision.chat_context(self, outcome.session_id, cp.get('requested_by'),
+                                                      state=state, participants=True, limit=10))
             if spoken:
                 outcome.add_speech(spoken)
             await self._finish_agent_review(outcome, task, ok=False, notice=True)
@@ -555,19 +647,38 @@ async def _agent_tell_result(
             return
         outcome.agent_quality = {}
         if ok or task.get('error') == 'artifact_validation_failed':
+            ex = self.agent_executors.active(task_id) if ok else None
             persona = await self._persona_text(outcome.session_id)
             outcome.agent_review_persona = experience_miner.digest(persona) if persona else ''
             outcome.agent_review_scope = self.scope_id(outcome.session_id)
             from .. import agent_learning
             methods = await agent_learning.resolve(self, task)
-            review_data = {'package': tool_result, 'remaining': followups_left}
+            review_data = {'package': tool_result, 'remaining': followups_left,
+                           'recent': await supervision.chat_context(
+                               self, outcome.session_id, cp.get('requested_by'), state=state, participants=True)}
             if methods:
                 review_data['methods'] = [agent_learning.view(item) for item in methods]
             answer = await supervision.ask(self, outcome.session_id, 'review', review_data, persona=persona)
             outcome.agent_quality = supervision.review(answer, material=tool_result)
+            if outcome.agent_quality.get('decision') == 'accept' and _can_identify_finals(cp):
+                finals = supervision.delivery({'files': answer.get('final_files', [])})
+                if finals and all(not name.startswith('.') for name in finals['outputs']):
+                    outcome.agent_quality['final_files'] = finals['outputs']
             if outcome.agent_quality and methods:
                 outcome.agent_quality['effects'] = agent_learning.feedback(
                     answer, methods, outcome.agent_read_proof, material=tool_result)
+            if ex:
+                from .. import agent_turn
+                changes = await agent_turn.settle(self, ex, lambda: ex.stop_delivery)
+                if ex.stop_delivery:
+                    outcome.agent_quality = dict(decision='reject', issues=['交付前已取消'], message='')
+                    await self._finish_agent_review(outcome, task, ok=False)
+                    return
+                if changes:
+                    # The review just received refers to an obsolete version, never send it.
+                    outcome.agent_review_changes = changes
+                    outcome.agent_quality = dict(decision='rework', issues=['审阅中收到新的补充要求'],
+                        fix='按最新补充要求修订，核对并提交完整结果。', message='')
         if not outcome.agent_quality or (not ok and outcome.agent_quality['decision'] == 'accept'):
             outcome.agent_quality = {}
             await self._finish_agent_review(outcome, task, ok=ok)
@@ -577,7 +688,8 @@ async def _agent_tell_result(
         # Dispatch failures need no world/action planning. A failed corrective
         # dispatch is already handled by the enclosing review, exactly once.
         if not outcome.agent_review_active:
-            spoken = await supervision.notice(self, outcome.session_id, accepted=ok, fact=text)
+            spoken = await supervision.notice(self, outcome.session_id, accepted=ok, fact=text,
+                recent=await supervision.chat_context(self, outcome.session_id, outcome.requester_user, state=state))
             if spoken:
                 outcome.add_speech(spoken)
         return
@@ -590,7 +702,6 @@ async def _agent_tell_result(
         getattr(outcome, "agent_followups_left", 0),
     )
     if has_task:
-        cp = agent_ledger.checkpoint_of(task)
         root_id = str(cp.get("chain_root_id") or task_id)
         outcome.agent_review_active = True
         outcome.agent_chain_root_id = root_id
@@ -610,10 +721,11 @@ async def _agent_tell_result(
                 if followups_left:
                     original = cp.get('commission') or task.get('goal')
                     correction = quality['fix'] or '；'.join(quality['issues'])[:1800]
+                    revision = f'本轮在已有成果上修正并复验：{correction}'
                     await self._run_agent_task(state, outcome, PlannedAction(
                         type=agent_ledger.AGENT_TASK_ACTION_ID,
                         params={'parent_task_id': task_id,
-                                'goal': f"原委托：{original}。本轮按已确认的补充资料完整重做并校验：{correction}",
+                                'goal': revision if cp.get('worker_session') else f'原委托：{original}。{revision}',
                                 'deliver': getattr(agent_ledger.brief_from_row(task), 'deliver', 'report')},
                     ), depth=depth + 1, autonomous=True)
                 if outcome.agent_report_delegated:
@@ -621,25 +733,11 @@ async def _agent_tell_result(
                     return
                 quality['decision'] = 'reject'
                 quality['message'] = await supervision.notice(self, outcome.session_id,
-                    fact='没有通过验收，未能继续返工', issues=quality['issues'])
-            if quality['decision'] == 'accept' and cp.get('send_requested'):
-                rows = await self.db.call('list_agent_artifacts', task_id=task_id,
-                                          session_id=outcome.session_id, limit=50)
-                selected = await asyncio.to_thread(agent_files.select_outputs, rows or [], cp.get('outputs') or [])
-                if cp.get('send_files'):
-                    selected = [r for r in selected if r['name'] in cp['send_files']]
-                for item in selected:
-                    outcome.agent_attachment_accepted = False
-                    await self._run_send_artifact(state, outcome, PlannedAction(
-                        type=agent_ledger.SEND_ARTIFACT_ACTION_ID, params={'artifact_id': item['artifact_id']},
-                    ))
-                    if not outcome.agent_attachment_accepted:
-                        break
-                if selected and outcome.agent_attachment_accepted:
-                    quality['message'] = await supervision.notice(self, outcome.session_id,
-                        fact='附件提交已受理', files=[r['name'] for r in selected],
-                        review=quality['message']) or quality['message']
-            if not quality['message']:
+                    fact=('审阅时有补充，旧稿未发出，没能继续修订' if outcome.agent_review_changes else
+                          '没有通过验收，未能继续返工'), issues=quality['issues'])
+            if quality['decision'] == 'accept' and (cp.get('send_requested') or quality.get('final_files')):
+                await _deliver_finals(self, state, outcome, task_id, cp)
+            if cp.get('plan') or not quality['message']:
                 await self._finish_agent_review(outcome, task, ok=ok)
                 return
         await self._llm_followup(
@@ -677,17 +775,28 @@ async def _agent_tell_result(
 
 async def _finish_agent_review(self: ActionAgentSubsystem, outcome: TickOutcome, task: Mapping[str, Any], *, ok: bool, notice: bool = False) -> None:
     # Never let generated speech contradict a known validation failure or a missing receipt.
-    needs_file = agent_ledger.checkpoint_of(task).get('send_requested') is True
+    cp = agent_ledger.checkpoint_of(task)
+    needs_file = cp.get('send_requested') is True or bool(outcome.agent_quality.get('final_files'))
+    attachment = outcome.agent_quality.get('attachment_status', 'not_sent' if needs_file else 'not_requested')
+    if cp.get('delivery_policy') == 'withhold' and cp.get('outputs'):
+        attachment = 'withheld'
     decision = outcome.agent_quality.get('decision')
     invalid = task.get('error') == 'artifact_validation_failed'
     withheld = decision in ('reject', 'clarify')
     if outcome.agent_report_delegated:
         phase = 'delegated'
+    elif cp.get('plan'):
+        phase = 'grouped'
     elif not withheld and (invalid or (ok and needs_file and not outcome.agent_attachment_accepted)):
         outcome.messages.clear()
         outcome.routed.clear()
         outcome.pending_speech_bindings.clear()
-        spoken = await supervision.notice(self, outcome.session_id, fact='附件未确认送达，不要重复投递') if decision == 'accept' else ''
+        facts = {'withheld': '成品已验收，按后续要求不发送附件',
+                 'partial': '有些附件没能确认发出，只简短提醒哪些还缺，别重复发送',
+                 'not_sent': '成品验收通过，但附件没有发出', 'unconfirmed': '附件投递结果未知，不要重复投递'}
+        spoken = await supervision.notice(self, outcome.session_id, fact=facts.get(attachment),
+            submitted=outcome.agent_quality.get('accepted_files', []),
+            expected=cp.get('send_files') or _delivery_list(cp, outcome.agent_quality)) if decision == 'accept' else ''
         phase = 'pending_delivery' if spoken else 'blocked'
         if spoken:
             outcome.add_speech(spoken)
@@ -711,10 +820,17 @@ async def _finish_agent_review(self: ActionAgentSubsystem, outcome: TickOutcome,
         'read_proof': getattr(outcome, 'agent_read_proof', []),
         'quality': {k: outcome.agent_quality[k] for k in ('decision', 'issues', 'fix', 'evidence', 'observation')
                     if k in outcome.agent_quality},
-        'attachment_status': ('accepted' if outcome.agent_attachment_accepted else
-                              'not_sent' if needs_file and (notice or withheld) else 'unconfirmed' if needs_file else 'not_requested'),
+        'attachment_status': attachment,
+        'accepted_files': outcome.agent_quality.get('accepted_files', []),
+        'final_files': outcome.agent_quality.get('final_files', []),
     }
+    if phase == 'grouped':
+        report['summary'] = outcome.agent_quality.get('message') or report['quality'].get('evidence', '')
+        report['silent'] = True
     await self.db.call('kv_set', f'agent-terminal-report:{outcome.agent_report_id}', report)
+    if phase == 'grouped':
+        from .. import agent_plan
+        await agent_plan.summarize(self, task, outcome)
     if report['effects']:
         try:
             from .. import agent_learning

@@ -1489,9 +1489,11 @@ class OutboundContextSubsystem(EngineComponent):
                 if str(item.get("image_kind") or "") == "meme":
                     # 收藏里的表情包不占多模态输入：她只需要知道"我发过哪个"（文字已留档）
                     continue
-                for position, (ref, media_id) in enumerate(
-                    _row_image_refs(item), start=1
-                ):
+                # 最后会整体倒序；这里也要倒取同条消息内的图，保留原始位置。
+                # 否则首轮的图 1 到下一轮会变成最后一张，和附件候选错位。
+                pairs = _row_image_refs(item)
+                for position in range(len(pairs), 0, -1):
+                    ref, media_id = pairs[position - 1]
                     key = ref or media_id
                     if not key or key in seen:
                         continue
@@ -3373,6 +3375,8 @@ class OutboundContextSubsystem(EngineComponent):
 
         async def sweep() -> None:
             try:
+                from .. import agent_queue
+                await agent_queue.pump(self)
                 await self.retry_agent_report(now)
             except Exception as exc:
                 self._log('warning', f'Agent 汇报重试巡检失败：{exc}')

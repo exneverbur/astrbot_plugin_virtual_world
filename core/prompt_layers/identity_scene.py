@@ -673,11 +673,11 @@ class IdentitySceneLayer(PromptLayerComponent):
             caps = str(cap_fn() or "").strip()
         cap_note = f"【当前实际可用能力：{caps}】" if caps else ""
         return (
-            f"- {AGENT_TASK_ACTION_ID}：你可以委托后台查资料、编程或制作文件。是否接下由你决定。"
-            "用 params.goal 简明写清目标、必要资料、交付物和限制，不转交私人背景。系统补齐工具与工作区规则，结果交给你审阅。基于旧成果另开任务再带 params.parent_task_id。"
+            f"- {AGENT_TASK_ACTION_ID}：你可以委托后台查资料、编程或制作文件。是否接下由你决定。对方聊打算、偏好或征求意见不等于委托，先交流，别擅自开工或替人决定交付物。只是讨论就先交流。已明确要做、但要求先看方案或等确认时，用 agent_task 提交待确认方案，设 params.confirm=true；不先开工，不另用 say 重复询问。承接确认或补图时保留约定的执行器、先后顺序和全部成品。"
+            "用 params.goal 简明写清目标、必要资料、交付物和限制，不转交私人背景。可把当前窗口的图片、文档、音视频原件交给执行器，也可按明确要求去群文件查找。需要使用原件时设 params.needs_inputs=true，在目标中说清各项所需资料，不复述全文、不编造路径；指代不清先问。系统补齐工具与工作区规则，结果交给你审阅。仅基于已成功的旧成果另开任务才带 params.parent_task_id。用户明确要重试失败委托时，结合上文写清原目标和本次变更；指代不明先问。允许发送时，新制正式成品验收后默认发回原会话，尊重不发或部分发送等限制，不另行发附件。"
             "继续列表中可恢复（resume_ready）的原任务，只带 params.resume_task_id；主人审批不能代填。"
             "本轮用符合人设的 say 确认接下，不要声称已经做完；执行和结果回报由后台另行处理。"
-            "一次只开一件，做完再开下一件。"
+            "一次委托只发一个 agent_task。若包含多个独立目标、指定不同执行器或需要先后接力，设 params.split=true，在 goal 中简述分工和顺序；可并行或排队，尚未执行时不要说已开工。"
             f"{cap_note}"
             # 2026-10-29 实机：用户让她"私聊 Yuki 说一声"，她开了 agent_task，
             # 跑了 40 秒才发现 Agent 只能把文件/答案发回当前会话。能力边界写在
@@ -707,7 +707,7 @@ class IdentitySceneLayer(PromptLayerComponent):
 
     def _send_artifact_line(self) -> str:
         return (
-            f"- {SEND_ARTIFACT_ACTION_ID}：仅在用户明确要附件时，把已经保存的文件发回当前会话。"
+            f"- {SEND_ARTIFACT_ACTION_ID}：仅在用户明确要求重发时，把已验收的历史成品发回当前会话。"
             "优先用真实 artifact_id，或用原文件名 params.name，不填 send_to，不能跨会话。"
             "已有成品不重做，单独要求发送时不要另派任务。只有真实发送回执才算发出。"
             f'（{{"type":"{SEND_ARTIFACT_ACTION_ID}","params":{{"name":"原文件名.md"}}}}）'

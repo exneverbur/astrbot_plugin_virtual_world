@@ -9,7 +9,6 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from .. import agent_tasks as agent_ledger, agent_supervision as supervision
 from ..db import silent_decision_reclaimable
 from ._base import (
     MERGE_MAX_RESTARTS,
@@ -50,33 +49,18 @@ async def preflight(self: ReplySubsystem, ctx: MessageContext) -> ReplyOutcome |
     if not self._passes_safety(ctx.text):
         return ReplyOutcome(ok=False, error="命中内容安全屏蔽词")
 
-    # Only the initiator or account owner may steer this exact live task.
-    tid = self.agent_task_id(ctx.session_id)
-    if tid and ctx.user_id:
-        task = await self.db.call('get_agent_task', tid)
-        cp = agent_ledger.checkpoint_of(task)
-        owner = self.is_owner(ctx.user_id)
-        if (task and task.get('session_id') == ctx.session_id and
-                (owner or (ctx.user_id == cp.get('requested_by') and
-                           self.agent_executors.permits('member', ctx.user_id, ctx.session_id)))):
-            intent = await supervision.ask(self, ctx.session_id, 'control', {
-                'goal': task.get('goal'), 'utterance': ctx.text})
-            choice = intent.get('intent')
-            amendment = supervision.short(intent.get('amend'), 200)
-            if choice == 'clarify':
-                question = supervision.short(intent.get('question'), 280)
-                return ReplyOutcome(ok=True, messages=[question] if question else [])
-            if (choice == 'cancel' or (choice == 'amend' and amendment and amendment in ctx.text)):
-                if (self.agent_task_id(ctx.session_id) != tid or not self.is_enabled(ctx.session_id)
-                        or not (self.is_owner(ctx.user_id) or (ctx.user_id == cp.get('requested_by')
-                                and self.agent_executors.permits('member', ctx.user_id, ctx.session_id)))):
-                    return ReplyOutcome(ok=True, messages=[])
-                applied = self.request_agent_task_control(ctx.session_id, cancel=choice == 'cancel',
-                                                          amend=amendment if choice == 'amend' else '')
-                line = await supervision.notice(self, ctx.session_id, operation=choice,
-                    accepted=applied['ok'], status=applied.get('status'), reason=applied.get('reason'),
-                    fact='这里只确认是否接收控制请求，不代表任务已停止或完成')
-                return ReplyOutcome(ok=True, messages=[line] if line else [])
+    if ctx.user_id and self.agent_action_enabled():
+        from .. import agent_queue
+        reply = await agent_queue.control(self, ctx.session_id, ctx.user_id, ctx.text)
+        self._mark_timeline(ctx, 'task_control')
+        if reply:
+            return ReplyOutcome(ok=True, messages=[reply], task_control_reply=True)
+        if reply is not None:
+            # A committed operation must not be replayed via the ordinary action planner.
+            return ReplyOutcome(ok=False, error="任务操作已处理，但未取得人格回复")
+
+        from .. import agent_turn
+        agent_turn.release()  # Unrelated chat need not delay a finished task.
 
     # 压测护栏：本小时被动回复额度用完了就接管但静默（不落回主人格）
     async with self.session_state(ctx.session_id) as state:

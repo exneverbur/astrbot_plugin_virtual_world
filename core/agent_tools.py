@@ -344,12 +344,13 @@ INTERNAL_TOOL_SPECS: dict[str, dict[str, Any]] = {
         },
     },
     ARTIFACT_WRITE_TOOL: {
-        "description": "写入并登记文本成品，或者登记任务目录根部已经生成的成品（例如 Word/PDF）。不要登记中间文件。",
+        "description": "写入文本、将正文排版成真实 PDF，或登记任务目录已有成品。不要登记中间文件。",
         "parameters": {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "纯文件名，不含目录或斜杠"},
-                "content": {"type": "string", "description": "写文本时必填：完整正文"},
+                "content": {"type": "string", "description": "写入文本或排版 PDF 时传完整正文"},
+                "render_pdf": {"type": "boolean", "description": "生成 PDF 时传 true，name 以 .pdf 结尾，content 用标题、段落和列表，不用表格、图片或 HTML。与 register_existing 互斥。"},
                 "register_existing": {"type": "boolean", "description": "登记已有成品时设为 true，不传 content"},
             },
             "required": ["name"],

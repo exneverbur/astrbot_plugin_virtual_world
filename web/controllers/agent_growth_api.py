@@ -15,22 +15,40 @@ import os
 import re
 import time
 
-from ...core.agent_local_cli import LOCAL_EXECUTORS, probe_local_connection, dispatch_policy
+from ...core.agent_local_cli import (
+    LOCAL_EXECUTORS, checked_options, dispatch_policy, local_workspace, probe_local_connection, probe_local_version,
+)
+from ...core.agent_cli_discovery import discover, path_hint
+from ...core.agent_cli_models import model_catalog
 from ...core.agent_tasks import TASK_STATUS_LABELS, task_view
 
 from .base import BaseController, _main_override
 
 
 class AgentGrowthController(BaseController):
-    def _executor_view(self):
+    async def _executor_view(self):
         registry = self.engine.agent_executors
+        try:
+            workspace = str(local_workspace(self.engine._data_dir()))
+        except (ValueError, RuntimeError, OSError):
+            workspace = ''
+        details = {}
+        for kind in LOCAL_EXECUTORS:
+            executor = registry.resolve(kind)
+            manual = registry.models[kind].get('cli_path', '')
+            path, command, env = await asyncio.to_thread(discover, kind, manual)
+            if executor is not None and executor is registry.resolve(kind):
+                executor.refresh_launcher(command, env)
+            details[kind] = {'path': path, 'hint': path_hint(kind),
+                             'catalog': await asyncio.to_thread(model_catalog, kind)}
         return {"ok": True, "default": registry.default_id, "record_text": registry.record_text,
                 "items": registry.describe(), "policy": registry.policy, "legacy": registry.legacy,
+                "local": details, "workspace": workspace,
                 "models": registry.models, "routing_prompt": registry.routing_prompt}
 
     async def api_agent_executors(self):
         guard = self._guard()
-        return guard if guard is not None else json_response(self._executor_view())
+        return guard if guard is not None else json_response(await self._executor_view())
 
     async def api_agent_executors_test(self):
         body = await request.json(default={})
@@ -46,10 +64,27 @@ class AgentGrowthController(BaseController):
         self._agent_probe_running = True
         try:
             registry = self.engine.agent_executors
-            if registry is None:
-                result = await probe_local_connection(kind)
+            if payload.get('action') == 'discover':
+                path, _, _ = await asyncio.to_thread(discover, kind)
+                version = await asyncio.to_thread(probe_local_version, kind, path) if path else {
+                    'ok': False, 'reason': '未检测到 CLI。' + path_hint(kind)}
+                return json_response({**version, 'path': path, 'catalog': await asyncio.to_thread(model_catalog, kind)})
+            kwargs = {}
+            if kind == 'codex':
+                try:
+                    kwargs['workspace'] = local_workspace(self.engine._data_dir())
+                except (ValueError, RuntimeError, OSError, AttributeError):
+                    pass
+            if 'options' in payload:
+                try:
+                    options = await asyncio.to_thread(checked_options, kind, payload['options'])
+                except ValueError as exc:
+                    return json_response({'ok': False, 'reason': str(exc)})
+                result = await probe_local_connection(kind, options=options, **kwargs)
+            elif registry is None:
+                result = await probe_local_connection(kind, **kwargs)
             else:
-                result = await probe_local_connection(kind, registry=registry)
+                result = await probe_local_connection(kind, registry=registry, **kwargs)
             return json_response(result)
         finally:
             self._agent_probe_running = False
@@ -67,8 +102,21 @@ class AgentGrowthController(BaseController):
             return json_response({"ok": False, "reason": "执行器设置无效"})
         if enabled and not self.engine.owner_user_id():
             return json_response({"ok": False, "reason": "请先在 Agent 设置中配置主人账号。"})
+        raw_models = payload.get('models', self.engine.agent_executors.models)
+        if not isinstance(raw_models, dict):
+            return json_response({'ok': False, 'reason': '模型设置无效。'})
+        models = {}
+        for kind in LOCAL_EXECUTORS:
+            previous = self.engine.agent_executors.models[kind]
+            row = raw_models.get(kind, previous)
+            if isinstance(row, dict):
+                row = {'cli_path': previous.get('cli_path', ''), **row}
+            try:
+                models[kind] = await asyncio.to_thread(checked_options, kind, row)
+            except ValueError as exc:
+                return json_response({'ok': False, 'reason': f'{kind}：{exc}'})
         settings = dict(enabled=enabled, default=default, record_text=True,
-                        models=payload.get("models", {}), routing_prompt=payload.get("routing_prompt", ""))
+                        models=models, routing_prompt=payload.get('routing_prompt', ''))
         if 'policy' in payload:
             try:
                 raw = payload['policy']
@@ -90,7 +138,7 @@ class AgentGrowthController(BaseController):
         elif not self.engine.agent_executors.legacy:
             return json_response({'ok': False, 'reason': '请刷新页面后保存，不能覆盖现有使用范围'})
         await self.engine.configure_agent_executors(settings)
-        return json_response(self._executor_view())
+        return json_response(await self._executor_view())
 
     async def api_agent_task_detail(self):
         guard = self._guard()
@@ -103,11 +151,17 @@ class AgentGrowthController(BaseController):
         visible_sessions = self._memory_sessions(query.get("scope"))
         if not session or session not in visible_sessions or not re.fullmatch(r"[\w-]{1,128}", task_id):
             return json_response({"ok": False, "reason": "任务不在当前会话范围内。"})
-        view = await registry.get_status(session, task_id)
+        before = min(2**63 - 1, _positive_int(query.get("before"), 0))
+        view = await registry.get_status(session, task_id, detail=not before)
         if not view:
             return json_response({"ok": False, "reason": "任务不存在或不属于该会话。"})
-        before = min(2**63 - 1, _positive_int(query.get("before"), 0))
+        from ...core import agent_tasks, agent_inputs
+        cp = agent_tasks.checkpoint_of(await self.db.call('get_agent_task',task_id))
+        if query.get('file'):
+            from .agent_attachments import response
+            return await response(self, session, task_id, query, cp)
         rows = await self.db.call("list_agent_task_text", session, task_id, before=before, now=time.time())
+        agent_inputs.annotate(rows,cp)
         history = [] if before else await self.db.call("agent_task_events", session, task_id)
         for event in history:
             if event.get("kind") == "task":
@@ -128,7 +182,7 @@ class AgentGrowthController(BaseController):
                 extra['recent'] = [{k: entry[k] for k in ('id', 'chain_root', 'session', 'initiator', 'started_at',
                                     'goal', 'status', 'executor_id', 'status_label', 'autonomous')}
                                    for entry in map(task_view, recent)]
-        return json_response({**extra, "ok": True, "task": view, "history": history, "text": rows[:20],
+        return json_response({**extra, "ok": True, "server_time": time.time(), "task": view, "history": history, "text": rows[:20],
                               "record_text": registry.record_text, "next": rows[19]["seq"] if len(rows) > 20 else 0})
 
     async def api_agent_task_text_purge(self):
@@ -169,10 +223,11 @@ class AgentGrowthController(BaseController):
         task = await self.db.call("get_agent_task", task_id)
         if not task or task.get("status") not in {"queued", "running"}:
             return json_response({"ok": False, "reason": "该任务已不在执行"})
-        session = str(task.get("session_id") or "")
-        if not session or self.engine.agent_task_id(session) != task_id:
-            return json_response({"ok": False, "reason": "该任务已不在执行"})
-        return json_response(self.engine.request_agent_task_control(session, cancel=True))
+        session = task['session_id']
+        if session != payload.get('session') or session not in self._memory_sessions(payload.get('scope')):
+            return json_response({'ok': False, 'reason': '任务不在当前会话范围内。'})
+        from ...core import agent_queue
+        return json_response(await agent_queue.manage(self.engine, task, 'cancel'))
 
     async def api_agent_runs(self):
         """她调用过哪些工具（Agent 页的只读账）：一行一次 ``tool_receipt``。

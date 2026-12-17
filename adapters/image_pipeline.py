@@ -49,6 +49,22 @@ import asyncio
 from .component_base import PluginComponent
 
 
+def _number_snapshots(
+    refs: list[str], delivered: dict[str, str], sources: list[str], *, claimed: bool,
+) -> tuple[list[str], dict[str, str]]:
+    """临时地址和留档地址若快照一致则共用编号，当轮按上传顺序编号。"""
+    urls = [url for url in refs if url in delivered]
+    if claimed:
+        # 表情包曝光按出现位置认领，不能在认领后重排编号。
+        return [delivered[url] for url in urls], {url: f"图{i}" for i, url in enumerate(urls, 1)}
+    fresh = [delivered[url] for url in sources if url in delivered]
+    fresh_set = set(fresh)
+    ordered = dict.fromkeys(delivered[url] for url in urls if delivered[url] not in fresh_set)
+    ordered.update(dict.fromkeys(fresh))
+    labels = {ref: f"图{i}" for i, ref in enumerate(ordered, 1)}
+    return list(ordered), {url: labels[delivered[url]] for url in urls}
+
+
 class PluginImagePipeline(PluginComponent):
     async def _annotate_message(
         self,
@@ -610,22 +626,10 @@ class PluginImagePipeline(PluginComponent):
                 notes.append(f"这一轮没能把图发出去（{lost_detail}），先按文字聊")
             return [], {}, notes, []
         delivered = {raw: snapshot for raw, snapshot in zip(handed_raw, handed)}
-        final_refs: list[str] = []
-        final_raw: list[str] = []
-        for url in refs:
-            if url in delivered:
-                final_refs.append(delivered[url])
-                final_raw.append(url)
-            elif url in retry_set:
-                final_refs.append(url)
-                final_raw.append(url)
-        if not final_refs:
+        delivered.update((url, url) for url in retry_set)
+        refs, marks = _number_snapshots(refs, delivered, sources, claimed=bool(images))
+        if not refs:
             return [], {}, notes, []
-        refs = final_refs
-        # 编号跟着**真正交出去的那几张的原地址**走（聊天记录里的 captions 也按原地址键）
-        marks: dict[str, str] = {
-            url: f"图{index}" for index, url in enumerate(final_raw, start=1)
-        }
         snapshot_bytes = sum(
             max(0, len(item) - len("base64://")) * 3 // 4
             for item in refs
@@ -638,9 +642,10 @@ class PluginImagePipeline(PluginComponent):
             for item in window
             if str(item.get("who") or "") == "her"
         }
-        own_refs = [url for url in final_raw if url and url in hers]
-        if own_refs:
-            labels = "、".join(marks[url] for url in own_refs if url in marks)
+        incoming = {marks[url] for url in source_set if url in marks}
+        own_labels = dict.fromkeys(label for url, label in marks.items() if url in hers and label not in incoming)
+        if own_labels:
+            labels = "、".join(own_labels)
             if labels:
                 notes.append(f"［{labels} 是她自己发过的图，不是对方这次发的］")
         detail = f"把 {len(refs)} 张图交给多模态主模型"
@@ -649,7 +654,7 @@ class PluginImagePipeline(PluginComponent):
         if snapshot_bytes:
             detail += f"（已快照 {snapshot_bytes} 字节）"
         if marks:
-            detail += f"（聊天记录里的 {len(marks)} 张已编号）"
+            detail += f"（聊天记录里的 {len(refs)} 张已编号）"
         if coverage is not None:
             detail += "；" + budget_coverage_text(coverage)
         await self.engine.note_vision(
@@ -800,7 +805,8 @@ class PluginImagePipeline(PluginComponent):
         超过单图上限的图**进不了请求**，那就不能给它编号、更不能记展示（方案 §4）。
         """
 
-        wanted = {str(url).strip() for url in (urls or []) if str(url).strip()}
+        from ..core.media_store import source_key
+        wanted = {source_key(str(url).strip()): str(url).strip() for url in urls or [] if str(url).strip()}
         found: dict[str, dict[str, Any]] = {}
         if not wanted:
             return found
@@ -819,10 +825,9 @@ class PluginImagePipeline(PluginComponent):
             reverse=True,
         ):
             relevant = [
-                str(source).strip()
+                wanted[key]
                 for source in asset.get("sources", []) or []
-                if str(source).strip() in wanted
-                and str(source).strip() not in found
+                if (key := source_key(str(source).strip())) in wanted and wanted[key] not in found
             ]
             if not relevant or not self.engine.media_file_source(media_id):
                 continue
@@ -1116,7 +1121,7 @@ class PluginImagePipeline(PluginComponent):
         except Exception as exc:  # noqa: BLE001 - 数不出来按"她还没回过"算
             self.logger.debug(f"[virtual_world] 取她的回复轮次失败：{exc}")
             return []
-        return _reply_round_starts(list(rows or ()))
+        return _reply_round_starts([r for r in rows or () if (r.get('origin') or state.session_id) == session_id])
 
     async def _caption_old_images(
         self,

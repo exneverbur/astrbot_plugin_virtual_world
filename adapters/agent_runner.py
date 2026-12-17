@@ -9,6 +9,7 @@ from collections import defaultdict, deque
 from typing import TYPE_CHECKING, Any, Mapping
 
 from ..core import agent_tools as agent_policy
+from ..core.defaults import DEFAULT_AGENT_TOOL_TIMEOUT
 from ..core.ports import AgentRunResult, AgentStepRecord
 
 if TYPE_CHECKING:
@@ -105,8 +106,44 @@ _HOST_COMPUTER_TOOL_NAMES = (
 )
 
 
+_SEARCH_CONFIG = {
+    **{f"web_search_{name}": f"websearch_{name}_key" for name in
+       ("tavily", "bocha", "brave", "firecrawl", "exa", "anysearch")},
+    "web_search_baidu": "websearch_baidu_app_builder_key",
+    "tavily_extract_web_page": "websearch_tavily_key",
+    "firecrawl_extract_web_page": "websearch_firecrawl_key",
+    "exa_get_contents": "websearch_exa_key",
+}
+
+
+def _blocked_computer_tools(settings: Mapping[str, Any], run_context: Any) -> set[str]:
+    """按宿主对当前角色的实际许可缩减工具，不改变事件角色或宿主设置。"""
+    admin_only = settings.get("computer_use_require_admin", True) and (
+        getattr(run_context.context.event, "role", None) != "admin"
+    )
+    local_exec = {"astrbot_execute_shell", "astrbot_shell_session", "astrbot_execute_python"}
+    local_files = agent_policy.ARTIFACT_TOOL_NAMES | {"astrbot_file_read_tool", "astrbot_grep_tool"}
+    denied = set(_HOST_COMPUTER_TOOL_NAMES - local_exec - local_files) if admin_only else set()
+    if settings.get("computer_use_runtime") == "local":
+        try:
+            from astrbot.core.tools.computer_tools.util import get_local_permission_policy
+            policy = get_local_permission_policy(run_context)
+            if policy.filesystem_scope == "none":
+                denied.update(local_files)
+            if not policy.allow_execution:
+                denied.update(local_exec)
+        except (ImportError, AttributeError, TypeError, KeyError):
+            # 旧版没有本地策略接口，保留管理员门槛；最终权限仍由宿主检查。
+            if admin_only:
+                denied.update(local_exec | local_files)
+    elif admin_only:
+        denied.update(local_exec)
+    return denied
+
+
 def _collect_host_tools(
-    manager: Any, allowed: Mapping[str, str], skip: set[str], *, computer_enabled: bool
+    manager: Any, allowed: Mapping[str, str], skip: set[str], *, computer_enabled: bool,
+    settings: Mapping[str, Any] | None = None,
 ) -> list[Any]:
     """从 AstrBot FunctionToolManager 挑出当前允许且可用的宿主 / 插件 / MCP 工具。"""
 
@@ -129,6 +166,10 @@ def _collect_host_tools(
             tname in _HOST_COMPUTER_TOOL_NAMES
             or type(tool).__module__.startswith("astrbot.core.tools.computer_tools.")
         ):
+            continue
+        # 只过滤 AstrBot 内置搜索。第三方同名工具可能使用自己的配置。
+        if (type(tool).__module__ == "astrbot.core.tools.web_search_tools"
+                and tname in _SEARCH_CONFIG and not (settings or {}).get(_SEARCH_CONFIG[tname])):
             continue
         if not bool(getattr(tool, "active", True)):
             continue
@@ -231,11 +272,14 @@ class AstrBotAgentRunner:
         on_progress: Any = None,
         on_text: Any = None,
         cancel_requested: Any = None,
+        dialogue: dict[str, Any] | None = None,
+        input_images: tuple[str, ...] = (),
     ) -> AgentRunResult:
         context = getattr(self.plugin, "context", None)
         if context is None or not hasattr(context, "provider_manager"):
             return AgentRunResult(ok=False, used_official_runner=False, error="no_context")
-        event = self.plugin.nearby_event(session_id) or self.plugin.last_event_any()
+        target_event = self.plugin.nearby_event(session_id)  # 仅精确匹配，兜底事件不得启用宿主电脑。
+        event = target_event if target_event is not None else self.plugin.last_event_any()
         if event is None:
             return AgentRunResult(ok=False, used_official_runner=False, error="no_event")
         provider_id = await self._resolve_provider_id(context, session_id)
@@ -276,11 +320,18 @@ class AstrBotAgentRunner:
 
         # 缓存的 builtin 工具不代表当前会话启用了宿主电脑。读任务目标的设置，
         # 不借用兜底事件所在会话的设置；配置不可用时也不注入电脑工具。
+        run_context = AgentContextWrapper(
+            context=AstrAgentContext(context=context, event=event),
+            tool_call_timeout=max(5, int(call_timeout or DEFAULT_AGENT_TOOL_TIMEOUT)),
+        )
         computer_enabled = False
+        settings = {}
         with contextlib.suppress(Exception):
             target = session_id or event.unified_msg_origin
-            settings = context.get_config(umo=target).get("provider_settings", {})
-            computer_enabled = settings.get("computer_use_runtime") in ("local", "sandbox")
+            settings = context.get_config(umo=target).get("provider_settings") or {}
+            computer_enabled = (target_event is not None
+                                and settings.get("computer_use_runtime") in ("local", "sandbox"))
+        denied = _blocked_computer_tools(settings, run_context) if computer_enabled else set()
 
         # 2) 再接入 AstrBot 宿主 / 沙盒电脑 / MCP / 插件工具。
         manager = None
@@ -289,7 +340,7 @@ class AstrBotAgentRunner:
         except Exception:
             manager = None
         for host_tool in _collect_host_tools(
-            manager, allowed_tools, registered, computer_enabled=computer_enabled
+            manager, allowed_tools, registered | denied, computer_enabled=computer_enabled, settings=settings
         ):
             tool_set.add_tool(host_tool)
             registered.add(str(getattr(host_tool, "name", "") or ""))
@@ -297,7 +348,7 @@ class AstrBotAgentRunner:
         # 3) 只有开启宿主电脑时才保留历史兼容别名；关闭后产物走原生 vw_* 名称。
         if computer_enabled:
             for alias in fallback_host_aliases:
-                if alias in registered or alias not in allowed_tools or alias not in handlers_dict:
+                if alias in denied or alias in registered or alias not in allowed_tools or alias not in handlers_dict:
                     continue
                 spec = _ARTIFACT_TOOL_SCHEMAS.get(alias)
                 if spec:
@@ -317,15 +368,14 @@ class AstrBotAgentRunner:
             skills_root = getattr(self.plugin.engine, "_official_skills_root", None)
         final_sys = _append_native_skills_hint(system_prompt, tool_set, skills_root=skills_root)
 
+        if dialogue and dialogue.get('provider') != provider_id:
+            return AgentRunResult(error='dialogue_unavailable', final_text='原执行模型提供方已更改。')
         request = ProviderRequest(
+            contexts=(dialogue or {}).get('messages', []),
             prompt=prompt,
+            image_urls=list(input_images),
             func_tool=tool_set,
             system_prompt=final_sys,
-        )
-        agent_context = AstrAgentContext(context=context, event=event)
-        run_context = AgentContextWrapper(
-            context=agent_context,
-            tool_call_timeout=max(5, int(call_timeout or 60)),
         )
         with contextlib.suppress(Exception):
             from astrbot.core.tools.computer_tools.util import (
@@ -475,6 +525,19 @@ class AstrBotAgentRunner:
             )
         finally:
             self._active_runners.pop(str(task_id), None)
+            if dialogue is not None:
+                # 与宿主同样的历史序列化协议，包含 assistant.tool_calls、tool 与压缩检查点。
+                # 不保留旧系统提示或工具对象，下一轮按实时授权重新绑定。
+                dialogue.clear()
+                try:
+                    from astrbot.core.agent.message import dump_messages_with_checkpoints
+                    messages = dump_messages_with_checkpoints([
+                        m for m in run_context.messages if m.role != 'system' and not getattr(m, '_no_save', False)
+                    ])
+                    dialogue.update(provider=provider_id, messages=messages)
+                except (ImportError, ValueError, TypeError, AttributeError):
+                    # 无法还原原生消息时不回退到截断的工具摘要。
+                    pass
             clear_self = getattr(self.plugin, "reset_self_initiated", None)
             if token is not None and callable(clear_self):
                 try:

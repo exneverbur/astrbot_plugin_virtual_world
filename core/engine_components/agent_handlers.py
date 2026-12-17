@@ -745,7 +745,10 @@ async def _agent_write_artifact(
         data = params.get("text", params.get("data"))
     limit = int(self._agent_number("artifact_max_bytes", 5_000_000, int) or 0)
     limit = limit if limit > 0 else agent_files.DEFAULT_MAX_BYTES
-    if params.get("register_existing") is True:
+    render_pdf = tool == agent_policy.ARTIFACT_WRITE_TOOL and params.get("render_pdf") is True
+    if render_pdf and params.get("register_existing") is True:
+        result = {"ok": False, "detail": "排版与登记已有文件不能同时使用"}
+    elif params.get("register_existing") is True:
         result = (
             await asyncio.to_thread(agent_files.register_workspace_artifact, task_dir, name, max_bytes=limit)
             if task_dir is not None else {"ok": False, "detail": "任务工作目录不可用"}
@@ -753,7 +756,7 @@ async def _agent_write_artifact(
     else:
         result = await asyncio.to_thread(
             agent_files.write_artifact, self.agent_artifact_base(), task_id, name or "", data,
-            max_bytes=limit, task_dir=task_dir,
+            max_bytes=limit, task_dir=task_dir, render_pdf=render_pdf,
         )
     if not result.get("ok"):
         return self._agent_synthetic_envelope(

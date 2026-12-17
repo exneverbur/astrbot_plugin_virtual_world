@@ -86,6 +86,15 @@ async def apply_plan(
     return None
 
 
+def _immediate_reply(actions: list[PlannedAction], parsed: ParseResult, session: str) -> list[PlannedAction]:
+    """仅处理被动回话中的「出发 + 原窗答话」，不改日程、计划及跨窗发言。"""
+    if (len(actions) == 2 and actions[0].type == "walk_to" and actions[1].type == "say"
+            and not parsed.plan_mode and not parsed.cancel and not actions[1].interject
+            and not actions[1].duration and actions[1].send_to in ("", session)):
+        return [actions[1], actions[0]]
+    return actions
+
+
 async def _execute(
     self: ReplySubsystem, ctx: MessageContext, state: WorldState, plan: ReplyPlan,
     outcome: TickOutcome,
@@ -193,13 +202,16 @@ async def _execute(
         self._log("debug", f"话题层这一步没走成，按接话处理：{exc}")
     # 对方明确要求停下时，先把她的动作/安排停掉，再执行这一轮的动作
     await self.apply_cancel(state, parsed.cancel, ctx.text, outcome)
+    actions = _immediate_reply(actions, parsed, ctx.session_id)
     await self._execute_actions(
         state, node, outcome, actions, depth=0, autonomous=False
     )
     # M3：同轮续接**一轮最多一次**（方案 §7）——她刚 `find_meme` 找到候选、
     # 或者刚收下一张而且说要发，就把候选 / 新编号交回给她（第二次调用）。
     # 放在动作执行之后、发送之前：她这一轮说的话和续接说的话同一批发出去。
-    await self._maybe_continue_meme(state, node, outcome)
+    self._mark_timeline(ctx, 'actions_done')
+    if await self._maybe_continue_meme(state, node, outcome):
+        self._mark_timeline(ctx, 'meme_followup')
     return actions
 
 

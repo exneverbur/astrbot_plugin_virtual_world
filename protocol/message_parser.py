@@ -1283,16 +1283,19 @@ def _reply_round_starts(rows: list[dict[str, Any]]) -> list[float]:
     """她从最早到最近**回过的那几轮**的起点时间（秒）。
 
     "一轮" = 她连续发的几条气泡（相邻两条间隔 ≤ :data:`REPLY_ROUND_GAP_SECONDS`）；
-    隔了一会儿再发就算新的一轮。只数 ``is_self`` 的行——对方说话不算她回过。
+    对方插话或间隔较长后，她再说话才算新一轮。连续追问本身不增加轮数。
     """
 
     starts: list[float] = []
-    last = 0.0
+    last = None
     for item in sorted(rows or [], key=lambda row: float(row.get("at") or 0.0)):
+        if item.get('internal'):
+            continue
         if not item.get("is_self"):
+            last = None
             continue
         at = float(item.get("at") or 0.0)
-        if not starts or at - last > REPLY_ROUND_GAP_SECONDS:
+        if last is None or at - last > REPLY_ROUND_GAP_SECONDS:
             starts.append(at)
         last = at
     return starts
@@ -1534,7 +1537,7 @@ def _trim_inbox(root: Path, *, now: float = 0.0) -> None:
         return
 
 
-async def _image_sources(event: Any) -> list[str]:
+async def _image_sources(event: Any, *, positions: dict[int, int] | None = None) -> list[str]:
     """挑出这条消息里的图片，返回可以喂给多模态模型的地址。"""
 
     sources: list[str] = []
@@ -1542,8 +1545,12 @@ async def _image_sources(event: Any) -> list[str]:
         ref = await _resolve_image_ref(component)
         # 只交"真的能取到"的地址：拿不到时留给 _face_note / 注解去说清，
         # 不然识图模型会收到一个取不到的名字，回一句"未提供图片"（等于白花一次调用）
-        if ref and _is_usable_image_ref(ref) and ref not in sources:
-            sources.append(ref)
+        if ref and _is_usable_image_ref(ref):
+            if ref not in sources:
+                sources.append(ref)
+            # Bind before a resolver or the local inbox changes the source address.
+            if positions is not None:
+                positions[id(component)] = sources.index(ref)
     return sources
 
 
@@ -1611,10 +1618,7 @@ def _attachment_note(event: Any, text: str) -> str:
     kind = "语音" if any("Record" in name for name in kinds) else "文件"
     if any("Video" in name for name in kinds):
         kind = "视频"
-    return (
-        f"对方发的是一条附件（{kind}），插件这边拿不到里面的内容；"
-        f"可以直接说没打开、请他发图片或把内容写成文字"
-    )
+    return f"对方发来了一条附件（{kind}）。仅凭附件名称不能断言内容，结合上下文判断是否需要交给执行器。"
 
 
 def _component_named_any(component: Any, names: tuple[str, ...]) -> bool:

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from .. import agent_queue
+
+import asyncio
 import contextlib
 import json
 from typing import Any, Mapping
 from .. import agent_tasks as agent_ledger
 from ..agent_local_cli import LOCAL_EXECUTORS
+from ..ports import SEND_ACCEPTED, SEND_DELIVERED, as_receipt
 from .. import task_bridge
 from .. import task_questions, agent_supervision as supervision
 from .. import agent_tools as agent_policy
@@ -75,7 +79,12 @@ async def consume_question_reply(
             if approval and cp.get('owner_question_id') != row['question_id']:
                 continue
             target = json.loads(row['payload_json']).get('delivery_session', scope)
-            candidates.append({**row, 'goal': task.get('goal'), 'here': target == session_id})
+            candidates.append({**row, 'goal': cp.get('commission') or task.get('goal'), 'here': target == session_id})
+    if getattr(self.agent_executors,'downloads',{}).get(key):
+        from ..download_consent import respond
+        download = await respond(self,session_id,sender,body,quote_id,message_id,bool(candidates))
+        if download is not None:
+            return download
     if not candidates:
         return {'ok': False, 'reason': 'no_question'}
     candidates.sort(key=lambda r: r['created_at'], reverse=True)
@@ -106,7 +115,9 @@ async def consume_question_reply(
              'question': task_questions.question_text(r), 'asked_at': r['created_at']}
             for i, r in enumerate(candidates)]
     result = await supervision.ask(self, session_id, 'reply', {
-        'candidates': data, 'recent': recent, 'continuation': continuation, 'utterance': body})
+        'candidates': data, 'continuation': continuation, 'utterance': body,
+        'recent': await supervision.chat_context(self, session_id, sender, state=state,
+                                                 message=message_id, quote=quote_id)})
     if result.get('intent') == 'chat' and not result.get('items'):
         return {'ok': False, 'reason': 'unrelated'}
     choices = supervision.decisions(result, candidates, body, continuation)
@@ -121,6 +132,8 @@ async def consume_question_reply(
                 'utterance': body, 'question': question, 'decision': decision}}
         return reply
     results = []
+    ack = supervision.short(result.get('ack'), 280)
+    direct_denials = []
     for row, decision, quote in sorted(choices, key=lambda item: item[1] != 'deny'):
         tid, qid = row['task_id'], row['question_id']
         current = await self.db.call('get_agent_task', tid)
@@ -132,28 +145,42 @@ async def consume_question_reply(
                         session_id, tid, answer=quote, reply_id=qid, reply_user=sender,
                     ))['ok']
             elif self.owner_user_id() == sender:
+                inline = bool(ack and decision == 'deny' and current.get('session_id') == session_id)
                 processed = (await self.owner_decide(
                     tid, approve=decision == 'approve', answer=quote, question_id=qid,
-                    now=max(stamp, self._now()), reply_session=session_id,
+                    now=max(stamp, self._now()), reply_session=session_id, inline_notice=inline,
                 ))['ok']
+                if processed and inline:
+                    direct_denials.append(tid)
         results.append({'ok': processed, 'task_id': tid, 'question_id': qid, 'decision': decision,
                         'resumed': processed and decision != 'deny'})
-    return {**results[0], 'ok': all(r['ok'] for r in results), 'results': results,
-            'ack': supervision.short(result.get('ack'), 280),
+    ok = all(r['ok'] for r in results)
+    if not ok:
+        # 部分决策未生效，合并确认不能发；逐个报告已经取消的任务。
+        for tid in direct_denials:
+            stopped = await self.db.call('get_agent_task', tid)
+            if stopped:
+                self._queue_background_terminal_report(stopped, stopped['note'])
+        direct_denials.clear()
+    return {**results[0], 'ok': ok, 'results': results,
+            'ack': ack, 'inline_denials': direct_denials,
             'action': 'answered' if results[0]['decision'] == 'answer' else 'owner_decision'}
 
 
-async def agent_facts(self: ActionAgentSubsystem, session_id: str) -> dict[str, str]:
+async def agent_facts(self: ActionAgentSubsystem, session_id: str, *, need=('node', 'weather')) -> dict[str, str]:
     """VW 这一轮**确实知道**的事实（给"自己答"用；不知道就不写）。"""
 
     facts: dict[str, str] = {"session": str(session_id or "")}
-    try:
-        state = await self.load_state(session_id, cold_start=False)
-    except Exception:
+    if 'node' in need:
+        try:
+            state = await self.load_state(session_id, cold_start=False)
+            node = self.node(state.node_id)
+            if node is not None:
+                facts['node'] = str(node.name or node.id or '')
+        except Exception:
+            pass
+    if 'weather' not in need:
         return facts
-    node = self.node(state.node_id)
-    if node is not None:
-        facts["node"] = str(node.name or node.id or "")
     try:
         weather = await self.weather_payload()
     except Exception:
@@ -177,6 +204,66 @@ def ask_user_settings(self: ActionAgentSubsystem) -> dict[str, Any]:
         "enabled": bool(getattr(agent, "ask_user_enabled", True)),
         "max_per_task": max(0, int(getattr(agent, "ask_user_max_per_task", 3) or 0)),
     }
+
+
+async def log_task_message(engine, session_id: str, message: str, receipt, *, reply: bool,
+                           at: float = 0, message_id: str = '', inline_denials=()) -> None:
+    """问答绕过普通回复管线。同窗口拒绝的简短确认就是终态回报，不再调模型说第二次。"""
+    if isinstance(receipt, bool):
+        receipt = as_receipt(receipt, target=session_id)
+    status = getattr(receipt, 'status', 'unknown')
+    sent = bool(message and status in (SEND_ACCEPTED, SEND_DELIVERED))
+    stamp = at or engine._now()
+    for tid in inline_denials:
+        try:
+            await engine.db.call('kv_put_if_absent', f'agent-terminal-report:{tid}', {
+                'status': agent_ledger.TASK_CANCELLED, 'session_id': session_id,
+                'report_status': 'accepted' if sent else status, 'review_status': 'notice',
+                'attachment_status': 'not_sent', 'updated_at': stamp,
+            })
+        except Exception as exc:
+            engine._log('warning', f'任务确认回执未登记：{type(exc).__name__}')
+    if not sent:
+        return
+
+    async def remember():
+        try:
+            async with engine.session_state(session_id) as state:
+                recorded = state.note_chat(
+                    user_id='__self__', name=state.bot_current_nickname or state.bot_base_nickname or '你',
+                    text=message, now=stamp, keep=engine.chat_history_limit(), is_self=True, origin=session_id,
+                    message_id=next(iter(getattr(receipt, 'platform_message_ids', ()) or ()), ''),
+                    event_id=getattr(receipt, 'operation_id', '') or '',
+                )
+                if recorded is not None:
+                    state.note_reply(message, session_id=session_id, now=stamp)
+                    engine.note_dialogue(state, text=message, is_self=True)
+                    engine._tag_chat_origin(state, session_id, recorded)
+                if reply and message_id:
+                    keys = {m['event_key'] for m in state.recent_chat if not m.get('is_self') and m.get('event_key')
+                            and m.get('message_id') == message_id and m.get('origin') == session_id}
+                    if keys:
+                        engine.mark_chat_replied(state, session_id, keys=keys)
+        except Exception as exc:
+            engine._log('warning', f'任务问答上下文未写入：{type(exc).__name__}')
+
+    # 旧动作也可能从已加锁的 tick 内发问，不能在原调用栈重入同一把锁。
+    if engine.lock(engine.state_key(session_id)).locked():
+        jobs = getattr(engine, '_background_agent_reports', None)
+        if jobs is None:
+            jobs = engine._background_agent_reports = set()
+        job = asyncio.create_task(remember(), name='vw-agent-remember')
+        jobs.add(job)
+        job.add_done_callback(jobs.discard)
+    else:
+        await remember()
+    try:
+        state = await engine.load_state(session_id, cold_start=False)
+        await engine._log_event(state, 'reply' if reply else 'bot_message', {
+            'messages': [message], 'send': {'status': status}, 'note': '任务问答',
+        }, target=session_id, origin_session=session_id, silent=True)
+    except Exception as exc:
+        engine._log('warning', f'任务问答日志未写入：{type(exc).__name__}')
 
 
 async def _ask_user_question(
@@ -211,11 +298,14 @@ async def _ask_user_question(
         cp = agent_ledger.checkpoint_of(task)
         extension = cp.get('wait_kind') == 'execution_extension'
         brief = agent_ledger.brief_from_row(task)
-        tools = '、'.join(brief.tools) if brief and brief.tools else '无'
-        risk = '、'.join((cp.get('supervision') or {}).get('high_risk_tools', ())) or '无'
+        tool_count = len(brief.tools) if brief and brief.tools else 0
+        supervision_data = cp.get('supervision') or {}
+        high_risk = supervision_data.get('high_risk_tools') or ()
         route = await supervision.ask(self, session_id, 'route', {
-            'goal': question, 'private_available': len(private) == 1, 'group': self.chat_is_group(session_id),
-            'extension': extension, 'tools': tools, 'risks': risk,
+            'goal': (cp.get('commission') or question) if extension else question,
+            'private_available': len(private) == 1, 'group': self.chat_is_group(session_id),
+            'recent': await supervision.chat_context(self, session_id, asker, participants=True, limit=10),
+            'extension': extension, **({} if extension else {'tool_count': tool_count, 'risks': list(high_risk)}),
         })
         if route.get('channel') not in ('origin', 'private'):
             return {'ok': False, 'reason': '未能确认审批提问的位置，保持暂停，不默认公开'}
@@ -227,7 +317,6 @@ async def _ask_user_question(
                 or asker != self.owner_user_id() or not self.delivery_usable(target)
                 or session_id not in self._owner_approval_scopes(target)):
             return {'ok': False, 'reason': '审批会话已不可用'}
-        action = '续时继续' if extension else '开始执行'
         intro = supervision.short(route.get('question'), 240)
         if not intro:
             return {'ok': False, 'reason': '未取得有效请示内容'}
@@ -236,12 +325,18 @@ async def _ask_user_question(
             mode = {'read-only': '只读', 'workspace-write': '标准工作区',
                     'danger-full-access': '完全访问'}.get(cp.get('permission'), '历史配置')
             scope = f'{kind_id.upper()} · {mode}（高风险）'
+        elif extension:
+            scope = '沿用原高风险权限' if high_risk or supervision_data.get('risk') == 'high' else ''
         else:
-            high = set((cp.get('supervision') or {}).get('high_risk_tools', ()))
+            high = set(high_risk)
             names = [agent_policy.TOOL_CATALOG_META.get(name, {}).get('label', name)
                      + ('（高风险）' if name in high else '') for name in (brief.tools if brief else ())]
             scope = '、'.join(names) or '无工具'
-        question = f'{intro}\n【仅本次{action}】{question}\n授权范围：{scope}'
+        if extension:
+            # 续时不重新派单。完整授权仍保留在原任务，不能让简短提示扩大权限。
+            question = intro + (f'（仅续时，{scope}）' if scope else '')
+        else:
+            question = f'{intro}\n【仅本次开始执行】{question}\n授权范围：{scope}'
         stamp = self._now()
     row = task_questions.build_question(
         question_id=question_id,
@@ -274,6 +369,7 @@ async def _ask_user_question(
             "reason": f"问句没发出去（{row.get('delivery_status') or 'unknown'}）",
             "question_id": question_id,
         }
+    await log_task_message(self, target, question, receipt, reply=False, at=row["updated_at"])
     return {
         "ok": True,
         "question_id": question_id,
@@ -311,7 +407,6 @@ async def handle_agent_question(
         return {'ok': False, 'reason': '任务不在当前会话等待答复'}
     if not self.agent_executors.authorized(task, self.owner_user_id()):
         return {'ok': False, 'reason': '发起人或执行器已不在授权范围'}
-    facts = await self.agent_facts(session_id)
     stamp = float(now or self._now())
     settings = self.ask_user_settings()
     if allow_ask_user is None:
@@ -325,11 +420,19 @@ async def handle_agent_question(
         target_session=session_id,
     )
     requester = str(checkpoint.get('requested_by') or task.get('requested_by') or '')
-    decision = supervision.bridge_decision(await supervision.ask(self, session_id, 'question', {
-        'goal': task.get('goal'), 'question': question, 'facts': facts,
+    data = {
+        'goal': task.get('goal'), 'question': question, 'facts': {'session': session_id},
         'previous': checkpoint.get('vw_answers', {}), 'clarification': checkpoint.get('vw_answer'),
         'criteria': checkpoint.get('criteria', ''),
-    }), verdict.allowed and bool(requester))
+        'recent': await supervision.chat_context(self, session_id, requester, participants=True),
+    }
+    answer = await supervision.ask(self, session_id, 'question', data)
+    if answer.get('decision') == 'facts':
+        need = answer.get('need')
+        if isinstance(need, list) and need and all(x in ('node', 'weather') for x in need):
+            data['facts'] = await agent_facts(self, session_id, need=need)
+            answer = await supervision.ask(self, session_id, 'question', data)
+    decision = supervision.bridge_decision(answer, verdict.allowed and bool(requester))
     if not self.agent_executors.authorized(task, self.owner_user_id()):
         return {'ok': False, 'reason': '发起人或执行器已不在授权范围'}
     if decision.action == task_bridge.DECISION_ASK_USER:
@@ -421,14 +524,14 @@ async def handle_agent_question(
 
 
 async def _decide_agent_extension(
-    self: ActionAgentSubsystem, task: Mapping[str, Any], *, approve: bool, now: float
+    self: ActionAgentSubsystem, task: Mapping[str, Any], *, approve: bool, now: float, inline_notice: bool = False
 ) -> dict[str, Any]:
     task_id = str(task["task_id"])
     session_id = str(task["session_id"])
     busy_key = self.state_key(session_id)
-    if self._agent_task_in_flight.get(busy_key):
-        return {"ok": False, "reason": "这个会话仍有任务在运行或收尾，请稍后再试"}
-    self._agent_task_in_flight[busy_key] = True
+    reserved = approve and agent_queue.reserve(self, busy_key, task_id)
+    if approve and not reserved and not agent_ledger.checkpoint_of(task).get('scheduled'):
+        return {"ok": False, "reason": "并行任务已达上限，请稍后再试"}
     launched = False
     try:
         fresh = await self.db.call("get_agent_task", task_id)
@@ -475,45 +578,42 @@ async def _decide_agent_extension(
             )
             saved = await self.db.call("save_agent_task", task=updated, now=now)
             if saved and saved.get("status") == agent_ledger.TASK_CANCELLED:
-                self._queue_background_terminal_report(saved, updated["note"])
+                if not inline_notice or cp.get('plan'):
+                    self._queue_background_terminal_report(saved, updated["note"])
                 return {"ok": True, "task": saved, "status": saved["status"], "note": updated["note"]}
             return {"ok": False, "reason": "这次续时询问已处理"}
         if not self.agent_action_enabled() or not self._task_tools(fresh) or not self.agent_executors.authorized(fresh, self.owner_user_id()):
             return {"ok": False, "reason": "Agent 已停用或没有可用工具"}
         if not self.agent_executors.available(agent_ledger.executor_id_of(fresh)):
             return {"ok": False, "reason": "原执行器不可用，任务仍在等待。"}
-        if approval_id:
-            consumed = await self.db.call(
-                "consume_task_question", approval_id, answer="批准",
-                user_id=self.owner_user_id(), now=now,
-            )
-            if not consumed:
-                return {"ok": False, "reason": "续时审批已被消费或过期"}
         updated = agent_ledger.answer_waiting(fresh, answer="做", now=now)
         cp = agent_ledger.checkpoint_of(updated)
         cp["supervision"] = {
             **dict(cp.get("supervision") or {}), "decision": "approved",
             "approver": self.owner_user_id(), "decided_at": now, "approval_id": approval_id,
         }
-        updated["checkpoint_json"] = json.dumps(cp, ensure_ascii=False)
-        persisted = await self.db.call("save_agent_task", task=updated, now=now)
-        if not persisted or persisted.get("checkpoint_json") != updated.get("checkpoint_json"):
-            return {"ok": False, "reason": "这次续时询问已处理"}
+        cp.pop('wait_kind', None)
+        cp.pop('owner_answer', None)
+        updated['checkpoint_json'] = json.dumps(cp, ensure_ascii=False)
+        consumed = await self.db.call('consume_task_question', approval_id, answer='批准',
+            user_id=self.owner_user_id(), now=max(now, self._now()), resume={**updated, '_requeue': not reserved})
+        if not consumed:
+            return {'ok': False, 'reason': '续时审批已被消费或过期'}
+        if not reserved:
+            await agent_queue.pump(self)
+            saved = await self.db.call('get_agent_task', task_id)
+            return {'ok': True, 'task': saved, 'status': saved['status'], 'note': '已批准续时，等待空位。'}
         if not await self.db.call("claim_waiting_task", task_id, int(updated["revision"]), now=now):
             return {"ok": False, "reason": "这次续时询问已处理"}
         saved = await self.db.call("get_agent_task", task_id)
         if not saved:
             return {"ok": False, "reason": "续时任务无法读取"}
-        cp = agent_ledger.checkpoint_of(saved)
-        cp.pop("wait_kind", None)
-        cp.pop("owner_answer", None)
-        saved = {**saved, "checkpoint_json": json.dumps(cp, ensure_ascii=False)}
         self._launch_background_agent(saved, busy_key=busy_key)
         launched = True
         return {"ok": True, "task": saved, "status": saved["status"], "note": "已批准续时，任务在后台继续。"}
     finally:
-        if not launched:
-            self._agent_task_in_flight.pop(busy_key, None)
+        if reserved and not launched:
+            agent_queue.release(self, task_id)
 
 
 async def owner_pending_tasks(self: ActionAgentSubsystem, *, limit: int = 10, reply_session: str | None = None) -> list[dict[str, Any]]:
@@ -541,6 +641,7 @@ async def owner_decide(
     now: float = 0.0,
     question_id: str = "",
     reply_session: str | None = None,
+    inline_notice: bool = False,
 ) -> dict[str, Any]:
     """主人拍板（``/vw approve|deny``）：恢复任务，并把结论说回发起人那条会话。
 
@@ -574,7 +675,7 @@ async def owner_decide(
                 or live.get('status') != task_questions.QUESTION_DELIVERED):
         return {'ok': False, 'reason': '审批问题已失效或未送达'}
     if agent_ledger.checkpoint_of(task).get("wait_kind") == "execution_extension":
-        return await self._decide_agent_extension(task, approve=approve, now=stamp)
+        return await self._decide_agent_extension(task, approve=approve, now=stamp, inline_notice=inline_notice)
     if task.get("expires_at") and float(task["expires_at"]) <= max(stamp, self._now()):
         expired_question = str(agent_ledger.checkpoint_of(task).get("owner_question_id") or "")
         if expired_question:
@@ -598,9 +699,8 @@ async def owner_decide(
             self._queue_background_terminal_report(saved_expired, expired["note"])
         return {"ok": False, "task": saved_expired or expired, "reason": "主人确认已过期，任务已关闭"}
     text = str(answer or '').strip() or ('approve' if approve else 'deny')
-    if approve and (self._agent_task_in_flight.get(self.state_key(task['session_id']))
-                    or not self._task_tools(task) or not self.agent_executors.authorized(task, self.owner_user_id())):
-        return {'ok': False, 'reason': '原会话忙碌或工具不可用，未消费审批。'}
+    if approve and (not self._task_tools(task) or not self.agent_executors.authorized(task, self.owner_user_id())):
+        return {'ok': False, 'reason': '工具或权限不可用，未消费审批。'}
     if approve and not self.agent_executors.available(agent_ledger.executor_id_of(task)):
         return {"ok": False, "reason": "原执行器不可用，任务仍在等待。"}
     try:
@@ -635,7 +735,8 @@ async def owner_decide(
         saved = await self.db.call("save_agent_task", task=declined, now=stamp)
         if not saved or saved.get("error") != "owner_declined":
             return {"ok": False, "reason": "这次询问已处理"}
-        self._queue_background_terminal_report(saved, saved["note"])
+        if not inline_notice or cp.get('plan'):
+            self._queue_background_terminal_report(saved, saved["note"])
         return {"ok": True, "task": saved, "status": saved["status"], "note": saved["note"]}
     result = await self.resume_agent_task(
         session_id, str(task_id), answer=text, now=stamp, owner_decision=True,

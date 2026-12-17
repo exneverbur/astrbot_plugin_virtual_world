@@ -265,6 +265,11 @@ WHEN OLD.sent_at = 0 AND NEW.sent_at > 0 BEGIN
     VALUES(NEW.task_id, NEW.session_id, 'artifact', 'sent', NEW.sent_at);
 END;
 -- Separate opt-in text from the status feed (never return it in /state).
+-- Private worker continuation; never expose model/tool contexts via task history or /state.
+CREATE TABLE IF NOT EXISTS agent_dialogues (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, requester TEXT NOT NULL, executor TEXT NOT NULL,
+    task_id TEXT NOT NULL, body TEXT NOT NULL, updated_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS agent_task_text (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, session_id TEXT NOT NULL,
     revision INTEGER NOT NULL, kind TEXT NOT NULL, step INTEGER NOT NULL,
@@ -523,10 +528,11 @@ def consume_task_question(
                     or resume.get('revision') != revision + 1):
                 return None
             waiting = 'waiting_owner' if row['kind'] == 'owner' else 'waiting_user'
+            status = 'queued' if resume.get('_requeue') and agent_tasks.checkpoint_of(resume).get('scheduled') else 'resume_ready'
             changed = conn.execute(
-                "UPDATE agent_tasks SET status='resume_ready', checkpoint_json=?, revision=revision+1, updated_at=?"
+                "UPDATE agent_tasks SET status=?, checkpoint_json=?, revision=revision+1, updated_at=?, expires_at=0, wait_reason=''"
                 " WHERE task_id=? AND session_id=? AND revision=? AND status=? AND (expires_at<=0 OR expires_at>?)",
-                (resume['checkpoint_json'], stamp, row['task_id'], row['scope'], revision, waiting, stamp),
+                (status, resume['checkpoint_json'], stamp, row['task_id'], row['scope'], revision, waiting, stamp),
             )
             if not changed.rowcount:
                 return None
@@ -835,7 +841,7 @@ def interrupt_running_tasks(conn: sqlite3.Connection, *, now: Any = 0.0) -> int:
 
 
 def save_agent_task(
-    conn: sqlite3.Connection, task: Mapping[str, Any], *, now: Any = 0.0
+    conn: sqlite3.Connection, task: Mapping[str, Any], *, now: Any = 0.0, commit: bool = True
 ) -> dict[str, Any] | None:
     """原会话与终态不可变。首次派发只允许插入；等待回答只能推进一次。"""
     task_id = _meme_text(task.get("task_id"))
@@ -896,7 +902,8 @@ def save_agent_task(
             _meme_text(task.get("_interrupt_status")), _meme_text(task.get("_interrupt_status")),
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     if not cursor.rowcount and (task.get("_new_dispatch") or task.get("_interrupt_status")):
         return None
     result = get_agent_task(conn, task_id)
@@ -922,6 +929,7 @@ def list_agent_tasks(
     session_id: Any = "",
     status: Any = "",
     chain_root: str = "",
+    work_center: bool = False,
     limit: Any = 20,
 ) -> list[dict[str, Any]]:
     """按时间倒序取任务（可只取某个会话 / 某个状态）。"""
@@ -944,7 +952,16 @@ def list_agent_tasks(
     if wanted:
         sql += " AND status = ?"
         params.append(wanted)
-    sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+    if work_center:
+        # Scope before grouping. Never truncate a live plan or split it at the history boundary.
+        sql = ("WITH scoped AS (SELECT rowid AS seq, *, COALESCE(CASE WHEN json_valid(checkpoint_json)"
+               " THEN json_extract(checkpoint_json,'$.plan.id') END,task_id) AS batch FROM ("
+               + sql.replace('SELECT *', 'SELECT rowid, *', 1) + ")), visible AS ("
+               "SELECT batch FROM scoped WHERE status NOT IN ('succeeded','failed','cancelled','budget_exhausted')"
+               " UNION SELECT batch FROM (SELECT batch FROM scoped ORDER BY created_at DESC, seq DESC LIMIT ?))"
+               " SELECT * FROM scoped WHERE batch IN visible ORDER BY created_at DESC, seq DESC")
+    else:
+        sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
     params.append(max(1, min(200, _meme_int(limit, 20))))
     return [_agent_task_row(row) for row in conn.execute(sql, params).fetchall()]
 
@@ -2299,6 +2316,74 @@ class AgentKnowledgeRepository(RepoComponent):
             self._ensure_open()
             return expire_agent_waiting_task(self._conn, task_id, **kwargs)
 
+    def enqueue_agent_batch(self, tasks, *, now):
+        """Insert the whole validated plan or none. Referenced siblings must never be missing."""
+        with self._lock:
+            self._ensure_open()
+            with self._conn:
+                self._conn.execute('BEGIN IMMEDIATE')
+                cp = agent_tasks.checkpoint_of(tasks[0])
+                source = cp.get('dispatch_source_id')
+                if source and self._conn.execute(
+                    "SELECT 1 FROM agent_tasks WHERE session_id=? AND json_valid(checkpoint_json)"
+                    " AND json_extract(checkpoint_json,'$.dispatch_source_id')=?"
+                    " AND json_extract(checkpoint_json,'$.requested_by')=? LIMIT 1",
+                    (tasks[0]['session_id'], source, cp.get('requested_by', ''))).fetchone():
+                    raise ValueError('同一条委托已入队，未重复派单。')
+                for task in tasks:
+                    if not save_agent_task(self._conn, {**task, '_new_dispatch': True}, now=now, commit=False):
+                        raise ValueError('任务编号冲突，未接收本组委托')
+
+    def agent_queue_rows(self, *, session_id='', group_id='', pending=False):
+        with self._lock:
+            self._ensure_open()
+            clauses = ["json_valid(checkpoint_json)", "json_extract(checkpoint_json,'$.scheduled')=1"]
+            args = []
+            if session_id:
+                clauses.append('session_id=?')
+                args.append(session_id)
+            if group_id:
+                clauses.append("json_extract(checkpoint_json,'$.plan.id')=?")
+                args.append(group_id)
+            if pending:
+                clauses.append("status IN ('queued','running')")
+            elif not group_id:
+                clauses.append("status='queued'")
+            sql = 'SELECT * FROM agent_tasks WHERE ' + ' AND '.join(clauses) + ' ORDER BY created_at, rowid'
+            return [_agent_task_row(r) for r in self._conn.execute(sql, args)]
+
+    def claim_agent_queued(self, task_id, session_id, revision, now):
+        with self._lock:
+            self._ensure_open()
+            with self._conn:
+                cursor = self._conn.execute(
+                    "UPDATE agent_tasks SET status='running', updated_at=? WHERE task_id=? AND session_id=?"
+                    " AND revision=? AND status='queued' AND json_extract(checkpoint_json,'$.scheduled')=1",
+                    (now, task_id, session_id, revision))
+                return bool(cursor.rowcount)
+
+    def attach_agent_queue(self, task_id, session_id, revision, checkpoint):
+        with self._lock:
+            self._ensure_open()
+            with self._conn:
+                cursor = self._conn.execute(
+                    "UPDATE agent_tasks SET checkpoint_json=?, revision=revision+1"
+                    " WHERE task_id=? AND session_id=? AND revision=? AND status='queued'"
+                    " AND json_extract(checkpoint_json,'$.scheduled')=1",
+                    (checkpoint,task_id,session_id,revision))
+                return bool(cursor.rowcount)
+
+    def edit_agent_queue(self, task_id, session_id, revision, *, priority, not_before):
+        with self._lock:
+            self._ensure_open()
+            with self._conn:
+                cursor = self._conn.execute(
+                    "UPDATE agent_tasks SET checkpoint_json=json_set(checkpoint_json, '$.priority', ?, '$.not_before', ?),"
+                    " revision=revision+1 WHERE task_id=? AND session_id=? AND revision=? AND status='queued'"
+                    " AND json_extract(checkpoint_json,'$.scheduled')=1",
+                    (priority, not_before, task_id, session_id, revision))
+                return bool(cursor.rowcount)
+
     def save_agent_task(self, task: Mapping[str, Any], *, now: Any = 0.0) -> dict[str, Any] | None:
         """见模块级 :func:`save_agent_task`（终态在库里也不许被改口）。"""
 
@@ -2362,10 +2447,40 @@ class AgentKnowledgeRepository(RepoComponent):
             ).fetchall()
             return [dict(row) for row in rows]
 
+    def load_agent_dialogue(self, key, session, requester, executor, previous, now):
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(
+                "SELECT body FROM agent_dialogues WHERE id=? AND session_id=? AND requester=?"
+                " AND executor=? AND task_id=? AND updated_at>=?",
+                (key, session, requester, executor, previous, now - 86400),
+            ).fetchone()
+            return row[0] if row else None
+
+    def save_agent_dialogue(self, key, session, requester, executor, previous, task_id, revision, body, now):
+        with self._lock:
+            self._ensure_open()
+            with self._conn:
+                self._conn.execute("DELETE FROM agent_dialogues WHERE updated_at<?", (now - 86400,))
+                cur = self._conn.execute(
+                    "INSERT INTO agent_dialogues(id,session_id,requester,executor,task_id,body,updated_at)"
+                    " SELECT ?,session_id,?,?,task_id,?,? FROM agent_tasks"
+                    " WHERE task_id=? AND session_id=? AND revision=? AND status='running'"
+                    " ON CONFLICT(id) DO UPDATE SET body=excluded.body, task_id=excluded.task_id,"
+                    " updated_at=excluded.updated_at WHERE agent_dialogues.task_id=?"
+                    " AND agent_dialogues.session_id=excluded.session_id AND agent_dialogues.requester=excluded.requester"
+                    " AND agent_dialogues.executor=excluded.executor",
+                    (key, requester, executor, body, now, task_id, session, revision, previous),
+                )
+                self._conn.execute("DELETE FROM agent_dialogues WHERE id IN (SELECT id FROM agent_dialogues"
+                                   " ORDER BY updated_at DESC LIMIT -1 OFFSET 32)")
+                return cur.rowcount == 1
+
     def purge_agent_task_text(self) -> None:
         with self._lock:
             self._ensure_open()
             self._conn.execute("DELETE FROM agent_task_text")
+            self._conn.execute("DELETE FROM agent_dialogues")
             self._conn.commit()
 
     def list_agent_tasks(self, **kwargs: Any) -> list[dict[str, Any]]:

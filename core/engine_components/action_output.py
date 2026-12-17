@@ -762,16 +762,12 @@ async def _generate_text_actions(
 ) -> list[str]:
     """用 LLM 生成要说的话（say / share 没有现成文案时）。
 
-    ``session_id``：这句话准备说给哪个会话听。**必须带上**——提示词里
-    「你能说话的地方」和"这里是哪儿"都按它算；不带的话她会以为只有脚下这一处
-    能说话，跨会话的承诺（"我去群里说一声"）就落不了地。
+    ``session_id`` 是已经选定的目标会话，台词生成不再另选发送地点。
 
     ``autonomy``：这句话是"她自己想说的"（不是接别人的话、也不是某个动作的台词）。
     只有这种场合才把「好奇心上来了，想去问问谁」带进来，接话和台词都别拐弯。
 
-    ``only_here``：只看目标会话自己的记录，不把「你在别处同时听到的」带进来。
-    看图接话用它（用户 m20487）：那一句必须落在**这张图**上，私聊/别的群刚聊的
-    十几行是它最容易跑偏的来源。
+    ``only_here`` 保留调用兼容；本阶段始终只读目标会话的近期聊天。
 
     生成不出来时**一律返回空**（这一轮她保持安静）。以前这里会退到一句
     写死的通用短句——那句话跟谁的人设都不搭，说错话比不说伤害大得多。
@@ -782,51 +778,20 @@ async def _generate_text_actions(
     if not self._llm_text_allowed(state):
         self._log("debug", "自主发言的 LLM 预算用完了，这一轮保持安静")
         return []
-    persona_text = await self._persona_text(state.session_id)
-    _cell, say_limit, style_text = self.style_for(state, state.session_id)
+    from .speech_context import for_speech
+
     current = str(session_id or state.session_id or "")
-    system_prompt = self.prompts.build_autonomous_system_prompt(
-        persona_text=persona_text,
-        state=state,
-        node=node,
-        available_tools=self.available_tools(),
-        engagement_hint=self.engagement.hint(state),
-        max_messages=say_limit,
-        # 这一轮是要说给 current（定向会话）听的：窗口也必须按它取，
-        # 否则目标会话的话可能只落进"别处听到的"，本会话的上下文反而是代表会话的。
-        recent_chat=self._chat_rows_for(
-            state, current, only_here=only_here
-        ),
-        reasoning=True,
-        style_block=style_text,
-        profile_text=self.profile_block(state),
-        extra_notes=[
-            note for note in [self.extra_reminders(state, autonomy=autonomy)] if note
-        ],
-        **self._stable_prompt_kwargs(state, current_session=current),
-        current_session=current,
-        session_labels=self.session_labels(state),
-        samples=self.voice_sample_lines(state, state.session_id),
-        **await self.runtime_notes(
-            state.session_id,
-            situation=self._skill_situation(state),
-            path="tick",
-        ),
-        # 用户 m21391：事件台词/看图说话也是每拍都在变的调用，处境搬进 user。
-        runtime_in_user=True,
-    )
-    note = self.autonomous_prompt_note(state)
-    prompt = (
-        instruction
-        + ("\n\n" + note if note else "")
-        + "\n\n"
-        + self.prompts.AUTONOMOUS_MANNERS
-        + '\n只输出 JSON：{"actions":[{"type":"say","messages":["..."]}]}'
-    )
-    # 立刻取走（下面还有 await）：这一句要用的现场就是刚渲染出来的那一份
-    scene_block = str(getattr(self.prompts, "last_runtime_block", "") or "")
-    prompt = self._with_scene(prompt, scene_block)
-    reply = await self._ask_llm(state.session_id, system_prompt, prompt)
+    context = await for_speech(self, state, current, node)
+    if context is None:
+        return []
+    say_limit = context.limit
+    system_prompt = (context.persona + '\n\n' + self.prompts.AUTONOMOUS_MANNERS
+                     + '\n只输出 JSON：{"actions":[{"type":"say","messages":["..."]}]}')
+    prompt = '\n\n'.join(part for part in (
+        context.scene, context.doing, self._ask_about_block(state) if autonomy else "",
+        self.autonomous_prompt_note(state), f'最多 {say_limit} 条，不想说就保持安静。' + instruction,
+    ) if part)
+    reply = await self._ask_llm(current, system_prompt, prompt)
     self._count_llm_text(state)
     if not reply:
         return []

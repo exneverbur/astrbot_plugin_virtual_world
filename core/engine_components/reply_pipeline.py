@@ -1137,9 +1137,11 @@ class ReplySubsystem(EngineComponent):
         """
 
         early = await reply_intake.preflight(self, ctx)
+        self._mark_timeline(ctx, 'preflight_done')
         if early is not None:
             return early
         turn = await reply_intake.begin_turn(self, ctx)
+        self._mark_timeline(ctx, 'batch_ready')
         if isinstance(turn, ReplyOutcome):
             return turn
 
@@ -1182,6 +1184,7 @@ class ReplySubsystem(EngineComponent):
             return ReplyOutcome(ok=False, error=REPLY_MUTED, warnings=["回复重试次数已用尽"])
 
         plan = await reply_generation.parse_plan(self, turn, state, prompt, raw)
+        self._mark_timeline(ctx, 'plan_ready')
         if isinstance(plan, ReplyOutcome):
             return plan
         outcome = reply_effects.new_outcome(self, turn, prompt)
@@ -1194,6 +1197,7 @@ class ReplySubsystem(EngineComponent):
             if stopped is not None:
                 return stopped
 
+        self._mark_timeline(ctx, 'state_saved')
         return await finish_turn(self, turn, state, prompt, plan, outcome)
 
     @staticmethod
@@ -1458,6 +1462,11 @@ class ReplySubsystem(EngineComponent):
         if style is None or not bool(getattr(style, "typo_enabled", False)):
             return
         if not outcome.messages:
+            return
+        # 待确认问题与转发预览、回执按原文绑定，不能随机拆句或改字。
+        from ..agent_dispatch import origin_attachments
+        window = origin_attachments(outcome.session_id, outcome.requester_user)
+        if window and window.pending:
             return
         has_shaky_fn = getattr(self, "has_aftermath", None)
         shaky = bool(callable(has_shaky_fn) and has_shaky_fn(state, "shaky_typing"))

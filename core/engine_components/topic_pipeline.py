@@ -97,7 +97,7 @@ from ..db import (
     encode_topic_cursor,
     silent_decision_reclaimable,
 )
-from ..defaults import DEFAULT_AGENT_MAX_STEPS, DEFAULT_WEATHER_PROMPT
+from ..defaults import DEFAULT_AGENT_MAX_STEPS, DEFAULT_INDEX_BATCH_SECONDS, DEFAULT_WEATHER_PROMPT
 from ..decider import DESIRE_CUDDLE, Decider, reply_willingness
 from ..engagement import EngagementTracker
 from ..events import (
@@ -1534,7 +1534,7 @@ class TopicSubsystem(EngineComponent):
             return None
         retrieval = self._retrieval_config()
         batch_size = self._retrieval_int(retrieval, 'index_batch_size', 16, low=1, high=200)
-        budget_seconds = self._retrieval_seconds(retrieval, 'index_batch_seconds', 30.0,
+        budget_seconds = self._retrieval_seconds(retrieval, 'index_batch_seconds', DEFAULT_INDEX_BATCH_SECONDS,
                                                  low=0.5, high=600.0)
         # 后台批量的单次超时**不能**沿用召回路径那个（0.8 秒）：云端一次调用 3.5~4.3 秒，
         # 沿用会让每一批都 provider_timeout，队列里的谈资永远出不来向量（真机踩过）

@@ -1863,6 +1863,7 @@ function renderLockscreenState(data, stateLabel) {
   if (moodEl) {
     if (data.mood) {
       moodEl.textContent = data.mood;
+      moodEl.title = data.mood;
       moodEl.classList.remove("hidden");
     } else {
       moodEl.classList.add("hidden");

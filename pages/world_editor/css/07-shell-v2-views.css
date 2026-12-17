@@ -3872,6 +3872,32 @@ body.meme-dragging {
   background: var(--panel);
 }
 
+.agent-budget-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 6.2em 1.2em;
+  align-items: center;
+  gap: 8px;
+  margin: 7px 0;
+  font-size: 13px;
+}
+.agent-budget-row input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 5px 6px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.agent-budget p {
+  margin: 6px 0;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.agent-budget p + .agent-budget-row {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+
 .agent-tech-block h4 {
   margin: 0 0 6px;
   font-size: 12.5px;
@@ -3916,6 +3942,34 @@ body.meme-dragging {
   flex-direction: column;
   gap: 8px;
   margin-top: 8px;
+}
+
+.agent-work-queue {
+  max-height: clamp(360px, 63vh, 840px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding-inline-end: 4px;
+}
+.agent-work-section {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 8px 0 2px;
+  font-size: 13px;
+  color: var(--text);
+}
+.agent-work-section::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+.agent-work-section.lane-1::before { background: #cf9337; }
+.agent-work-section.lane-2::before { background: #48a687; }
+.agent-work-section::after { content: ""; height: 1px; background: var(--line); flex: 1; }
+.agent-work-plan { padding: 6px 4px 0; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.agent-work-queue .agent-plan-child { margin-inline-start: 10px; border-inline-start: 3px solid color-mix(in srgb, var(--accent) 42%, var(--line)); }
+.agent-queue-number { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--muted); }
+.agent-work-queue .agent-plan-detail { color: var(--accent); }
+@media (max-width: 540px) {
+  .agent-work-queue .agent-item-row { flex-direction: column; gap: 6px; }
+  .agent-work-queue .agent-item-meta { flex-wrap: wrap; max-width: 100%; }
 }
 
 .agent-item-row {
@@ -7659,6 +7713,20 @@ button.lock-exit-corner:focus-visible {
   flex-wrap: wrap;
 }
 
+.lock-comp-name,
+.lock-state-pill,
+.lock-mood-pill {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.lock-comp-name,
+.lock-state-pill {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .lock-comp-name {
   font-size: 15px;
   font-weight: 700;
@@ -7674,7 +7742,15 @@ button.lock-exit-corner:focus-visible {
   font-size: 11px;
   font-weight: 600;
   color: #ffffff;
-  white-space: nowrap;
+}
+
+.lock-mood-pill {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+  border-radius: 12px;
+  line-height: 1.5;
 }
 
 .lock-state-pill.is-sleeping {
@@ -7691,6 +7767,7 @@ button.lock-exit-corner:focus-visible {
 }
 
 .lock-thought {
+  overflow-wrap: anywhere;
   margin: 0;
   padding: 7px 10px;
   border-radius: 12px;
@@ -8043,3 +8120,17 @@ button.lock-exit-corner:focus-visible {
   gap: 6px;
   font-size: 12.5px;
 }
+
+/* 聊天中的原始附件与交付文件 */
+.agent-chat-files {display:flex; flex-wrap:wrap; gap:8px; margin:8px 0; max-width:100%; align-items:start}
+.is-solis .agent-chat-files {justify-content:flex-end}
+.agent-chat-files .agent-chat-file {display:flex; gap:9px; align-items:center; padding:9px; min-width:0; max-width:100%; width:218px; height:auto; border:1px solid color-mix(in srgb,currentColor 15%,transparent); border-radius:14px; text-align:left; background:color-mix(in srgb,currentColor 4%,transparent)}
+.agent-chat-file > b {font:600 11px monospace; padding:10px 6px; border-radius:9px; background:color-mix(in srgb,currentColor 8%,transparent)}
+.agent-chat-file > span {display:grid; gap:4px; min-width:0; width:100%}
+.agent-chat-file strong {font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.agent-chat-files .agent-chat-file.is-image {width:144px; flex-direction:column; padding:6px; gap:6px}
+.agent-chat-file img {width:100%; height:100px; object-fit:contain; border-radius:10px}
+.agent-file-preview {max-width:92vw; max-height:90vh; border:0; border-radius:18px; padding:14px; overflow-wrap:anywhere; color:var(--ink,#223); background:var(--card,#fff)}
+.agent-file-preview::backdrop {background:#0b1120b8}
+.agent-file-preview img {display:block; max-width:85vw; max-height:74vh; margin:0 auto 12px; object-fit:contain}
+.agent-file-preview button {margin-left:10px}

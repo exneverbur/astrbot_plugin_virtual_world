@@ -77,18 +77,12 @@ DEFAULT_FORWARD_PROMPT = (
     "用一句话到几句话讲明白，不分段、不换行；读不出重点就直接说这段记录没什么实质内容。"
 )
 
-DEFAULT_AGENT_MAX_STEPS = 32
+# 官方 Agent 的执行预算与后台谈资索引预算彼此独立。
+DEFAULT_AGENT_MAX_STEPS = 64
+DEFAULT_AGENT_TOTAL_SECONDS = 1800.0
+DEFAULT_AGENT_TOOL_TIMEOUT = 120.0
+DEFAULT_INDEX_BATCH_SECONDS = 60
 DEFAULT_AGENT_TASKS_PER_HOUR = 5
-"""她一次任务最多**做成**多少步（一次工具调用算一步）。
-
-为什么是 32 而不是 128（用户 2026-10-22 定）：真机上 ``world.json`` 里还留着最初
-那版默认值 5，复杂点的活（先查再写、写完再装）走两步就到头，看起来像"工具调用次数
-被限死了"；而一步一调模型，128 步的 token 成本又没人愿意买单。32 步够做完一件像样的
-事，也就上下可预期。配置层照旧可改，迁移只认"等于旧默认 5"的那一份。
-
-放在 ``defaults.py`` 里而不是 ``models.py``：``models`` 反过来 import ``defaults``
-（提示词常量在那边），常量放这里才不会绕成循环。
-"""
 
 # {{{ 单一真源：这几段的默认值只认 core/models.py 里那个配置模型
 #
@@ -660,7 +654,7 @@ DEFAULT_WORLD: dict[str, Any] = {
             "query_total_budget_seconds": 6.0,
             "request_timeout_seconds": 5.0,
             "index_request_timeout_seconds": 20.0,
-            "index_batch_seconds": 30,
+            "index_batch_seconds": DEFAULT_INDEX_BATCH_SECONDS,
             "index_batch_size": 16,
             "prefetch_enabled": True,
             "prefetch_interval_seconds": 300.0,
@@ -704,16 +698,10 @@ DEFAULT_WORLD: dict[str, Any] = {
         # 它不该、也没有进编辑器向导的「功能总开关」那张表）。默认关：关了与
         # "没有这个能力"完全一样。
         "inspect_capability_enabled": False,
-        # 一次任务最多做成多少步（用户 2026-10-22：5 步太短、128 步太贵，取 32）。
-        # 计数口径是"做成的步"，失败的步不占额度；上限之外另有一道尝试次数闸。
         "max_steps": DEFAULT_AGENT_MAX_STEPS,
-        # 时间预算：「一次等她回话」的上限，不是「整件事多久」的上限。
-        # 以前默认 6 秒 / 5 秒——一次带工具清单的规划请求刚发出去就被掐了，
-        # 任务必然落「想下一步的时候超时」，看着像功能坏了，其实是预算不够。
-        # 现在：单次请求 60 秒（够一次真模型回话 + 一次工具调用），整件事 10 分钟
-        # （用户 m25774：180 秒还是太短，写一份东西、跑几步工具根本不够）。
-        "query_total_seconds": 600.0,
-        "request_timeout_seconds": 60.0,
+        "query_total_seconds": DEFAULT_AGENT_TOTAL_SECONDS,
+        "request_timeout_seconds": DEFAULT_AGENT_TOOL_TIMEOUT,
+        "max_parallel_tasks": 3,
         "tasks_per_hour": DEFAULT_AGENT_TASKS_PER_HOUR,
         "code_runs_per_task": 0,
         "artifact_max_bytes": 5000000,

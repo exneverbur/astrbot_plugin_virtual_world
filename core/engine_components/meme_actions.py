@@ -727,11 +727,10 @@ async def _maybe_continue_meme(
     store = self._meme_store_or_none()
     if store is None or not store.settings.enabled:
         return False
-    candidates = [
-        dict(item)
-        for item in list(outcome.meme_candidates or ())
-        if isinstance(item, Mapping)
-    ]
+    # Preselected labels also populate meme_candidates for direct send_meme. They were
+    # already offered to the main model; they are not a request for another turn.
+    candidates = [dict(item) for item in outcome.meme_candidates or ()
+                  if isinstance(item, Mapping)] if outcome.meme_search_rounds else []
     pending_send = [
         dict(item)
         for item in list(outcome.meme_collected or ())

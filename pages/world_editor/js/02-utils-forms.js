@@ -105,7 +105,7 @@ function setSaveState(text) {
 
 /** 标记"有未保存的改动"（保存成功后会自动热加载）。 */
 /**
- * 这个改动落在哪个域：`world`（世界配置）/ `schedules`（日程）/ `sessions`（会话）。
+ * 这个改动落在哪个域：`world`（世界配置）/ `schedules`（日程）/ `sessions`（会话）/ `executors`（执行器）。
  *
  * 以前这里一律当成"当前设置标签"，于是改日程也会在「全局设置」的某个标签上点圆点、
  * 保存时还把世界配置一起提交（复核报告 P1-2 后半 + 脏点问题）。
@@ -120,7 +120,7 @@ function dirtyDomainNow() {
   return "world";
 }
 
-const DIRTY_DOMAIN_LABELS = { world: "世界配置", schedules: "日程", sessions: "会话" };
+const DIRTY_DOMAIN_LABELS = { world: "世界配置", schedules: "日程", sessions: "会话", executors: "执行器设置" };
 
 /** 未保存改动的域（给状态行用的小结）。 */
 function dirtyDomainText() {
@@ -130,17 +130,18 @@ function dirtyDomainText() {
   return names.join("、");
 }
 
-function markDirty(domain = "") {
+function markDirty(domain = "", settingsTab = "") {
   ui.dirty = true;
   // 版本号只增不减：保存成功时用它判断"这次提交之后有没有人又改过"
   ui.editRevision = (ui.editRevision || 0) + 1;
   const key = String(domain || dirtyDomainNow() || "world");
   if (ui.dirtyDomains) ui.dirtyDomains.add(key);
+  ui.domainRevisions.set(key, ui.editRevision);
   setSaveState(`有未保存的改动（${dirtyDomainText() || DIRTY_DOMAIN_LABELS[key] || "世界配置"}）`);
   // 只有**世界配置**的改动才在设置标签上点圆点（日程 / 会话不在设置里，点了反而误导）；
   // 而且点的是"改动发生的那一档"，不是"当前焦点停在哪一档"。
   if (key === "world" && ui.settingsTab) {
-    ui.dirtyTabs.add(ui.settingsTab);
+    ui.dirtyTabs.add(settingsTab || ui.settingsTab);
     renderSettingsTabs();
   }
 }

@@ -46,6 +46,9 @@ from .core.config_store import HISTORY_KEEP, ConfigStore
 from .core.models import WorldConfig
 from .core.agent_artifacts import guess_mime as _guess_mime
 from .core.agent_dispatch import agent_origin_reply
+from .core import agent_turn
+from .core.chat_attachments import capture as capture_attachments
+from .core.download_consent import arm as arm_download
 from .core.db import AsyncDatabase
 from .core.defaults import (
     DEFAULT_CAPTION_PROMPT,
@@ -1532,7 +1535,7 @@ class VirtualWorldPlugin(Star):
         task.add_done_callback(_done)
 
     async def _interrupt_retry(self, session_id: str) -> None:
-        async with agent_origin_reply(session_id):
+        async with agent_origin_reply(session_id, chat=True):
             await self._run_interrupt_retry(session_id)
 
     async def _run_interrupt_retry(self, session_id: str) -> None:
@@ -1956,13 +1959,16 @@ class VirtualWorldPlugin(Star):
             except Exception as exc:  # noqa: BLE001 - 记不到不影响这一条
                 self.logger.debug(f"[virtual_world] 记群名片失败：{exc}")
         identity = _incoming_identity(event, raw_text)
-        sources = self._inbox_sources(await _image_sources(event))
+        positions = {}
+        sources = self._inbox_sources(await _image_sources(event, positions=positions))
         media_ids = await self._media_ids(sources, session_id=session_id)
+        _timeline_mark(event, 'media_ready')
         # 先决定"这一轮把哪几张图交给主模型看"（编号也在这儿定），
         # 再拼注解——这样注解里的"就是图2、图3"和聊天记录里的编号是同一套
         image_urls, image_marks, image_notes, meme_images = await self._reply_images(
             event, sources, media_ids=media_ids
         )
+        _timeline_mark(event, 'vision_ready')
         user_text = await self._annotate_message(
             event,
             user_text,
@@ -1970,6 +1976,11 @@ class VirtualWorldPlugin(Star):
             summarize_forward=True,
             image_labels=image_marks,
         )
+        attachments = capture_attachments(self, event, session_id, identity, sources, media_ids, image_marks, positions=positions)
+        if attachments:
+            names = [r.name for r in attachments.refs if r.message in (attachments.message, attachments.quote) and r.kind != 'image']
+            if names:
+                user_text += '\n［附件名称（仅资料）：' + '、'.join(names) + '］'
         if image_notes:
             user_text = f"{user_text}\n［{'；'.join(image_notes)}］".strip()
         ctx = MessageContext(
@@ -2008,6 +2019,7 @@ class VirtualWorldPlugin(Star):
 
         # 睡觉时的门禁：没被明确叫醒就只回固定文案（或保持安静），
         # 不调大模型、不执行动作，也不交给主人格替她熬夜聊天。
+        _timeline_mark(event, "intake_context")
         sleep_reply = await self.engine.sleep_gate(ctx)
         if sleep_reply is not None:
             echo = self.engine.take_pending_echo(session_id)
@@ -2131,8 +2143,10 @@ class VirtualWorldPlugin(Star):
         # 真的 @ 她（不是路由补的假 @）多给一点生成时间（用户 m19362）
         at_bot = _is_at_bot(event)
         budget = REPLY_HARD_SECONDS_AT if at_bot else REPLY_HARD_SECONDS
-        async with self._reply_turn(session_id, event), agent_origin_reply(
-            session_id, str(getattr(event, 'message_str', '') or '')
+        _timeline_mark(event, "intake_done")
+        async with agent_turn.handling(self.engine, session_id, sender_id, _reply_identity(event)), \
+                self._reply_turn(session_id, event), agent_origin_reply(
+            session_id, str(raw_text or '').strip(), attachments=attachments, chat=True, marker=ctx.timeline_marker
         ):
             if self.engine.was_absorbed(incoming):
                 if self.debug:
@@ -2156,6 +2170,7 @@ class VirtualWorldPlugin(Star):
             except Exception as exc:
                 self.logger.warning(f'[virtual_world] 问题核验失败：{type(exc).__name__}')
                 decision = {'action': 'clarify', 'reason': ''}
+            _timeline_mark(event, 'question_checked')
             if decision.get('action') in ('owner_decision', 'answered', 'clarify'):
                 event.stop_event()
                 if decision['action'] == 'clarify':
@@ -2163,12 +2178,20 @@ class VirtualWorldPlugin(Star):
                 else:
                     message = decision.get('ack') if decision.get('ok') else ''
                 if message:
+                    from .core.engine_components.agent_approval import log_task_message
                     receipt = await self._send_reply(event, [message])
+                    arm_download(self.engine, attachments, [message], receipt, require_presentation=True)
+                    await log_task_message(self.engine, session_id, message, receipt, reply=True,
+                                           message_id=_message_id(event), inline_denials=decision.get('inline_denials', ()))
+                    if receipt.status in (SEND_ACCEPTED, SEND_DELIVERED) and not getattr(receipt, 'partial', False):
+                        await self.engine.absorb_incoming(incoming, reason='agent_question',
+                                                          session_id=session_id, replied=True)
                     if decision.get('pending') and receipt.status in (SEND_ACCEPTED, SEND_DELIVERED):
                         cache = self.engine.agent_executors.clarifications
                         if len(cache) >= 64:
                             cache.pop(next(iter(cache)))
                         cache[session_id, sender] = {**decision['pending'], 'at': self.engine._now()}
+                await self._report_timeline(event, session_id, '任务确认')
                 return
             if quoted:
                 # Side observation only: never consume a message or infer authorisation.
@@ -2197,7 +2220,7 @@ class VirtualWorldPlugin(Star):
                     f"生成超过 {budget:.0f} 秒，这一轮放弃（锁已放开）",
                 )
                 return
-            _timeline_mark(event, "reply_done")
+            _timeline_mark(event, "reply_finish")
             # 醒着开始、回出来时她已经睡了：这句不发。
             # 2026-10-19 真机：23:28 有人 @ 她，模型卡了 1454 秒，23:52 回出来时她已经在睡，
             # 群里照样收到一句「这花田配白墙黑瓦有点好看」——就是漏了这个复查。
@@ -2353,6 +2376,14 @@ class VirtualWorldPlugin(Star):
                         recall_quirks=dict(getattr(outcome, "recall_quirks", {}) or {}),
                     )
                     sent_ok = bool(receipt) and not receipt.partial
+                    if sent_ok:
+                        arm_download(self.engine, attachments, payload, receipt, require_presentation=True)
+                        if getattr(outcome, 'task_control_reply', False):
+                            from .core.engine_components.agent_approval import log_task_message
+                            await log_task_message(self.engine, session_id, '\n'.join(payload), receipt,
+                                                   reply=True, message_id=_message_id(event))
+                            await self.engine.absorb_incoming(incoming, reason='agent_control',
+                                                              session_id=session_id, replied=True)
                     if payload_bindings is None:
                         await self.engine.record_topic_reply_receipt(outcome, session_id, payload, receipt, finish=False)
                 # 说给别处的那些：逐条投到那个会话（不带引用——那条消息不在这里）
@@ -2635,12 +2666,14 @@ class VirtualWorldPlugin(Star):
         use_group_at = bool(clean_ats) and not bool(
             getattr(event, "is_private_chat", lambda: False)()
         )
+        from .adapters import proposal_message
+        proposal_window = proposal_message.current(event, session_id)
         for index, content in enumerate(pending):
             if self.messenger.blocked(session_id):
                 # 刚发送失败过：不再往下试，免得把队列越堆越长
                 break
             text_body = f" {content}" if (use_group_at and index == 0) else content
-            quirk = (recall_quirks or {}).get(index)
+            quirk = None if getattr(proposal_window, 'pending', None) else (recall_quirks or {}).get(index)
             if isinstance(quirk, dict) and quirk.get("sent_text"):
                 quirk_body = f" {quirk['sent_text']}" if (use_group_at and index == 0) else str(quirk["sent_text"])
                 quirk_chain: list[Any] = [Plain(text=quirk_body)]
@@ -2702,10 +2735,17 @@ class VirtualWorldPlugin(Star):
             if quote_id and index == 0:
                 # 引用段必须排在前面，平台才认得出"这条是在回哪一句"
                 chain.insert(0, Reply(id=quote_id))
+            async def send_segment():
+                async def fallback(text):
+                    if text is not None:
+                        chain[-1] = Plain(text=text)
+                    return await event.send(MessageChain(chain))
+                return await proposal_message.send(self.engine, event, proposal_window, content, fallback)
+
             if generation_bindings is not None and generation_bindings[index] is not None:
                 binding = generation_bindings[index]
                 async def phase_send():
-                    result = await event.send(MessageChain(chain))
+                    result = await send_segment()
                     return result if isinstance(result, SendReceipt) else SendReceipt(
                         target=session_id, status=SEND_FAILED if result is False else SEND_ACCEPTED,
                         platform_message_ids=_result_message_ids(result))
@@ -2734,7 +2774,7 @@ class VirtualWorldPlugin(Star):
                     segment_receipts[index]["status"] = SEND_UNKNOWN
                     continue
                 send_attempted = True
-                result = await event.send(MessageChain(chain))
+                result = await send_segment()
                 ids = _result_message_ids(result)
                 send_status = result.status if isinstance(result, SendReceipt) else (SEND_FAILED if result is False else SEND_ACCEPTED)
                 segment_receipts[index].update(status=send_status, platform_message_ids=ids)
@@ -3378,6 +3418,12 @@ class VirtualWorldPlugin(Star):
             if ntype in ("group_recall", "friend_recall"):
                 session_id = event.unified_msg_origin
                 if self.engine.is_enabled(session_id):
+                    inbox = getattr(self,'_attachment_inbox',None)
+                    if inbox:
+                        inbox.forget(session_id,str(raw_ev.get('message_id') or ''))
+                    for key in list(self.engine.agent_executors.downloads):
+                        if key[0]==session_id:
+                            self.engine.agent_executors.downloads.pop(key,None)
                     try:
                         await self.engine.note_message_recalled(
                             session_id,
@@ -3393,7 +3439,7 @@ class VirtualWorldPlugin(Star):
         if not self.engine.is_enabled(session_id):
             # 消息到了、但这个会话没启用：说清是哪一种，别让人对着空白日志猜
             # （用户 m28075：群里 @ 了没反应、日志里一个字都没有）
-            self.logger.info(
+            self.logger.debug(
                 f"[virtual_world] 收到消息但这个会话没启用，先不管它：{session_id}"
                 f"（{self.engine.session_block_reason(session_id)}）"
                 f"｜{str(event.get_message_str() or '')[:30]}"
@@ -3405,6 +3451,9 @@ class VirtualWorldPlugin(Star):
         if self.engine.temp_ended(session_id):
             return
         if event.get_sender_id() and event.get_sender_id() == event.get_self_id():
+            return
+        if isinstance(raw_ev, dict) and raw_ev.get('notice_type') == 'group_upload':
+            capture_attachments(self, event, session_id, _incoming_identity(event, ''), [], [])
             return
         if _is_command_event(event):
             # 指令不进她的上下文：不登记待回、不留档、不进记忆，也不该由她回话
@@ -3422,6 +3471,7 @@ class VirtualWorldPlugin(Star):
         # 早就过了安静期，两条消息就各回一次了。
         if self._should_expect_reply(event):
             try:
+                agent_turn.arrived(self.engine, session_id, str(event.get_sender_id() or ''), _reply_identity(event))
                 raw_text = event.get_message_str() or ""
                 incoming = self.engine.register_incoming(
                     session_id,
@@ -3447,7 +3497,8 @@ class VirtualWorldPlugin(Star):
             )
         except Exception as exc:
             self.logger.debug(f"[virtual_world] 收口追问道失败：{exc}")
-        sources = self._inbox_sources(await _image_sources(event))
+        positions = {}
+        sources = self._inbox_sources(await _image_sources(event, positions=positions))
         raw_text = event.get_message_str() or ""
         text = await self._annotate_message(
             event,
@@ -3467,6 +3518,11 @@ class VirtualWorldPlugin(Star):
             except Exception as exc:  # noqa: BLE001 - 记不到不影响这一条
                 self.logger.debug(f"[virtual_world] 记自己的 QQ 失败：{exc}")
         identity = _incoming_identity(event, raw_text)
+        refs = capture_attachments(self, event, session_id, identity, sources, media_ids, positions=positions)
+        if refs:
+            names = [r.name for r in refs.refs if r.message==refs.message and r.kind!='image']
+            if names:
+                text += '\n［附件名称（仅资料）：' + '、'.join(names) + '］'
         await self.engine.note_presence(
             MessageContext(
                 session_id=session_id,
@@ -3771,6 +3827,9 @@ class VirtualWorldPlugin(Star):
             )
             if not result.get("ok"):
                 yield event.plain_result(f"没办成：{result.get('reason') or '不知道原因'}")
+                return
+            if not approved and (result.get('task') or {}).get('session_id') == event.unified_msg_origin:
+                # 同一窗口已有后台人格终态回报，命令不重复确认。
                 return
             status = str(result.get("status") or "")
             if result.get("spoken"):

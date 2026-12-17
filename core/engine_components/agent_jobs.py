@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .. import agent_queue
+
 import asyncio
 import contextlib
 import json
@@ -56,6 +58,8 @@ async def recover_agent_tasks(self: ActionAgentSubsystem, *, now: float = 0.0) -
             break
         for row in rows:
             task_id = row["task_id"]
+            if row['status'] == 'queued' and agent_ledger.checkpoint_of(row).get('scheduled'):
+                continue
             if task_id in getattr(self, "_background_agent_jobs", {}) or self.agent_executors.active(task_id):
                 continue
             try:
@@ -70,6 +74,7 @@ async def recover_agent_tasks(self: ActionAgentSubsystem, *, now: float = 0.0) -
     if not getattr(self, "_background_agent_jobs", {}) and not getattr(self, "_background_agent_reports", set()):
         await self.db.call("recover_unclaimed_agent_reports", stamp)
     self._agent_recovery_done = True
+    await agent_queue.pump(self)
     if closed:
         self._log("debug", f"Agent 启动收尾：{closed} 个没跑完的任务按 interrupted 收掉")
     return closed
@@ -91,6 +96,9 @@ async def agent_daily_maintenance(self: ActionAgentSubsystem, *, now: float = 0.
     day = str(self.world_day_key() or "")
     if day and str(self._agent_maintenance_day or "") == day:
         return {}
+    from ..attachment_store import prune
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        await asyncio.to_thread(prune, self.store.data_dir)
     if not self.agent_action_enabled():
         return {}
     stamp = float(now or self._now())
@@ -158,8 +166,7 @@ def _launch_background_agent(
     checkpoint = agent_ledger.checkpoint_of(saved)
     chain_round = int(checkpoint.get("chain_round") or 1)
     max_rounds = 1 + max(0, int(self._agent_number("max_followup_rounds", 2, int) or 0))
-    self._agent_task_in_flight[busy_key] = True
-    self._agent_task_ids[busy_key] = task_id
+    agent_queue.slots(self)[task_id] = busy_key
     briefs = getattr(self, "_active_briefs", {})
     jobs = getattr(self, "_background_agent_jobs", None)
     if jobs is None:
@@ -188,6 +195,10 @@ def _launch_background_agent(
                     for waiter in waits:
                         waiter.cancel()
                     await asyncio.gather(*waits, return_exceptions=True)
+            if saved['status'] == 'queued' and checkpoint.get('scheduled'):
+                if not await self.db.call('claim_agent_queued', task_id, session_id, saved['revision'], self._now()):
+                    return
+                worker_task['_fresh_workspace'] = not checkpoint.get('stalled_at')
             worker_state = await self.load_state(session_id, cold_start=False)
             if worker_state.session_id != session_id:
                 worker_state = replace(worker_state, session_id=session_id)
@@ -199,6 +210,10 @@ def _launch_background_agent(
             # dispatch, never to a target inferred from generated text.
             if not result.get('session_id'):
                 result = {**result, 'session_id': session_id}
+            if result.get('error') == 'superseded':
+                from .. import agent_turn
+                await agent_turn.trace(self, result, 'replan', '新方案已接替，旧版未发出', True)
+                return
             summary = str(result.get("note") or "")
             ok = result.get("status") == agent_ledger.TASK_SUCCEEDED
             await self._agent_receipt(
@@ -208,10 +223,6 @@ def _launch_background_agent(
             if agent_ledger.checkpoint_of(result).get("wait_kind") == "execution_extension" and agent_ledger.is_waiting(result):
                 await self._notify_agent_extension(result)
             elif not agent_ledger.is_waiting(result):
-                # 验收可能同步追派下一轮。只释放已结束的本轮，不能清掉子任务的占位。
-                if agent_ledger.is_terminal(result) and self._agent_task_ids.get(busy_key) == task_id:
-                    self._agent_task_ids.pop(busy_key, None)
-                    self._agent_task_in_flight.pop(busy_key, None)
                 await self._agent_tell_result(
                     worker_state, worker_outcome, ok=ok, summary=summary,
                     started=started, task=result, chain_round=chain_round,
@@ -245,9 +256,7 @@ def _launch_background_agent(
             jobs.pop(task_id, None)
         if wakeups.get(task_id) is cancel_wakeup:
             wakeups.pop(task_id, None)
-        if self._agent_task_ids.get(busy_key) == task_id:
-            self._agent_task_ids.pop(busy_key, None)
-            self._agent_task_in_flight.pop(busy_key, None)
+        agent_queue.release(self, task_id)
 
     job.add_done_callback(on_done)
 
@@ -284,6 +293,7 @@ def _queue_background_terminal_report(self: ActionAgentSubsystem, task: Mapping[
 
 
 async def stop_background_agent_jobs(self: ActionAgentSubsystem) -> None:
+    self._agent_queue_stopping = True
     active = dict(getattr(self, "_background_agent_jobs", {}))
     jobs = [*active.values(), *getattr(self, "_background_agent_reports", ()),
             *getattr(self, '_reflection_jobs', {}).values()]
@@ -295,7 +305,7 @@ async def stop_background_agent_jobs(self: ActionAgentSubsystem) -> None:
     for task_id in active:
         try:
             row = await self.db.call("get_agent_task", task_id)
-            if row:
+            if row and not (row['status'] == 'queued' and agent_ledger.checkpoint_of(row).get('scheduled')):
                 await self._interrupt_agent_task(row, self._now())
         except Exception as exc:
             self._log("warning", f"Agent 任务 {task_id} 留待启动核对：{exc}")
@@ -417,9 +427,9 @@ async def resume_agent_task(
     if not self.agent_executors.authorized(row, self.owner_user_id()) or not self._task_tools(row):
         return {"ok": False, "reason": "权限已变化或无可用工具，任务尚未恢复"}
     busy_key = self.state_key(session_id)
-    if self._agent_task_in_flight.get(busy_key):
-        return {"ok": False, "reason": "这个会话仍有任务在运行或收尾，请稍后再试"}
-    self._agent_task_in_flight[busy_key] = True
+    reserved = agent_queue.reserve(self, busy_key, task_id)
+    if not reserved and not ((owner_decision or reply_id) and agent_ledger.checkpoint_of(row).get('scheduled')):
+        return {"ok": False, "reason": "并行任务已达上限，请稍后再试"}
     launched = False
     try:
         task = await self.db.call("get_agent_task", task_id)
@@ -447,10 +457,13 @@ async def resume_agent_task(
             consumed = await self.db.call(
                 'consume_task_question', owner_decision_id if owner_decision else reply_id,
                 answer=answer, user_id=owner_id if owner_decision else reply_user,
-                now=max(stamp, self._now()), resume=answered,
+                now=max(stamp, self._now()), resume={**answered, '_requeue': not reserved},
             )
             if not consumed:
                 return {'ok': False, 'reason': '答复或任务已变化，未恢复任务'}
+            if not reserved:
+                await agent_queue.pump(self)
+                return {'ok': True, 'task': await self.db.call('get_agent_task', task_id), 'note': '答复已记录，等待空位。'}
         elif answered != task:
             persisted = await self.db.call("save_agent_task", task=answered, now=stamp)
             if not persisted or persisted.get("checkpoint_json") != answered.get("checkpoint_json"):
@@ -471,5 +484,5 @@ async def resume_agent_task(
             "note": "已恢复，任务在后台继续。",
         }
     finally:
-        if not launched:
-            self._agent_task_in_flight.pop(busy_key, None)
+        if reserved and not launched:
+            agent_queue.release(self, task_id)

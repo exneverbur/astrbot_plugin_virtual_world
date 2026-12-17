@@ -5008,8 +5008,8 @@ class VirtualWorldEngine:
     def agent_task_control(self, session_id: str) -> dict[str, Any]:
         return subsystems_for(self).action_agent.agent_task_control(session_id)
 
-    def request_agent_task_control(self, session_id: str, *, cancel: bool=False, amend: str='') -> dict[str, Any]:
-        return subsystems_for(self).action_agent.request_agent_task_control(session_id, cancel=cancel, amend=amend)
+    def request_agent_task_control(self, session_id: str, *, cancel: bool=False, amend: str='', task_id: str='') -> dict[str, Any]:
+        return subsystems_for(self).action_agent.request_agent_task_control(session_id, cancel=cancel, amend=amend, task_id=task_id)
 
     def agent_artifact_base(self) -> Path:
         return subsystems_for(self).action_agent.agent_artifact_base()

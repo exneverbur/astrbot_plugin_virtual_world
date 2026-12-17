@@ -43,8 +43,7 @@ async def generate(
     blocked_actions = prompt.blocked_actions
     # 时间线打点（用户 m30538：34.4s 那段拆不开）：``llm_start`` 落在
     # "提示词拼好、真正发请求"之前，``llm_done`` 用 finally 保证模型返回或
-    # 抛错都打上。于是 reply_start→llm_start = 拼提示词与预取，
-    # llm_start→llm_done = 调模型，llm_done→reply_done = 动作与写库。
+    # 抛错都打上。其余准备、委托、续接与写库在各自边界单独计时。
     # 一次回复可能重问（continue），``_mark_timeline`` 只留第一次，量的是主回复。
     self._mark_timeline(ctx, "llm_start")
     # 用户 m09264：**这一轮新的模型请求就从这里开始**。她别的出口（追问、
@@ -195,11 +194,12 @@ async def parse_plan(
     ctx = turn.ctx
     node_id, blocked_actions = prompt.node_id, prompt.blocked_actions
     say_limit, generation_context = prompt.say_limit, prompt.generation_context
+    from .. import group_catalogue
+    win = group_catalogue.available(ctx.session_id, ctx.user_id)
+    allowed = self._parseable_action_ids(node_id, blocked=blocked_actions)
     parsed = parse_action_payload(
         raw,
-        available_actions=self._parseable_action_ids(
-            node_id, blocked=blocked_actions
-        ),
+        available_actions=allowed | {group_catalogue.ACTION} if win else allowed,
         valid_nodes=set(self.world.node_map()),
         max_actions=self.world.limits.max_actions_per_message,
         max_messages=say_limit,
@@ -216,6 +216,22 @@ async def parse_plan(
         for item in parsed.actions
         if not (item.type == "say" and not item.messages)
     ]
+    lookups = [item for item in actions if item.type == group_catalogue.ACTION]
+    if win and lookups:
+        # Resolve a read-only directory request outside the session lock and bind
+        # just the resulting speech to the normal delivery decision.
+        if any(item.type == 'agent_task' for item in actions):
+            actions = [item for item in actions if item not in lookups]
+        else:
+            ok, text = await self._await_cancellable(ctx.session_id,
+                group_catalogue.answer(self, win, lookups[0].params),
+                what='查询群文件', timeout=REPLY_LLM_WAIT_SECONDS)
+            if not ok or not text or self.cancel_pending(ctx.session_id):
+                return ReplyOutcome(ok=False, error='群文件查询已中止或未取得有效回复')
+            actions = [PlannedAction(type='say', messages=[text])]
+            parsed.silent = False
+            parsed.warnings = []
+        parsed.actions = actions
     # 动作被丢弃 / 不可用 / 目标不认识 / 干脆没给动作：同槽位再问一次，
     # 只让它把这一轮的 JSON 修正重写（硬上限一次）。超时、异常、再解析失败
     # 都退回上面这份结果——重写只许变好，不许变差。

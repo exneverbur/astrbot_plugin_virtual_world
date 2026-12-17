@@ -1,4 +1,4 @@
-"""Local-only CLI transports. No shell, remote transport, or web-supplied executable."""
+"""Local-only CLI transports. No shell or remote transport."""
 from __future__ import annotations
 
 import asyncio
@@ -7,21 +7,23 @@ import os
 import secrets
 import time
 from pathlib import Path
-import shutil
 import signal
 import subprocess
 import tempfile
 from typing import Any, Callable
 import json
 
+from .agent_cli_discovery import local_command, path_hint
+from .agent_cli_models import codex_config, validate_effort
 from .agent_tools import ARTIFACT_WRITE_TOOL, TIER_ARTIFACT, TIER_CODE
-from .ports import AgentRunResult
+from .ports import AgentRunResult, AgentStepRecord
 
 EXECUTOR_NAMES = {"astrbot": "AstrBot 官方 Agent", "codex": "Codex", "dsh": "DeepSeek Harness"}
 LOCAL_EXECUTORS = ("codex", "dsh")
 SETTINGS_KEY = "agent-executor-settings-v1"
+DSH_QUOTA_MESSAGE = "DSH 当前模型的账户余额不足或额度已用尽（QUOTA），请检查账户余额或更换模型。"
 MAX_LINE = 1024 * 1024
-MAX_RUN_SECONDS = 900
+MAX_RUN_SECONDS = 3600  # 本地进程硬上限，实际时限取与单次任务预算的较小值。
 # Windows text-artifact compatibility uses Codex' --output-last-message file.
 # Keep the transport bounded by bytes, not the old 16,000-character event preview.
 MAX_TEXT_ARTIFACT_BYTES = 4 * 1024 * 1024
@@ -74,9 +76,10 @@ def settings_from(value: Any) -> dict[str, Any]:
         effort = str(row.get('reasoning_effort') or '').strip()
         if len(model) > 128 or any(ord(ch) < 32 for ch in model):
             model = ''
-        if kind != 'codex' or effort not in ('minimal', 'low', 'medium', 'high', 'xhigh'):
+        if not re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', effort):
             effort = ''
-        models[kind] = {'provider': provider, 'model': model, 'reasoning_effort': effort}
+        models[kind] = {'provider': provider, 'model': model, 'reasoning_effort': effort,
+                        'cli_path': str(row.get('cli_path') or '').strip().strip('"')}
     guidance = str(value.get('routing_prompt') or '').strip()[:4000]
     enabled = value.get("enabled") if isinstance(value.get("enabled"), list) else []
     enabled = [kind for kind in LOCAL_EXECUTORS if kind in enabled]
@@ -139,40 +142,100 @@ def read_native_output(path: Path) -> str:
     return content
 
 
-def local_command(kind: str) -> tuple[tuple[str, ...], dict[str, str]]:
-    """Use an explicit absolute path, PATH, or the fixed installed DSH launcher."""
-    if kind not in LOCAL_EXECUTORS:
-        raise ValueError("未知的本地执行器")
-    setting = str(os.environ.get(f"SOLIS_{kind.upper()}_CLI", "") or "").strip()
-    path = Path(setting) if setting else Path(shutil.which(kind) or "")
-    if not setting and kind == "dsh" and os.name == "nt" and not path.is_file():
-        path = Path.home() / "AppData/Local/Programs/DeepSeek Harness/resources/runtime/cli/bin/dsh.cmd"
-    if not path.is_absolute() or not path.is_file():
-        return (), {}
-    try:
-        path = path.resolve(strict=True)
-    except (OSError, ValueError, RuntimeError):
-        return (), {}
-    if os.name == "nt":
-        if kind == "dsh" and path.name.lower() == "dsh.cmd" and path.parent.parts[-4:] == ("resources", "runtime", "cli", "bin"):
-            resources = path.parents[3]
-            executable = resources.parent / "DeepSeek Harness.exe"
-            entry = resources / "app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js"
-            if executable.is_file() and (resources / "app.asar").is_file():
-                return (str(executable), "--expose-internals", str(entry)), {"ELECTRON_RUN_AS_NODE": "1"}
-            return (), {}
-        if path.suffix.lower() != ".exe":
-            return (), {}
-    elif not os.access(path, os.X_OK):
-        return (), {}
-    return (str(path),), {}
+def checked_options(kind, raw):
+    if not isinstance(raw, dict):
+        raise ValueError('执行器设置无效。')
+    row = settings_from({'models': {kind: raw}})['models'][kind]
+    for key in ('model', 'provider', 'reasoning_effort', 'cli_path'):
+        value = raw.get(key, '')
+        if not isinstance(value, str) or any(ord(ch) < 32 for ch in value):
+            raise ValueError('执行器设置包含无效字符。')
+        if key in ('model', 'provider', 'reasoning_effort') and value.strip() and not row[key]:
+            raise ValueError('模型或推理强度无效。')
+    if kind == 'dsh' and '/' in raw.get('model', '') and not row['provider']:
+        raise ValueError('请填写有效的提供方标识。')
+    if row['model'].startswith('-') or (kind == 'dsh' and row['provider'] and not row['model']):
+        raise ValueError('请填写有效的模型标识。')
+    manual = row['cli_path']
+    if manual and (len(manual) > 1024 or not local_command(kind, manual)[0]):
+        raise ValueError('此路径不可用。' + path_hint(kind))
+    validate_effort(kind, row)
+    return row
 
 
-def probe_local_version(kind: str) -> dict[str, Any]:
+def local_workspace(data_dir):
+    if not data_dir or not Path(data_dir).is_absolute():
+        raise ValueError('本地执行器缺少可用的插件数据目录')
+    return (Path(data_dir) / 'local_agent_workspaces').resolve()
+
+
+def _codex_restrictions(config):
+    flags = []
+    for key in ('features.hooks', 'features.apps', 'features.plugins',
+                'sandbox_workspace_write.network_access'):
+        flags.extend(('-c', key + '=false'))
+    flags.extend(('-c', 'sandbox_workspace_write.writable_roots=[]', '-c', 'notify=[]'))
+    servers = config.get('mcp_servers', {})
+    if not isinstance(servers, dict):
+        raise ValueError('请检查 Codex 的 MCP 配置。')
+    for server in servers:
+        if not re.fullmatch(r'[a-zA-Z0-9_-]+', server):
+            raise ValueError('请检查 Codex 的 MCP 名称配置。')
+        flags.extend(('-c', f'mcp_servers.{server}.enabled=false'))
+    return flags
+
+
+def _codex_args(policy, model, effort, *, reflection=False):
+    flags = ['--ignore-user-config']
+    if not reflection:
+        _, config = codex_config()
+        # Native provider authentication stays inside Codex. Never copy credentials to argv.
+        if config.get('model_provider') not in (None, '', 'openai'):
+            flags = _codex_restrictions(config)
+        else:
+            model = model or config.get('model')
+            effort = effort or config.get('model_reasoning_effort')
+    if model and (not isinstance(model, str) or model.startswith('-')):
+        raise ValueError('请检查 Codex 模型设置。')
+    if model:
+        flags.extend(('--model', model))
+    if effort:
+        flags.extend(('-c', 'model_reasoning_effort=' + json.dumps(effort)))
+    return ('exec', *flags, '-c', 'approval_policy="never"', '--sandbox', policy,
+            '--skip-git-repo-check', '--ephemeral', '--json', '-')
+
+
+def _dsh_args(policy, model, provider, effort, *, directory=None, live=False):
+    args = ('headless', '--json', '--permission-mode', policy, '--approval-policy', 'never', '-')
+    config = {k: v for k, v in [('model', model), ('provider', provider), ('reasoningEffort', effort)] if v}
+    if not config and not live:
+        return args, None
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', prefix='solis-model-',
+                                     suffix='.yml', dir=directory, delete=False) as stream:
+        path = Path(stream.name)
+        try:
+            if live:
+                from .agent_cli_live import dsh_patch
+                stream.write(dsh_patch())
+                if config:
+                    stream.write('- id: agent-default-model\n  config: ' + json.dumps(config) + '\n')
+            else:
+                json.dump([{'id': 'agent-default-model', 'config': config}], stream, ensure_ascii=False)
+        except OSError:
+            stream.close()
+            path.unlink(missing_ok=True)
+            raise
+    return (args[0], '--patch', str(path), *args[1:]), path
+
+
+def probe_local_version(kind: str, manual='') -> dict[str, Any]:
     """Only run the installed CLI's version flag. Never return stdout or local paths."""
-    command, extra = local_command(kind)
+    return _probe_version(kind, *local_command(kind, manual))
+
+
+def _probe_version(kind, command, extra):
     if not command:
-        return {"ok": False, "reason": "宿主未找到可用的 CLI，请检查命令路径。"}
+        return {"ok": False, "reason": "CLI 不可用，请自动搜索或手动指定。" + path_hint(kind)}
     try:
         result = subprocess.run(
             (*command, "--version"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -189,20 +252,27 @@ def probe_local_version(kind: str) -> dict[str, Any]:
     return {"ok": True, "version": version[1].decode("ascii")}
 
 
-async def probe_local_connection(kind: str, registry=None) -> dict[str, Any]:
-    """Verify the configured CLI/model can obtain a response without accessing task files."""
-    version = await asyncio.to_thread(probe_local_version, kind)
-    if not version.get("ok"):
+async def probe_local_connection(kind: str, registry=None, *, options=None, workspace=None) -> dict[str, Any]:
+    """Probe the current draft without changing settings or enabling the executor."""
+    model_settings = options if options is not None else getattr(registry, 'models', {}).get(kind, {})
+    launcher = await asyncio.to_thread(local_command, kind, model_settings.get('cli_path', ''))
+    version = await asyncio.to_thread(_probe_version, kind, *launcher)
+    if not version.get('ok'):
         return version
     try:
-        model_settings = getattr(registry, "models", {}).get(kind, {}) if registry is not None else {}
-        return await _probe_local_model(kind, version["version"], model_settings)
+        result = await _probe_local_model(kind, version["version"], model_settings, *launcher)
+        if result.get('ok') and kind == 'codex' and os.name == 'nt':
+            from .agent_codex_windows import probe
+            result['workspace_backend'] = await probe(*launcher, workspace) or 'unverified'
+        return result
     except (OSError, ValueError, RuntimeError):
         return {"ok": False, "reason": "无法安全启动连接测试。"}
 
 
 def _probe_model_result(events: RunEvents, token: str, returncode: int | None, version: str,
                         elapsed_ms: int) -> dict[str, Any]:
+    if events.error == "quota":
+        return {"ok": False, "reason": DSH_QUOTA_MESSAGE}
     if events.error == "missing_credential":
         return {"ok": False, "reason": "未检测到可用的模型登录。"}
     if returncode != 0 or not events.ok or events.failed or events.text.strip() != token:
@@ -210,43 +280,23 @@ def _probe_model_result(events: RunEvents, token: str, returncode: int | None, v
     return {"ok": True, "version": version, "latency_ms": elapsed_ms}
 
 
-async def _probe_local_model(kind: str, version: str, model_settings=None) -> dict[str, Any]:
-    command, extra = local_command(kind)
-    if not command:
-        return {"ok": False, "reason": "未找到可用的本地执行器。"}
+async def _probe_local_model(kind, version, model_settings, command, extra) -> dict[str, Any]:
     token = "SOLIS-CHECK-" + secrets.token_hex(6)
     prompt = f"仅回复这一串校验码，不要添加其他内容：{token}"
     model_settings = model_settings if isinstance(model_settings, dict) else {}
     model = str(model_settings.get("model") or "").strip()
     provider = str(model_settings.get("provider") or "").strip()
     effort = str(model_settings.get("reasoning_effort") or "").strip()
-    args = (("exec", "--ignore-user-config", "-c", 'approval_policy="never"', "--sandbox", "read-only",
-             "--skip-git-repo-check", "--ephemeral", "--json", "-") if kind == "codex" else
-            ("headless", "--json", "--permission-mode", "read-only", "--approval-policy", "never", "-"))
-    if kind == "codex" and model:
-        args = (*args[:-1], "--model", model, "-")
-    if kind == "codex" and effort:
-        args = (*args[:-1], "-c", f'model_reasoning_effort="{effort}"', "-")
-    patch_file = None
-    if kind == "dsh" and model:
-        try:
-            patch_file = Path(tempfile.mkstemp(prefix="solis-model-check-", suffix=".yml")[1])
-            config = {"model": model}
-            if provider:
-                config["provider"] = provider
-            patch_file.write_text(json.dumps([{"id": "agent-default-model", "config": config}], ensure_ascii=False), encoding="utf-8")
-            args = (args[0], "--patch", str(patch_file), *args[1:])
-        except OSError:
-            return {"ok": False, "reason": "无法准备本次 DSH 模型设置。"}
-    def cleanup_patch():
-        if patch_file is not None:
-            patch_file.unlink(missing_ok=True)
     env = {**os.environ, **extra}
     if kind != "dsh":
         env.pop("DEEPSEEK_API_KEY", None)
     started = time.perf_counter()
     events = RunEvents(kind)
     with tempfile.TemporaryDirectory(prefix="solis-connection-check-") as workdir:
+        if kind == 'codex':
+            args = _codex_args('read-only', model, effort)
+        else:
+            args, _ = _dsh_args('read-only', model, provider, effort, directory=workdir)
         try:
             if os.name == "nt":
                 proc = await _start_windows((*command, *args), workdir, env)
@@ -257,7 +307,6 @@ async def _probe_local_model(kind: str, version: str, model_settings=None) -> di
                     start_new_session=True, limit=MAX_LINE,
                 )
         except (OSError, NotImplementedError):
-            cleanup_patch()
             return {"ok": False, "reason": "无法启动本地执行器。"}
 
         async def collect() -> None:
@@ -277,7 +326,6 @@ async def _probe_local_model(kind: str, version: str, model_settings=None) -> di
             await asyncio.wait_for(collect(), timeout=45)
             await asyncio.wait_for(proc.wait(), timeout=3)
         except asyncio.TimeoutError:
-            cleanup_patch()
             return {"ok": False, "reason": "模型连接测试超时。"}
         finally:
             if proc.returncode is None:
@@ -297,8 +345,89 @@ async def _probe_local_model(kind: str, version: str, model_settings=None) -> di
 
     result = _probe_model_result(events, token, proc.returncode, version,
                                  round((time.perf_counter() - started) * 1000))
-    cleanup_patch()
     return result
+
+
+def _native_turn(kind, args, native_id):
+    """仅使用本任务由 CLI 返回的会话 ID，永不选择最近会话。保留本次执行权限。"""
+    if kind == 'codex':
+        flags = tuple(arg for arg in args[:-1] if arg != '--ephemeral')
+        if not native_id:
+            return (*flags, '-')
+        if not re.fullmatch(r'[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}', native_id):
+            raise ValueError('invalid thread')
+        return (*flags, 'resume', native_id, '-')
+    if not native_id:
+        return args
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}', native_id):
+        raise ValueError('invalid session')
+    return (*args[:-1], '--session-id', native_id, '-')
+
+
+class _CliProgress:
+    """Only project public step boundaries and tool names, never commands or query payloads."""
+
+    def __init__(self, request):
+        self.request = request
+        self.serial = 0
+        self.pending: dict[str, AgentStepRecord] = {}
+
+    async def _start(self, call_id: str, name: str, kind: str) -> None:
+        if call_id in self.pending or len(self.pending) >= 200:
+            return
+        self.serial += 1
+        stamp = time.time()
+        self.pending[call_id] = AgentStepRecord(tool=name, kind=kind, started_at=stamp, progress_key=self.serial)
+        await self.request.on_progress(self.serial, kind, name, stamp)
+
+    async def _finish(self, call_id: str, ok: bool) -> None:
+        record = self.pending.pop(call_id, None)
+        if record is None:
+            return
+        record.finished_at = time.time()
+        record.ok = ok
+        await self.request.on_step(record)
+
+    async def consume(self, event: dict[str, Any]) -> None:
+        kind = event.get('type')
+        if kind in ('item.started', 'item.completed'):
+            item = event.get('item')
+            if not isinstance(item, dict):
+                return
+            name = {'web_search': '网页搜索', 'command_execution': '执行命令',
+                    'file_change': '修改文件', 'mcp_tool_call': '调用 MCP 工具'}.get(item.get('type'))
+            call_id = item.get('id')
+            if not name or not isinstance(call_id, str) or not 0 < len(call_id) <= 512:
+                return
+            await self._start(call_id, name, 'tool')
+            if kind == 'item.completed':
+                await self._finish(call_id, item.get('status') not in ('failed', 'error')
+                                   and item.get('exit_code') in (None, 0) and not item.get('error'))
+            return
+        phase = event.get('phase') if kind == 'status' else None
+        # A DSH step includes both the model and its tools. The first visible response
+        # or tool call ends model latency. A failed step can end before turn_end.
+        if phase == 'step_start':
+            await self._finish('', True)
+            await self._start('', '模型请求', 'model')
+        elif kind == 'text':
+            await self._finish('', True)
+        elif kind in ('tool_call', 'tool_result'):
+            call_id = event.get('callId')
+            if not isinstance(call_id, str) or not 0 < len(call_id) <= 512:
+                return
+            if kind == 'tool_call':
+                await self._finish('', True)
+                name = event.get('tool')
+                if not isinstance(name, str) or not re.fullmatch(r'[\w.:/-]{1,128}', name):
+                    name = 'DSH 工具'
+                await self._start(call_id, name, 'tool')
+            elif event.get('status') in ('completed', 'error'):
+                await self._finish(call_id, event['status'] == 'completed')
+        elif phase == 'turn_end' or kind == 'final':
+            reason = event.get('reason')
+            if isinstance(reason, dict):
+                await self._finish('', reason.get('kind') == 'completed')
 
 
 class RunEvents:
@@ -308,21 +437,37 @@ class RunEvents:
         self.kind = kind
         self.ok = False
         self.failed = False
+        self.diagnostics = 0
         self.text = ""
         self.error = ""
         self.turn = 0
         self.last_text = ""
+        self.native_id = ""
 
     def consume(self, event: dict[str, Any]) -> tuple[int, str] | None:
         kind = event.get("type")
         text = None
+        if ((self.kind == 'codex' and kind == 'thread.started') or
+                (self.kind == 'dsh' and kind in ('session', 'final'))):
+            value = event.get('thread_id' if self.kind == 'codex' else 'sessionId')
+            if isinstance(value, str) and value:
+                if self.native_id and self.native_id != value:
+                    self.failed = True
+                self.native_id = value
         if self.kind == "codex":
             if kind == "turn.started":
                 self.turn += 1
+                self.ok = False
+                self.text = ""
             elif kind == "turn.completed":
                 self.ok = True
-            elif kind in ("turn.failed", "error"):
+            elif kind == "turn.failed":
                 self.failed = True
+            elif kind == "error":
+                # An intermediate stream diagnostic can precede a successful retry.
+                # Require a subsequent completion, a final answer AND a clean exit.
+                self.diagnostics += 1
+                self.ok = False
             elif kind == "item.completed":
                 item = event.get("item")
                 if isinstance(item, dict) and item.get("type") == "agent_message":
@@ -334,17 +479,21 @@ class RunEvents:
                 self.turn += 1
             elif kind == "text":
                 text = event.get("text")
-            elif kind == "final":
+            elif kind == "final" or (kind == "status" and event.get("phase") == "turn_end"):
                 reason = event.get("reason")
-                self.ok = isinstance(reason, dict) and reason.get("kind") == "completed"
-                self.failed = not self.ok
                 error = reason.get("error") if isinstance(reason, dict) else None
-                if isinstance(error, dict) and error.get("code") == "MISSING_CREDENTIAL":
-                    self.error = "missing_credential"
-                if self.ok and isinstance(event.get("text"), str):
-                    self.text = event["text"][:16000]
-                    if not self.last_text:
-                        text = self.text
+                if isinstance(error, dict):
+                    if error.get("code") == "QUOTA" or error.get("status") == 402:
+                        self.error = "quota"
+                    elif error.get("code") == "MISSING_CREDENTIAL":
+                        self.error = "missing_credential"
+                if kind == "final":
+                    self.ok = isinstance(reason, dict) and reason.get("kind") == "completed"
+                    self.failed = self.failed or not self.ok or bool(self.error)
+                    if self.ok and isinstance(event.get("text"), str):
+                        self.text = event["text"][:16000]
+                        if self.text != self.last_text:
+                            text = self.text
         if isinstance(text, str) and text.strip():
             self.last_text = text[:16000]
             return self.turn or 1, self.last_text
@@ -363,7 +512,7 @@ def _stop_process(proc: asyncio.subprocess.Process) -> None:
 
 
 class LocalCliExecutor:
-    """One-shot CLI runs; neither adapter claims native approvals or live steering."""
+    """Run native turns when available, otherwise use the original single-shot transport."""
 
     def __init__(self, kind: str, root: Callable[[], str], *, enabled: bool, model_settings=None):
         self.executor_id = kind
@@ -373,20 +522,52 @@ class LocalCliExecutor:
         self.provider = str(model_settings.get('provider') or '')
         self.model = str(model_settings.get('model') or '')
         self.reasoning_effort = str(model_settings.get('reasoning_effort') or '')
-        self.command, self.env = local_command(kind)
+        self.cli_path = model_settings.get('cli_path', '')
+        self.refresh_launcher(*local_command(kind, self.cli_path))
         self._active: dict[str, asyncio.subprocess.Process] = {}
         self._stopped: set[str] = set()
-        self.available = bool(self.command and enabled)
-        self.capabilities = frozenset({"start_task", "cancel_task"} if self.available else ())
+        self._live = {}
+        self._verified_workspace = None
 
     async def workspace_for_session(self, _session_id: str) -> Path:
-        root = self._root()
-        if not root or not Path(root).is_absolute():
-            raise ValueError("本地执行器缺少可用的插件数据目录")
-        return Path(root) / "local_agent_workspaces"
+        return local_workspace(self._root())
+
+    async def probe_workspace(self):
+        if os.name != 'nt' or self.executor_id != 'codex' or not self.available:
+            return ''
+        from .agent_codex_windows import probe
+        try:
+            root = local_workspace(self._root())
+            home, _ = codex_config()
+            config = home / 'config.toml'
+            key = (self.command, root, config, config.stat().st_mtime_ns if config.is_file() else None,
+                   Path(self.command[0]).stat().st_mtime_ns)
+            cached = self._verified_workspace
+            if cached and cached[0] == key and time.monotonic() < cached[1]:
+                return cached[2]
+            backend = await probe(self.command, self.env, root)
+            if backend:
+                self._verified_workspace = (key, time.monotonic() + 180, backend)
+            return backend
+        except (OSError, ValueError, RuntimeError):
+            return ''
+
+    def refresh_launcher(self, command, env):
+        self.command, self.env = command, env
+        self.available = bool(command and self.enabled)
+        self.capabilities = frozenset({'start_task', 'cancel_task', 'dialogue'} if self.available else ())
 
     def send_instruction(self, task_id: str, text: str) -> bool:
+        # Legacy synchronous runner contract cannot represent an async receipt.
         return False
+
+    def instruction_open(self, task_id):
+        channel = self._live.get(task_id)
+        return bool(channel and channel.open)
+
+    def offer_instruction(self, task_id, note):
+        channel = self._live.get(task_id)
+        return channel.offer(note) if channel else None
 
     def cancel_task(self, task_id: str) -> bool:
         proc = self._active.get(task_id)
@@ -401,6 +582,22 @@ class LocalCliExecutor:
         return True
 
     async def start_task(self, request: Any) -> AgentRunResult:
+        started = time.monotonic()
+        native = getattr(request, 'live_instructions', False) is True
+        result = await self._run_task(request, native=native)
+        if result is not None:
+            return result
+        # Only a failed *pre-submission* handshake can reach this branch.
+        remaining = min(request.total_seconds or MAX_RUN_SECONDS, MAX_RUN_SECONDS) - (time.monotonic() - started)
+        if remaining <= 0:
+            return AgentRunResult(error='local_executor_timeout')
+        return await self._run_task(request, native=False, remaining=remaining)
+
+    async def _run_task(self, request, *, native, remaining=None):
+        from .agent_cli_live import LiveTurn, ProtocolError, ScopeError
+        binary = Path(self.command[0]) if self.command else None
+        if self.enabled and (not binary or (binary.is_absolute() and not binary.is_file())):
+            self.refresh_launcher(*await asyncio.to_thread(local_command, self.executor_id, self.cli_path))
         command = self.command
         task_dir = request.workspace
         if not self.available or not task_dir or TIER_CODE not in request.allowed_tools.values():
@@ -417,18 +614,38 @@ class LocalCliExecutor:
         reflection = getattr(request, 'reflection', False) is True
         if reflection and (policy != 'read-only' or write or request.text_artifact_name or request.internal_handlers):
             return AgentRunResult(error='local_executor_not_authorized')
+        dialogue = None if reflection else getattr(request, 'dialogue', None)
+        if not isinstance(dialogue, dict):
+            dialogue = None
+        native_id = (dialogue or {}).get('native_id', '')
+        if dialogue is not None:
+            try:
+                _native_turn(self.executor_id, ('-',), native_id)
+            except (ValueError, TypeError):
+                return AgentRunResult(error='dialogue_unavailable')
+            if native_id and dialogue.get('cwd') != str(task_dir):
+                return AgentRunResult(error='dialogue_unavailable')
+        if self.executor_id == 'codex' and request.text_artifact_name:
+            # SOLIS owns all writes in text-delivery mode.
+            policy = 'read-only'
+        live = None
+        if native and dialogue is not None and Path(command[0]).is_absolute():
+            live = LiveTurn(self, request, policy)
         native_output = None
         if self.executor_id == "codex":
-            # In text-delivery mode SOLIS owns the write; the worker needs no file access.
-            if request.text_artifact_name:
-                policy = "read-only"
-            args = ("exec", "--ignore-user-config", "-c", 'approval_policy="never"', "--sandbox", policy,
-                    "--skip-git-repo-check", "--ephemeral", "--json", "-")
-            if self.model:
-                args = (*args[:-1], "--model", self.model, "-")
-            if self.reasoning_effort:
-                args = (*args[:-1], "-c", f'model_reasoning_effort="{self.reasoning_effort}"', "-")
-            if request.text_artifact_name and write and os.name == 'nt':
+            try:
+                from .agent_codex_windows import allow_mxc, server_args
+                backend = (getattr(request, 'codex_backend', '') if os.name == 'nt'
+                           and policy == 'workspace-write' and not reflection else '')
+                if live:
+                    args = server_args(policy, backend)
+                else:
+                    args = _codex_args(policy, self.model, self.reasoning_effort, reflection=reflection)
+                    if backend == 'mxc' and allow_mxc(codex_config()[1]):
+                        args = (*args[:-1], '-c', 'windows.sandbox="mxc"', '-')
+            except ValueError as exc:
+                return AgentRunResult(error='local_executor_config_failed', final_text=str(exc))
+            if not live and request.text_artifact_name and write and os.name == 'nt':
                 # CLI writes only its final result to an exclusive staging file, never a user-provided path.
                 folder = Path(task_dir) / 'intermediate'
                 if folder.resolve() != folder or not folder.is_dir():
@@ -436,21 +653,20 @@ class LocalCliExecutor:
                 with tempfile.NamedTemporaryFile(dir=folder, delete=False, suffix='.json') as stream:
                     native_output = Path(stream.name)
                 args = (*args[:-1], '--output-last-message', str(native_output), '-')
+            patch_file = None
         else:
-            args = ("headless", "--json", "--permission-mode", policy, "--approval-policy", "never", "-")
-        patch_file = None
-        if self.executor_id == "dsh" and self.model:
             try:
-                fd, patch_name = tempfile.mkstemp(prefix="solis-model-", suffix=".yml")
-                with os.fdopen(fd, "w", encoding="utf-8") as patch_stream:
-                    config = {"model": self.model}
-                    if self.provider:
-                        config["provider"] = self.provider
-                    patch_stream.write(json.dumps([{"id": "agent-default-model", "config": config}], ensure_ascii=False))
-                patch_file = Path(patch_name)
-                args = (args[0], "--patch", str(patch_file), *args[1:])
+                args, patch_file = _dsh_args(policy, self.model, self.provider, self.reasoning_effort, live=bool(live))
             except OSError:
-                return AgentRunResult(error="local_executor_config_failed", final_text="无法准备本次 DSH 模型设置。")
+                if live:
+                    return None
+                return AgentRunResult(error='local_executor_config_failed', final_text='无法准备本次 DSH 模型设置。')
+        if dialogue is not None and not (live and live.codex):
+            args = _native_turn(self.executor_id, args, native_id)
+        # DSH headless reads workspace files; Codex can also receive original image bytes.
+        images = getattr(request,'input_images',())
+        if self.executor_id == 'codex' and not live and not reflection and isinstance(images,tuple) and images:
+            args = (*args[:-1], *(f'--image={path}' for path in images), '-')
         try:
             env = {**os.environ, **self.env}
             if reflection:
@@ -461,12 +677,14 @@ class LocalCliExecutor:
                     args = (*args[:-1], '--ignore-rules', '-c', 'features.shell_tool=false', '-')
             if self.executor_id != "dsh":
                 env.pop("DEEPSEEK_API_KEY", None)
+            line_limit = 6 * MAX_TEXT_ARTIFACT_BYTES + MAX_LINE if live and live.codex else MAX_LINE
             if os.name == "nt":
-                proc = await _start_windows(command + args, task_dir, env)
+                options = {'limit': line_limit} if line_limit != MAX_LINE else {}
+                proc = await _start_windows(command + args, task_dir, env, **options)
             else:
                 proc = await asyncio.create_subprocess_exec(*command, *args, cwd=task_dir,
                     env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL, start_new_session=True, limit=MAX_LINE)
+                    stderr=asyncio.subprocess.DEVNULL, start_new_session=True, limit=line_limit)
         except (OSError, NotImplementedError):
             if patch_file is not None:
                 patch_file.unlink(missing_ok=True)
@@ -477,6 +695,15 @@ class LocalCliExecutor:
         if request.cancel_requested():
             self.cancel_task(request.task_id)
         events = RunEvents(self.executor_id)
+        progress = (_CliProgress(request) if not reflection
+                    and getattr(request, 'on_step', None) and getattr(request, 'on_progress', None) else None)
+
+        async def observe(event):
+            observed = events.consume(event)
+            if observed and request.on_text:
+                await request.on_text("assistant", observed[0], observed[1])
+            if progress:
+                await progress.consume(event)
 
         async def drive() -> None:
             async def feed() -> None:
@@ -488,6 +715,14 @@ class LocalCliExecutor:
                 finally:
                     proc.stdin.close()
 
+            if live:
+                await asyncio.wait_for(live.connect(proc), 15)
+                if request.cancel_requested() or request.task_id in self._stopped:
+                    return
+                self._live[request.task_id] = live
+                async for event in live.stream():
+                    await observe(event)
+                return
             writer = asyncio.create_task(feed())
             try:
                 async for raw in proc.stdout:
@@ -495,9 +730,9 @@ class LocalCliExecutor:
                         event = json.loads(raw)
                     except (ValueError, UnicodeError):
                         continue
-                    observed = events.consume(event) if isinstance(event, dict) else None
-                    if observed and request.on_text:
-                        await request.on_text("assistant", observed[0], observed[1])
+                    if not isinstance(event, dict):
+                        continue
+                    await observe(event)
                 await proc.wait()
                 await writer
             finally:
@@ -506,10 +741,17 @@ class LocalCliExecutor:
 
         try:
             # Cap unattended runs even if the legacy budget is unlimited.
-            await asyncio.wait_for(drive(), min(request.total_seconds or MAX_RUN_SECONDS, MAX_RUN_SECONDS))
-            if request.task_id in self._stopped:
+            await asyncio.wait_for(drive(), remaining or min(request.total_seconds or MAX_RUN_SECONDS, MAX_RUN_SECONDS))
+            if request.task_id in self._stopped or request.cancel_requested():
                 return AgentRunResult(cancelled=True)
+            if native_id and events.native_id != native_id:
+                return AgentRunResult(error='dialogue_unavailable')
             final_text = events.text
+            rpc_completed = live and live.codex
+            if rpc_completed and request.text_artifact_name:
+                final_text = live.final_text
+                if len(final_text.encode('utf-8')) > MAX_TEXT_ARTIFACT_BYTES:
+                    return AgentRunResult(error='artifact_validation_failed')
             if native_output is not None:
                 # The event stream is a progress channel and historically clipped at 16k.
                 # Codex's output-last-message file is the authoritative complete response.
@@ -517,16 +759,41 @@ class LocalCliExecutor:
                     final_text = read_native_output(native_output)
                 except (OSError, UnicodeError, ValueError):
                     return AgentRunResult(error='artifact_validation_failed')
-            if proc.returncode == 0 and events.ok and not events.failed and final_text.strip():
+            if (rpc_completed or proc.returncode == 0) and events.ok and not events.failed and final_text.strip():
+                if dialogue is not None and events.native_id:
+                    dialogue.update(native_id=events.native_id, cwd=str(task_dir))
                 return AgentRunResult(ok=True, final_text=final_text)
+            if events.error == "quota":
+                return AgentRunResult(error="dsh_quota_exhausted", final_text=DSH_QUOTA_MESSAGE)
             if events.error == "missing_credential":
                 return AgentRunResult(error="dsh_missing_credential", final_text="DSH headless 缺少当前模型凭据；请在 AstrBot 同一运行账号下的 DSH 模型设置中配置后重试。")
+            if self.executor_id == 'codex':
+                # Keep bounded protocol facts for diagnosis, never stderr, commands or account data.
+                status = '明确失败或会话不一致' if events.failed else '已完成' if events.ok else '未确认完成'
+                source = 'Codex' if rpc_completed else f'Codex 退出码 {proc.returncode}'
+                detail = (f'{source}，轮次{status}，'
+                          f'最终回复{"非空" if final_text.strip() else "为空"}，异常事件 {events.diagnostics} 次。')
+                return AgentRunResult(error='local_executor_failed', final_text=detail)
             return AgentRunResult(error="local_executor_failed", final_text="本地 CLI 未返回成功终态，请检查本机登录及 CLI 设置。")
-        except asyncio.TimeoutError:
-            return AgentRunResult(error="local_executor_timeout", final_text="本地 CLI 超时，未自动重跑。")
-        except ValueError:
+        except (asyncio.TimeoutError, ValueError, ProtocolError, OSError, KeyError, TypeError, AttributeError) as exc:
+            if request.task_id in self._stopped or request.cancel_requested():
+                return AgentRunResult(cancelled=True)
+            if isinstance(exc, ScopeError):
+                return AgentRunResult(error='dialogue_unavailable', final_text='执行器返回的会话或授权不一致，未派单。')
+            if live and not live.submitted:
+                return None
+            if isinstance(exc, asyncio.TimeoutError):
+                return AgentRunResult(error="local_executor_timeout", final_text="本地 CLI 超时，未自动重跑。")
+            if live:
+                return AgentRunResult(error='local_executor_failed', final_text='执行连接中断或回执不完整，未自动重跑。')
+            if not isinstance(exc, ValueError):
+                raise
             return AgentRunResult(error="local_executor_output_limit", final_text="本地 CLI 输出单行超限，已结束执行。")
         finally:
+            if live:
+                live.close()
+                self._live.pop(request.task_id, None)
+                proc.stdin.close()
             if native_output is not None and native_output.resolve() == native_output:
                 try:
                     native_output.unlink(missing_ok=True)
@@ -556,7 +823,7 @@ class LocalCliExecutor:
                 pass
 
 
-async def _start_windows(args, cwd, env):
+async def _start_windows(args, cwd, env, *, limit=MAX_LINE):
     from .agent_windows_job import WindowsJob
 
     job = WindowsJob()
@@ -564,7 +831,7 @@ async def _start_windows(args, cwd, env):
     try:
         proc = await asyncio.create_subprocess_exec(*args, cwd=cwd, env=env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, limit=MAX_LINE)
+            stderr=asyncio.subprocess.DEVNULL, limit=limit)
         # Attach before sending the task. If nested jobs are forbidden, fail closed.
         job.assign(proc.pid)
         proc.solis_job = job

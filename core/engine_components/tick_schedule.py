@@ -2973,48 +2973,27 @@ class TickScheduleSubsystem(
             # 没有模型，或者根本不知道她上一句说了什么：这一轮不追。
             # 以前这里回一句写死的「在吗？」，跟人设无关，几天下来就是复读机。
             return {"text": "", "expects_reply": None}
-        persona_text = await self._persona_text(state.session_id)
-        _cell, say_limit, style_text = self.style_for(state, state.session_id)
-        blocked_actions = self._hidden_actions(state)
-        # 追问走**主模型、完整人设与最近聊天**（用户 m28852）：以前这里是一个
-        # 只有"她那句话 + 过了几分钟"的独立小提示词，写出来的话既不像她、也接不上
-        # 刚才聊到哪。现在用和"续说"同一套系统提示词，只是把现场说明换成追问那句。
-        system_prompt = await self._autonomous_system_prompt(
-            state,
-            home=state.session_id,
-            say_limit=say_limit,
-            style_text=style_text,
-            blocked_actions=blocked_actions,
-            persona_text=persona_text,
-        )
-        # 立刻取走（下面还有 await）：这一轮回复的现场就是刚渲染出来的那一份
-        scene_block = str(getattr(self.prompts, "last_runtime_block", "") or "")
-        # 真正给模型的是追问自己的提示词（现场写实）；契约只有一个。
-        # 她在等回音的时候通常已经空下来了（手上有事的那一拍会推后），所以"此刻"
-        # 先取手上的动作，没有就退到她所在的场景——留一个空块，模型只能另起一件事。
-        doing = self._event_current_action_line(state)
-        if not doing:
-            node = self.world.node_map().get(str(state.node_id or ""))
-            doing = self.prompts.scene_compact(node) if node is not None else ""
+        from .speech_context import for_speech
+
+        current = str(item.get('session_id') or state.session_id)
+        context = await for_speech(self, state, current)
+        if context is None:
+            return {"text": "", "expects_reply": None}
         contract, prompt = self.prompts.build_wait_reply_prompt(
             said=said,
             minutes=waited_minutes,
             attempt=attempt,
             total=max_times,
-            doing=doing,
+            doing=context.doing,
         )
-        # 契约必须真的送到模型手里：以前这个函数的 system 段返回了却没人用，
-        # 用户提示词末句还写着「按上面的 JSON 输出」——上面的 JSON 根本不存在。
-        system_prompt = system_prompt + "\n\n# 这一轮的输出格式\n" + contract
-        # 现场放在 user 最前（用户 m21391）：追问最容易出的毛病就是
-        # "隔了十分钟却不知道现在几点、她手上在干什么"。
-        prompt = self._with_scene(prompt, scene_block)
+        system_prompt = context.persona + "\n\n# 这一轮的输出格式\n" + contract
+        prompt = context.scene + "\n\n" + prompt
         # 用户 m08857：这句追问是在这之前就开始准备的。等的这段时间里要是对方（或
         # 群里任何人）说了新话，这句追问就过期了——不追、不扣次数，等下一次再说。
         started_at = self._now()
         try:
             reply = await self._ask_llm(
-                state.session_id,
+                current,
                 system_prompt,
                 prompt,
                 call_kind="autonomous",
@@ -3023,7 +3002,7 @@ class TickScheduleSubsystem(
         except Exception as exc:
             self._log("debug", f"追问那句话没生成出来：{exc}")
             return {"text": "", "expects_reply": None}
-        if self.new_request_since(state.session_id, started_at):
+        if self.new_request_since(current, started_at):
             self._log("debug", "准备追问这会儿有人说了新话：这句追问作废")
             return {"text": "", "expects_reply": None}
         if not str(reply or "").strip():

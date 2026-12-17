@@ -65,16 +65,31 @@ def _intention_state_label(state: str) -> str:
 # 单条消息时间线的打点名 → 中文（每一段量的是"从上一个点到这里"花了多久）
 TIMELINE_SPAN_LABELS: dict[str, str] = {
     "hook": "安静期（路由/宿主排队）",
+    "intake_context": "构建消息上下文",
+    "intake_done": "门禁与消息登记",
     "reply_lock": "VW 等待期（等上一条回复）",
-    "reply_start": "拿到锁→开跑",
-    # 用户 m30538：reply_done 原来把"等锁 + 拼提示词 + 调模型 + 动作 + 写库"全包住，
-    # 34.4s 拆不开。补两个点后，这三段依次是：
-    #   reply_start → llm_start  = 拼提示词与预取
-    #   llm_start  → llm_done    = 调模型
-    #   llm_done   → reply_done  = 执行动作与写库
+    "reply_start": "回复准备",
+    "media_ready": "接收消息与缓存新图",
+    "vision_ready": "历史图片与视觉快照",
+    "question_checked": "待确认事项核对",
+    "task_control": "在途任务意图判断",
+    "preflight_done": "对话门禁与求助处理",
+    "batch_ready": "等待连发与整理消息",
+    "recall_ready": "记忆、知识与表情预选",
+    "topics_ready": "话题检索",
+    "runtime_ready": "现场与技能资料",
+    "plan_ready": "合并重试与动作解析",
+    "dispatch_start": "派单前动作与权限核对",
+    "dispatch_ready": "委托规划与资料分配",
+    "inputs_start": "构建分工与任务清单",
+    "inputs_ready": "取件与确认准备",
+    "actions_done": "执行动作与即时发送",
+    "meme_followup": "表情包续接模型",
+    "state_saved": "记录对话与保存状态",
     "llm_start": "拼提示词与预取",
     "llm_done": "调模型",
-    "reply_done": "动作与写库",
+    "reply_done": "动作与写库",  # 旧版聚合记录
+    "reply_finish": "回复收尾",
     "send_start": "动作完→开始发",
     "send_done": "发送",
 }
@@ -558,6 +573,10 @@ def _render_body(
     if kind == "engagement":
         return f"进入安静期：{_clip(detail.get('reason'), 80)}"
 
+    if kind == 'agent_control':
+        labels = {'amend': '补充要求', 'cancel': '取消', 'replan': '重新规划', 'clarify': '待澄清',
+                  'first': '调整顺序', 'defer': '延期', 'withhold': '暂停发送'}
+        return '任务 · ' + labels.get(detail.get('operation'), '操作') + '：' + _clip(detail.get('reason'), 100)
     if kind == "takeover_failed":
         # 接管没生效：这一条她没说话（不交回主人格），原因写在这儿供排查
         reason = _clip(detail.get("reason"), 60) or "没有对外输出"
@@ -593,7 +612,7 @@ def _render_body(
             return head
         parts = [
             f"{TIMELINE_SPAN_LABELS.get(key, key)} {value:.1f}s"
-            for key, value in measured
+            for key, value in measured if value >= 0.05
         ]
         return head + ("　" + "｜".join(parts) if parts else "")
 

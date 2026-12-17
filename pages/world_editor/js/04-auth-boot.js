@@ -129,6 +129,7 @@ function toggleTheme() {
 }
 
 async function loadAll(options = {}) {
+  const revision = ui.editRevision;
   setSaveState("加载中…");
   try {
     const [config, tools, defaults] = await Promise.all([
@@ -136,6 +137,8 @@ async function loadAll(options = {}) {
       apiGet("tools"),
       apiGet("defaults"),
     ]);
+    // 加载期间发生了新编辑，不能用旧回执覆盖草稿。
+    if (revision !== ui.editRevision) return;
     ui.config = config;
     ui.tools = tools.tools || [];
     ui.defaults = defaults || { actions: {}, captions: {} };
@@ -145,6 +148,7 @@ async function loadAll(options = {}) {
     // 配置提醒（config.warnings）不再 toast：读盘时发现的问题每次进站、每次保存都来
     // 一遍，弹窗关不掉还挡视线。改成常驻横幅，见 renderToolWarnings。
     renderEverything();
+    ui.agent.executorForm?.syncWorld();
     setSaveState("已加载");
     await refreshMigrations({ prompt: options.promptMigrations !== false });
   } catch (error) {
@@ -1176,12 +1180,38 @@ async function saveAll() {
   };
   ui.saving = true;
   setSaveState("保存中…");
-  // 逐段回执：世界 / 日程 / 会话各自成败，**不再用一句"保存失败"盖住已经生效的那段**
+  // 按域提交和回执；先完成执行器校验和风险确认，再写入任何配置。
   const parts = [];
   const warnings = [];
   try {
+    const executorForm = ui.agent.executorForm;
+    let updatedExecutors;
+    if (dirtyDomains.includes("executors")) {
+      try {
+        if (!executorForm) throw Error("请重新打开执行器设置。");
+        payloads.executors = await executorForm.prepare(payloads.world);
+      } catch (error) {
+        const reason = String(error.message || error);
+        const message = `执行器设置：${reason} 本次改动尚未保存。`;
+        setSaveState(message);
+        toast(message);
+        return { ok:false, parts:[{domain:"executors", label:"执行器设置", ok:false, error:reason}], warnings, editLost:false };
+      }
+      if (!payloads.executors) {
+        setSaveState(`已取消保存（${dirtyDomainText()}）`);
+        return { ok:false, cancelled:true, parts, warnings, editLost:false };
+      }
+    }
     const allAttempts = [
       ["world", "世界配置", () => apiPost("config/world", { world: payloads.world })],
+      ["executors", "执行器设置", async () => {
+        // 执行器权限要按刚保存的世界配置核对主人账号。
+        if (parts.some(part => part.domain === "world" && !part.ok))
+          throw Error("世界配置未保存，执行器设置未提交");
+        updatedExecutors = await apiPost("agent/executors/save", payloads.executors);
+        if (!updatedExecutors?.ok) throw Error(updatedExecutors?.reason || "未收到执行器保存回执");
+        return updatedExecutors;
+      }],
       ["schedules", "日程", () => apiPost("config/schedules", { schedules: payloads.schedules })],
       ["sessions", "会话", () => apiPost("config/sessions", { sessions: payloads.sessions })],
     ];
@@ -1203,12 +1233,13 @@ async function saveAll() {
         parts.push({ domain, label, ok: false, error: String((error && error.message) || error) });
       }
     }
-    const failed = parts.filter((item) => !item.ok);
-    // 三段都失败就不必热加载（没东西生效）
+    // 执行器接口即时生效，不需要重载世界。
     let reloadWarnings = [];
-    if (parts.some((item) => item.ok)) {
+    const needsReload = parts.some(item => item.ok && item.domain !== "executors");
+    if (needsReload) {
       try {
         const reloadResult = await apiPost("reload", {});
+        if (reloadResult?.ok === false) throw Error(reloadResult.reason || "配置重载失败");
         reloadWarnings = (reloadResult && reloadResult.warnings) || [];
       } catch (error) {
         parts.push({
@@ -1219,23 +1250,19 @@ async function saveAll() {
         });
       }
     }
-    warnings.push(...toolActionWarnings());
+    const failed = parts.filter((item) => !item.ok);
+    if (needsReload) warnings.push(...toolActionWarnings());
     // 成功的域从"脏"里移掉；失败 / 没提交的留着重试
     const savedOk = new Set(
       parts.filter((item) => item.ok && item.domain !== "reload").map((item) => item.domain),
     );
-    Array.from(ui.dirtyDomains || []).forEach((key) => {
-      if (savedOk.has(key)) ui.dirtyDomains.delete(key);
-    });
-    // 脏标记只在"提交之后没人再改"时才清；期间改过的保留，绝不 loadAll 覆盖
-    if (!failed.length && (ui.editRevision || 0) === revision) {
-      ui.dirty = false;
-      ui.dirtyTabs.clear();
-      ui.dirtyDomains.clear();
-    } else if (failed.length) {
-      ui.dirty = true;
-      dirtyDomains.forEach((key) => ui.dirtyDomains.add(key));
+    for (const key of savedOk) {
+      if (ui.domainRevisions.get(key) > revision) continue;
+      ui.dirtyDomains.delete(key);
+      if (key === "world") ui.dirtyTabs.clear();
+      if (key === "executors") executorForm.apply(updatedExecutors);
     }
+    ui.dirty = ui.dirtyDomains.size > 0;
     renderSettingsTabs();
     const submitted = parts.filter((item) => item.domain !== "reload").map((item) => item.label);
     const summary = failed.length
@@ -1243,14 +1270,14 @@ async function saveAll() {
         (parts.some((item) => item.ok)
           ? `；已生效：${parts.filter((item) => item.ok).map((item) => item.label).join("、")}`
           : "")
-      : `已保存并生效（${submitted.join("、")}）`;
+      : `已保存并生效（${submitted.join("、")}）` + (ui.dirty ? `；仍有未保存的改动（${dirtyDomainText()}）` : "");
     setSaveState(summary);
     // 缩图与动图是"下一张才生效"的：保存成功后单独说一句，别让人以为页面上写着就已经变了
     // 保存失败时保留标记，等真的写进配置再提示一次
     const memeScalePending = !!ui.memeScalePending && !failed.length;
     if (!failed.length) ui.memeScalePending = false;
     toast(
-      failed.length
+      failed.length || ui.dirty
         ? summary
         : warnings.length
           ? `已保存并生效，提醒：${warnings.join("；")}`
@@ -1263,7 +1290,7 @@ async function saveAll() {
                 : "已保存并生效",
     );
     // 只在"提交之后没人再改"时才整体重载：否则会把刚打的新内容冲掉
-    if ((ui.editRevision || 0) === revision) {
+    if (needsReload && !failed.length && !ui.dirty && (ui.editRevision || 0) === revision) {
       // 保存后不许因为「还有旧配置可升级」再弹一次窗：这一批条目进站时已经问过了
       await loadAll({ promptMigrations: false });
       // 临时会话的规则存在 world 里：保存完顺手把列表一起回显（到期状态/轮数）

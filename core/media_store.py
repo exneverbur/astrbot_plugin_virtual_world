@@ -149,6 +149,14 @@ def caption_key(media_id: str, model_id: str, prompt_version: str, schema_versio
 # 数据结构
 # --------------------------------------------------------------------------- #
 
+def source_key(source: str) -> str:
+    """Inline URLs are payloads, not metadata. Index them without duplicating the image."""
+    value = str(source or '')
+    if value[:7].lower().startswith(('base64:', 'data:')):
+        return 'inline-sha256:' + hashlib.sha256(value.encode('utf-8', 'surrogatepass')).hexdigest()
+    return value
+
+
 @dataclass
 class MediaAsset:
     """一条媒体资产的元数据。
@@ -196,12 +204,10 @@ class MediaAsset:
             media_id = str(data.get("media_id") or "")
             if not looks_like_media_id(media_id):
                 return None
-            sources = [str(s) for s in (data.get("sources") or []) if str(s)]
-            source = str(data.get("source") or "")
-            if source and source not in sources:
-                sources.insert(0, source)
-            if not source and sources:
-                source = sources[0]
+            # Upgrade legacy manifests in memory. Persist on the next normal atomic save.
+            refs = [data.get('source'), *(data.get('sources') or [])]
+            sources = list(dict.fromkeys(source_key(s) for s in refs if s))
+            source = sources[0] if sources else ''
             pins = [str(p) for p in (data.get("pins") or []) if str(p)]
             return cls(
                 media_id=media_id,
@@ -633,7 +639,7 @@ class MediaStore:
             )
         media_id = content_id(payload)
         now = float(self._clock())
-        src = str(source or "")
+        src = source_key(source)
 
         with self._lock:
             existing = self._assets.get(media_id)
@@ -764,7 +770,7 @@ class MediaStore:
         为它维护一张反向索引（还要处理 pin / 淘汰 / 多来源）不划算。
         """
 
-        want = str(source or "").strip()
+        want = source_key(str(source or "").strip())
         if not want:
             return None
         with self._lock:

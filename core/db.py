@@ -1486,6 +1486,21 @@ class Database:
     def expire_agent_waiting_task(self, task_id: str, **kwargs: Any) -> dict[str, Any] | None:
         return self.repos.agent_knowledge.expire_agent_waiting_task(task_id, **kwargs)
 
+    def enqueue_agent_batch(self, tasks, *, now):
+        return self.repos.agent_knowledge.enqueue_agent_batch(tasks, now=now)
+
+    def agent_queue_rows(self, **kwargs):
+        return self.repos.agent_knowledge.agent_queue_rows(**kwargs)
+
+    def claim_agent_queued(self, *args):
+        return self.repos.agent_knowledge.claim_agent_queued(*args)
+
+    def attach_agent_queue(self, *args, **kwargs):
+        return self.repos.agent_knowledge.attach_agent_queue(*args, **kwargs)
+
+    def edit_agent_queue(self, *args, **kwargs):
+        return self.repos.agent_knowledge.edit_agent_queue(*args, **kwargs)
+
     def save_agent_task(self, task: Mapping[str, Any], *, now: Any=0.0) -> dict[str, Any] | None:
         return self.repos.agent_knowledge.save_agent_task(task, now=now)
 
@@ -1497,6 +1512,12 @@ class Database:
 
     def list_agent_task_text(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
         return self.repos.agent_knowledge.list_agent_task_text(*args, **kwargs)
+
+    def load_agent_dialogue(self, *args: Any) -> str | None:
+        return self.repos.agent_knowledge.load_agent_dialogue(*args)
+
+    def save_agent_dialogue(self, *args: Any) -> bool:
+        return self.repos.agent_knowledge.save_agent_dialogue(*args)
 
     def purge_agent_task_text(self) -> None:
         self.repos.agent_knowledge.purge_agent_task_text()

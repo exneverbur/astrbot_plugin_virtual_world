@@ -19,6 +19,9 @@ from pydantic import (
 
 from .defaults import (
     DEFAULT_AGENT_MAX_STEPS,
+    DEFAULT_AGENT_TOTAL_SECONDS,
+    DEFAULT_AGENT_TOOL_TIMEOUT,
+    DEFAULT_INDEX_BATCH_SECONDS,
     DEFAULT_AGENT_TASKS_PER_HOUR,
     DEFAULT_CAPTION_PROMPT,
     DEFAULT_FORWARD_PROMPT,
@@ -3029,7 +3032,7 @@ class TopicRetrievalConfig(Permissive):
     index_request_timeout_seconds: float = 20.0
     """后台索引单次嵌入请求最多等多久（秒）：不占回复路径，给足余量。"""
 
-    index_batch_seconds: int = 30
+    index_batch_seconds: int = DEFAULT_INDEX_BATCH_SECONDS
     """后台一批索引最多跑多少秒（不占回复路径）。"""
 
     index_batch_size: int = 16
@@ -3435,30 +3438,20 @@ class AgentConfig(Permissive):
     既不注册工具也不开任务，与 Agent 总开关是两件事。
     """
 
-    # ---- B3：执行器自己的预算（以前这几项只有 topics.retrieval 一份，Agent 页
-    # 显示的和执行器实际用的不是一回事；接线后「先读 agent 自己的、缺了再回退
-    # retrieval」，所以这里的默认值与 retrieval 那几个保持一致，老存档不吃惊）。
     max_steps: int = DEFAULT_AGENT_MAX_STEPS
-    """一次任务最多**做成**几步（每一步 = 一次工具调用）。
+    """官方 Agent 单次执行的步数上限，一步可包含多个工具调用。"""
 
-    默认 32（用户 2026-10-22 定：128 步的 token 成本没人买单，5 步又走不完一件
-    像样的活）。计数口径是"做成的步"——失败 / 被拒 / 超时的步不占额度，另有一道
-    尝试次数闸兜住死循环（见 ``agent_tasks.attempt_limit_for``）。
-    """
-
-    query_total_seconds: float = 600.0
-    """一次任务的**总**耗时上限（秒）：到点就收尾，不半路扔下她。
-
-    默认 10 分钟（用户 m25774：180 秒太短，写一份东西、跑几步工具根本不够）。
-    单次调用仍由 ``request_timeout_seconds`` 单独夹住，所以整件事的预算放宽
-    不会让一次卡死的请求拖住全程。
-    """
+    query_total_seconds: float = DEFAULT_AGENT_TOTAL_SECONDS
+    """单次执行总时限（秒），包含模型等待与工具执行。"""
 
     extension_grace_seconds: float = 900.0
     """执行时间用完后等待主人确认续时的秒数。"""
 
-    request_timeout_seconds: float = 60.0
-    """单次调用（工具 / 规划模型）的超时（秒）。"""
+    request_timeout_seconds: float = DEFAULT_AGENT_TOOL_TIMEOUT
+    """官方 Agent 单次工具调用超时（秒），不限制单次模型推理。"""
+
+    max_parallel_tasks: int = 3
+    """每个会话组同时执行的任务数（1–8）。"""
 
     tasks_per_hour: int = DEFAULT_AGENT_TASKS_PER_HOUR
     """同一个会话每小时最多开几个任务（0 = 不许开）。"""
@@ -5128,6 +5121,7 @@ FIELD_LABELS: dict[str, str] = {
     "agent.max_steps": "一个任务最多几步",
     "agent.query_total_seconds": "一个任务最多跑多久（秒）",
     "agent.request_timeout_seconds": "单次调用超时（秒）",
+    "agent.max_parallel_tasks": "最大并行任务数",
     "agent.tasks_per_hour": "每小时最多开几个任务",
     "agent.code_runs_per_task": "一个任务最多跑几次代码（0 = 不限）",
     "agent.artifact_max_bytes": "单个产物字节上限",

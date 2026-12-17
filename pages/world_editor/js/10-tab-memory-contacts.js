@@ -159,7 +159,7 @@ async function clearAll(kind) {
 }
 
 const LOG_CATEGORY_GROUPS = {
-  chat: new Set(["reply", "plan", "bot_message", "user_message", "bot_spoke", "follow_up", "dm_send", "poke"]),
+  chat: new Set(["reply", "agent_control", "plan", "bot_message", "user_message", "bot_spoke", "follow_up", "dm_send", "poke"]),
   action: new Set([
     "action", "action_start", "action_done", "tool", "tool_call", "tool_result", "command", "command_call",
     "command_result", "search", "search_sources", "weather", "vision", "image_reaction", "pause", "resume",
@@ -171,7 +171,7 @@ const LOG_CATEGORY_GROUPS = {
   ]),
   event: new Set(["event", "event_choice", "event_check", "event_result", "help", "event_idle"]),
   memory: new Set(["consolidate", "recall_start", "recall_done", "remember", "memory_superseded", "nickname"]),
-  warn: new Set(["trouble", "delivery_skip", "extreme", "event_blocked"]),
+  warn: new Set(["trouble", "takeover_failed", "delivery_skip", "extreme", "event_blocked"]),
 };
 
 const LOG_CATEGORY_LABELS = {

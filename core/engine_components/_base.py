@@ -1161,6 +1161,7 @@ class TickOutcome:
     agent_chain_round: int = 0
     agent_last_task_id: str = ""
     agent_review_active: bool = False
+    agent_review_changes: dict[str, Any] = field(default_factory=dict)
     agent_report_id: str = ""
     agent_report_delegated: bool = False
     agent_quality: dict[str, Any] = field(default_factory=dict)
@@ -1386,6 +1387,7 @@ class ReplyOutcome:
     live_messages: list[str] = field(default_factory=list)
     """已经**当场发出去**的几句（慢动作之前先说的）：调用方别再发一遍。"""
 
+    task_control_reply: bool = False
     live_sent: bool = False
     """这一轮是不是已经即时发过话了：收尾那条就不用再引用她的消息。"""
 

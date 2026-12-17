@@ -50,7 +50,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
-from .defaults import DEFAULT_AGENT_MAX_STEPS, default_actions, default_profile
+from .defaults import (
+    DEFAULT_AGENT_MAX_STEPS,
+    DEFAULT_AGENT_TOTAL_SECONDS,
+    DEFAULT_AGENT_TOOL_TIMEOUT,
+    default_actions,
+    default_profile,
+)
 from .models import (
     BUILTIN_ACTION_UPDATES,
     DEFAULT_SCHEDULE_NAMES,
@@ -91,13 +97,17 @@ AGENT_BUDGET_STALE: tuple[tuple[dict[str, float], str], ...] = (
     ),
     (
         {"query_total_seconds": 180.0, "request_timeout_seconds": 60.0},
-        "上一版（单次请求 60 秒 / 整件事 180 秒）",
+        "旧版（单次工具 60 秒 / 单次任务 180 秒）",
+    ),
+    (
+        {"query_total_seconds": 600.0, "request_timeout_seconds": 60.0},
+        "上一版（单次工具 60 秒 / 单次任务 10 分钟）",
     ),
 )
 #: 当前这一档（`core/defaults.py` 里的 agent 段是同一份口径）
 AGENT_BUDGET_TARGET: dict[str, float] = {
-    "query_total_seconds": 600.0,
-    "request_timeout_seconds": 60.0,
+    "query_total_seconds": DEFAULT_AGENT_TOTAL_SECONDS,
+    "request_timeout_seconds": DEFAULT_AGENT_TOOL_TIMEOUT,
 }
 #: 最初那版发出去的步数默认值：只有正好等于它的才算「还是我们发的默认」
 AGENT_OLD_MAX_STEPS = 5
@@ -471,11 +481,11 @@ def _agent_items(raw: dict[str, Any]) -> list[MigrationItem]:
                 title="Agent 任务预算",
                 field_path="agent",
                 before=stale_label,
-                after="单次请求 60 秒 / 整件事 10 分钟",
+                after="单次工具 120 秒 / 单次任务 30 分钟",
                 reversible=True,
                 kind=KIND_GROUP,
                 label="Agent 的时间预算",
-                note="一档比一档长：最初那版连一次规划都等不完。",
+                note="总时限包括模型等待，工具超时仅限制单次工具调用。",
                 writes={
                     f"agent.{name}": value
                     for name, value in AGENT_BUDGET_TARGET.items()
@@ -489,15 +499,15 @@ def _agent_items(raw: dict[str, Any]) -> list[MigrationItem]:
                 id="agent:budgets",
                 title="Agent 任务预算",
                 field_path="agent",
-                before=f"单次请求 {_fmt(current_timeout)} 秒 / 整件事 {_fmt(current_query)} 秒",
-                after="单次请求 60 秒 / 整件事 10 分钟",
+                before=f"单次工具 {_fmt(current_timeout)} 秒 / 单次任务 {_fmt(current_query)} 秒",
+                after="单次工具 120 秒 / 单次任务 30 分钟",
                 reversible=True,
                 kind=KIND_CONFLICT,
                 label="Agent 的时间预算",
                 note=(
-                    f"你改过：单次请求 {_fmt(current_timeout)} 秒 / "
-                    f"整件事 {_fmt(current_query)} 秒；"
-                    "新默认：单次请求 60 秒 / 整件事 10 分钟"
+                    f"你改过：单次工具 {_fmt(current_timeout)} 秒 / "
+                    f"单次任务 {_fmt(current_query)} 秒；"
+                    "新默认：单次工具 120 秒 / 单次任务 30 分钟"
                 ),
                 writes={
                     f"agent.{name}": value
@@ -507,7 +517,7 @@ def _agent_items(raw: dict[str, Any]) -> list[MigrationItem]:
             )
         )
     steps = _number(section.get("max_steps"))
-    if steps == AGENT_OLD_MAX_STEPS:
+    if steps in (AGENT_OLD_MAX_STEPS, 32):
         items.append(
             MigrationItem(
                 id="agent:max_steps",
@@ -518,7 +528,7 @@ def _agent_items(raw: dict[str, Any]) -> list[MigrationItem]:
                 reversible=True,
                 kind=KIND_UPGRADE,
                 label="Agent 一次任务最多几步",
-                note="一步 = 一次工具调用，5 步两步就掐断。",
+                note="官方 Agent 每步可包含多个工具调用。",
                 default_on=True,
             )
         )

@@ -554,13 +554,16 @@ class AstrBotVision:
         store = engine.media_store()
         manifest = store.manifest()
         # 清单加载顺序不代表使用顺序；同来源多份内容优先最近使用且文件有效的资产。
+        from ..core.media_store import source_key
+        wanted = {source_key(source): source for source in sources}
         by_source: dict[str, str] = {}
         for media_id, asset in sorted(
             manifest.items(),
             key=lambda item: (float(item[1].get("last_used_at") or 0), float(item[1].get("created_at") or 0)),
             reverse=True,
         ):
-            relevant = [source for source in asset.get("sources", []) if source in sources and source not in by_source]
+            relevant = [wanted[key] for source in asset.get("sources", [])
+                        if (key := source_key(source)) in wanted and wanted[key] not in by_source]
             if relevant and engine.media_file_source(media_id):
                 for source in relevant:
                     by_source[source] = media_id

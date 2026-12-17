@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import inspect
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Protocol
 
 from . import agent_tasks as ledger
@@ -32,6 +32,10 @@ class ExecutionRequest:
     text_artifact_name: str = ""
     permission: str = "workspace-write"
     reflection: bool = False
+    input_images: tuple[str, ...] = ()
+    dialogue: dict[str, Any] | None = None
+    live_instructions: bool = False
+    codex_backend: str = ""
 
 
 class TaskExecutor(Protocol):
@@ -61,7 +65,7 @@ class AstrBotExecutor:
                 params = inspect.signature(run).parameters
             except (TypeError, ValueError):
                 params = {}
-            capabilities.update({"on_step", "on_progress", "cancel_requested", "on_text"}.intersection(params))
+            capabilities.update({"on_step", "on_progress", "cancel_requested", "on_text", "dialogue", "input_images"}.intersection(params))
             if callable(getattr(runner, "follow_up", None)):
                 capabilities.add("send_instruction")
             if callable(getattr(runner, "request_stop", None)):
@@ -71,7 +75,7 @@ class AstrBotExecutor:
     async def start_task(self, request: ExecutionRequest) -> AgentRunResult:
         if not self.available:
             return AgentRunResult(used_official_runner=False, error="no_agent_runner")
-        callbacks = {key: getattr(request, key) for key in ("on_step", "on_progress", "cancel_requested", "on_text")
+        callbacks = {key: getattr(request, key) for key in ("on_step", "on_progress", "cancel_requested", "on_text", "dialogue", "input_images")
                      if key in self.capabilities}
         return await self.runner.run_task(
             session_id=request.session_id, task_id=request.task_id, goal=request.goal,
@@ -96,6 +100,12 @@ class Execution:
     session_id: str
     executor: TaskExecutor | None
     phase: str = "queued"
+    pending_inputs: dict | None = None
+    requester: str = ''
+    inbound: dict = field(default_factory=dict, repr=False)
+    replacement: Any = field(default=None, repr=False)
+    superseded_by: str = ''
+    stop_delivery: bool = False
 
     async def start_task(self, request: ExecutionRequest) -> AgentRunResult:
         if (self.phase != "queued" or not self.executor or
@@ -105,22 +115,25 @@ class Execution:
         try:
             return await self.executor.start_task(request)
         finally:
-            self.phase = "finishing"
+            self.phase = 'settling' if self.requester else 'finishing'
 
     @property
     def can_cancel(self) -> bool:
-        return self.phase == "queued" or bool(
+        return self.phase in ("queued", "settling") or bool(
             self.phase == "running" and self.executor
             and {"cancel_task", "cancel_requested"} & self.executor.capabilities
         )
 
     @property
     def can_instruct(self) -> bool:
-        return bool(self.phase == "running" and self.executor and "send_instruction" in self.executor.capabilities)
+        if self.phase != 'running' or not self.executor or self.replacement or self.superseded_by:
+            return False
+        probe = getattr(self.executor, 'instruction_open', None)
+        return bool('send_instruction' in self.executor.capabilities or probe and probe(self.task_id))
 
     def control(self, operation: str, text: str = "") -> str:
         # 排队取消由引擎消费。追加要求不能冒充审批、回答问题或恢复执行。
-        if self.phase == "queued" and operation == "cancel_task":
+        if self.phase in ("queued", "settling") and operation == "cancel_task":
             return "queued"
         if self.phase != "running" or self.executor is None:
             return "inactive"
@@ -156,6 +169,7 @@ class ExecutorRegistry:
         self.legacy = True
         self.text_epoch = 0
         self.clarifications: dict[tuple[str, str], dict] = {}
+        self.downloads: dict[tuple[str, str], Any] = {}
 
     def configure(self, raw: Any, root: Callable[[], str]) -> dict[str, Any]:
         settings = settings_from(raw)
@@ -267,8 +281,12 @@ class ExecutorRegistry:
         if key in self._active:
             raise ValueError("任务已有执行器绑定")
         execution = Execution(key, str(task["session_id"]), self.resolve(ledger.executor_id_of(task)))
+        execution.requester = str(ledger.checkpoint_of(task).get('requested_by') or '')
         self._active[key] = execution
         return execution
+
+    def in_session(self, session: str) -> tuple[Execution, ...]:
+        return tuple(ex for ex in self._active.values() if ex.session_id == session)
 
     def active(self, task_id: str) -> Execution | None:
         return self._active.get(task_id)
@@ -307,13 +325,13 @@ class ExecutorRegistry:
     def resolve_approval(self, session_id: str, task_id: str, approval_id: str = "", decision: str = "") -> str:
         return self._native(session_id, task_id, "resolve_approval", approval_id, decision)
 
-    async def get_status(self, session_id: str, task_id: str) -> dict[str, Any] | None:
+    async def get_status(self, session_id: str, task_id: str, *, detail: bool = False) -> dict[str, Any] | None:
         if not session_id.strip() or not task_id.strip():
             return None
         row = await self._db.call("get_agent_task", task_id)
         if not row or row.get("session_id") != session_id or row.get("task_id") != task_id:
             return None
-        return ledger.task_view(row)
+        return ledger.task_view(row, detail=detail)
 
     async def get_events(self, session_id: str, task_id: str) -> list[dict[str, Any]] | None:
         """持久化变化按序排列，附最近步骤快照；不返回原始参数、摘要或检查点。"""

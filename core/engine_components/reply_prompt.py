@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from dataclasses import dataclass, field
@@ -166,20 +167,23 @@ def _turn_notes(
         )
         if steer_lead_text:
             extra_notes = [*(extra_notes or []), steer_lead_text]
+    from .. import group_catalogue
+    if group_catalogue.available(ctx.session_id, ctx.user_id):
+        extra_notes = [*(extra_notes or []), group_catalogue.HINT]
     return extra_notes, steer_gate
 
 
-async def prepare_prompt(
-    self: ReplySubsystem, turn: ReplyTurn, state: WorldState, retry: RetryState,
-    history: list[dict[str, Any]] | None,
-) -> ReplyPrompt:
-    """由调用方持有会话锁。一次性取现场、引用编号和候选，不能挪到模型返回后。"""
-    ctx, batch = turn.ctx, turn.batch
-    decision_id, input_event_ids = turn.decision_id, turn.input_event_ids
-    node = self.node(state.node_id) or self.node(self.default_node_id())
-    extra_notes, steer_gate = _turn_notes(self, turn, state, retry)
+async def _recall_for_reply(self: ReplySubsystem, state: WorldState, ctx):
+    """Fetch independent context concurrently; join all readers before leaving the state lock."""
+    async def presets():
+        try:
+            return await self._meme_presets(state, ctx, budget=0.8)
+        except Exception as exc:
+            self._log('debug', f'表情包预选跳过：{exc}')
+            return []
+
     memory_limit = int(self.world.limits.max_think_memory or 8)
-    memories, _mem_block = await self.recall_memories_for_reply(
+    memory = self.recall_memories_for_reply(
         session_id=state.session_id,
         persona_id=ctx.persona_id,
         node_id=state.node_id,
@@ -192,12 +196,32 @@ async def prepare_prompt(
         ),
         source="reply",
     )
-    # 「你查过的事」（用户：「查了某个梗什么意思……聊天记录刷掉她就不记得」）：
-    # 用这一句用户消息去认，命中了才附加那一段（没命中它整段不存在）。
-    knowledge_note = await self._knowledge_note(ctx.text, state)
+    readers = [asyncio.create_task(coro) for coro in (
+        memory, self._knowledge_note(ctx.text, state), self._persona_text(state.session_id), presets(),
+    )]
+    try:
+        return await asyncio.gather(*readers)
+    except BaseException:
+        for task in readers:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*readers, return_exceptions=True)
+        raise
+
+
+async def prepare_prompt(
+    self: ReplySubsystem, turn: ReplyTurn, state: WorldState, retry: RetryState,
+    history: list[dict[str, Any]] | None,
+) -> ReplyPrompt:
+    """由调用方持有会话锁。一次性取现场、引用编号和候选，不能挪到模型返回后。"""
+    ctx, batch = turn.ctx, turn.batch
+    decision_id, input_event_ids = turn.decision_id, turn.input_event_ids
+    node = self.node(state.node_id) or self.node(self.default_node_id())
+    extra_notes, steer_gate = _turn_notes(self, turn, state, retry)
+    (memories, _), knowledge_note, persona_text, meme_presets = await _recall_for_reply(self, state, ctx)
+    self._mark_timeline(ctx, 'recall_ready')
     if knowledge_note:
         extra_notes = [*(extra_notes or []), knowledge_note]
-    persona_text = await self._persona_text(state.session_id)
     # Candidate IDs and proposal sources are explicit, bounded data.
     from ..topic_policy import RequestEvidence
     request_evidence = RequestEvidence(session_id=ctx.session_id, event_id=ctx.event_key,
@@ -206,6 +230,7 @@ async def prepare_prompt(
         usage="reference", request_evidence=request_evidence,
         request_text=ctx.text, request_event_id=ctx.event_key,
         reference_gate=True)
+    self._mark_timeline(ctx, 'topics_ready')
     reply_candidates = reply_query['candidates']
     topic_snapshot = [candidate.topic.to_row() for candidate in reply_candidates]
     snapshot_source_ids = list(dict.fromkeys(source for candidate in reply_candidates for source in candidate.topic.source_event_ids))
@@ -252,6 +277,7 @@ async def prepare_prompt(
             )
         except Exception:
             reply_notes["skills_block"] = ""
+    self._mark_timeline(ctx, 'runtime_ready')
     system_prompt = self.prompts.build_autonomous_system_prompt(
         persona_text=persona_text,
         state=state,
@@ -297,7 +323,7 @@ async def prepare_prompt(
         cold_split=self._cold_split_active(),
         **reply_notes,
     )
-    user_prompt = await _user_prompt(self, turn, state)
+    user_prompt = _user_prompt(self, turn, state, meme_presets)
     node_id = state.node_id
     # 留一份"实际发出去的完整请求"：调试页看的就是它（见 preview_last_reply_request）
     self._remember_prompt_snapshot(
@@ -316,9 +342,9 @@ async def prepare_prompt(
     )
 
 
-async def _user_prompt(self: ReplySubsystem, turn: ReplyTurn, state: WorldState) -> str:
+def _user_prompt(self: ReplySubsystem, turn: ReplyTurn, state: WorldState, meme_presets: list) -> str:
     ctx, batch, decision_id = turn.ctx, turn.batch, turn.decision_id
-    # 立刻取走（后面还要 await 预选表情包等）：这一轮真正该用的现场
+    # 在下一次 await 之前取走：这一轮真正该用的现场
     reply_scene = str(getattr(self.prompts, "last_runtime_block", "") or "")
     # 用户 m10689：引用要能"说编号"就不怕同名/重名（群里两个 yuki）。
     # 编号按这一批的渲染顺序给，同时记进 outcome.quote_index：
@@ -345,12 +371,6 @@ async def _user_prompt(self: ReplySubsystem, turn: ReplyTurn, state: WorldState)
         quote_indexes.pop(next(iter(quote_indexes)), None)
     # 用户 m21077：每轮预选几张表情包，**只给文字清单、不带图**
     # （find_meme 那条路照旧带缩略图，是"准的那一次"）。
-    meme_presets = []
-    try:
-        meme_presets = await self._meme_presets(state, ctx, budget=0.8)
-    except Exception as exc:  # noqa: BLE001 - 预选不该影响回复
-        self._log("debug", f"表情包预选跳过：{exc}")
-        meme_presets = []
     preset_store = getattr(self, "_meme_presets_by_decision", None)
     if preset_store is None:
         preset_store = self._meme_presets_by_decision = {}
