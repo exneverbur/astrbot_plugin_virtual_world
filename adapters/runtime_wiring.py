@@ -175,6 +175,11 @@ class PluginRuntimeWiring(PluginComponent):
             配置里的 provider id；两处都空就是空串（后续级联回退接手）。
         """
 
+        engine = getattr(self, "engine", None)
+        registry = getattr(engine, "agent_executors", None)
+        reg_pid = str(getattr(registry, "astrbot_provider_id", "") or "").strip()
+        if reg_pid:
+            return reg_pid
         config = getattr(self, "config", None)
         if config is not None:
             value = str(config.get("agent_provider_id") or "").strip()

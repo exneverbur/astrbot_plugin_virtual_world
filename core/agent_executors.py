@@ -162,6 +162,7 @@ class ExecutorRegistry:
         self._executors: dict[str, TaskExecutor] = {}
         self._active: dict[str, Execution] = {}
         self.default_id = ledger.DEFAULT_EXECUTOR_ID
+        self.astrbot_provider_id = ""
         self.record_text = True
         self.models = {kind: {"model": "", "reasoning_effort": ""} for kind in LOCAL_EXECUTORS}
         self.routing_prompt = ""
@@ -176,6 +177,7 @@ class ExecutorRegistry:
         for kind in LOCAL_EXECUTORS:
             self.register(LocalCliExecutor(kind, root, enabled=kind in settings["enabled"], model_settings=settings["models"].get(kind)), replace=True)
         self.default_id = settings["default"]
+        self.astrbot_provider_id = settings.get("astrbot_provider_id", "")
         self.models = settings["models"]
         self.routing_prompt = settings["routing_prompt"]
         self.legacy = 'policy' not in settings

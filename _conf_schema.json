@@ -120,8 +120,9 @@
     "default": ""
   },
   "agent_provider_id": {
-    "description": "Agent 模型（她自主干活时用）",
-    "hint": "留空＝使用主模型。此模型用于agent任务执行,建议使用工作能力较强的模型。",
+    "description": "Agent 模型（已迁移至世界编辑器）",
+    "hint": "已迁移至「世界编辑器 → Agent → 执行器设置」的 AstrBot 官方 Agent 卡片中配置，此处已隐藏。",
+    "invisible": true,
     "_special": "select_provider",
     "obvious_hint": false,
     "type": "string",

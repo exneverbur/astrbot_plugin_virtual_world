@@ -9,7 +9,8 @@ import time
 from pathlib import Path
 
 _AGY_CACHE: tuple[float, dict[str, list[str]]] = (0.0, {})
-_AGY_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max']
+_AGY_EFFORT_ORDER = ('none', 'low', 'medium', 'high', 'xhigh', 'max')
+_AGY_SUFFIX_RE = re.compile(r'^(.+)-(none|low|medium|high|xhigh|max)$')
 
 
 def _read(path: Path) -> str:
@@ -121,6 +122,25 @@ def _dsh():
     return current, choices
 
 
+def _agy_group_models(raw_ids: list[str]) -> dict[str, list[str]]:
+    grouped: dict[str, set[str]] = {}
+    plain: list[str] = []
+    for mid in raw_ids:
+        m = _AGY_SUFFIX_RE.match(mid)
+        if m:
+            base, level = m.group(1), m.group(2)
+            grouped.setdefault(base, set()).add(level)
+        else:
+            plain.append(mid)
+    choices: dict[str, list[str]] = {}
+    for base, levels in grouped.items():
+        ordered = [lv for lv in _AGY_EFFORT_ORDER if lv in levels]
+        choices[base] = ordered
+    for mid in plain:
+        choices.setdefault(mid, [])
+    return choices
+
+
 def _agy():
     global _AGY_CACHE
     settings_path = Path.home() / '.gemini/antigravity-cli/settings.json'
@@ -128,7 +148,9 @@ def _agy():
         cfg = json.loads(_read(settings_path)) if settings_path.is_file() else {}
     except (ValueError, RecursionError):
         cfg = {}
-    default = _identifier(cfg.get('model')) if isinstance(cfg, dict) else ''
+    raw_default = _identifier(cfg.get('model')) if isinstance(cfg, dict) else ''
+    m_def = _AGY_SUFFIX_RE.match(raw_default) if raw_default else None
+    default = m_def.group(1) if m_def else raw_default
     now = time.monotonic()
     choices: dict[str, list[str]] = {}
     if _AGY_CACHE[1] and now < _AGY_CACHE[0]:
@@ -136,6 +158,7 @@ def _agy():
     else:
         from .agent_cli_discovery import local_command
         cmd, extra = local_command('agy')
+        raw_ids: list[str] = []
         if cmd:
             try:
                 res = subprocess.run(
@@ -150,22 +173,41 @@ def _agy():
                             continue
                         model_id = _identifier(line.split('\t', 1)[0].split()[0])
                         if model_id:
-                            choices[model_id] = list(_AGY_EFFORTS)
+                            raw_ids.append(model_id)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        if choices:
+        if raw_ids:
+            choices = _agy_group_models(raw_ids)
             _AGY_CACHE = (now + 60.0, {k: list(v) for k, v in choices.items()})
     if not choices:
-        for fallback_id in (
-            'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-high',
-            'gemini-4-carbon-medium', 'gemini-4-carbon-high',
-            'gemini-4-neon-medium', 'gemini-4-neon-high',
-            'gemini-pro-orchestrator',
-        ):
-            choices[fallback_id] = list(_AGY_EFFORTS)
+        choices = {
+            'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+            'gemini-4-carbon': ['low', 'medium', 'high'],
+            'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
+            'gemini-pro-orchestrator-neon': [],
+            'gemini-pro-orchestrator': [],
+            'claude-opus-5-5': ['low', 'medium', 'high'],
+            'claude-sonnet-5-5': ['low', 'medium', 'high'],
+        }
     if default:
-        choices.setdefault(default, list(_AGY_EFFORTS))
+        choices.setdefault(default, [m_def.group(2)] if m_def else [])
     return default, choices
+
+
+def resolve_agy_model(model: str, effort: str) -> tuple[str, str]:
+    """Map grouped base model + effort back to an exact `agy models` ID."""
+    model = str(model or '').strip()
+    effort = str(effort or '').strip()
+    if not model:
+        return '', effort
+    if _AGY_SUFFIX_RE.match(model):
+        return model, ''
+    _, choices = _agy()
+    levels = choices.get(model)
+    if levels:
+        chosen = effort if effort in levels else ('medium' if 'medium' in levels else levels[0])
+        return f'{model}-{chosen}', ''
+    return model, effort
 
 
 def model_catalog(kind):

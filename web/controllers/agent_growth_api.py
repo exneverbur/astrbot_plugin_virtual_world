@@ -26,6 +26,30 @@ from .base import BaseController, _main_override
 
 
 class AgentGrowthController(BaseController):
+    def _astrbot_chat_providers(self) -> list[dict[str, str]]:
+        context = getattr(self, "context", None)
+        getter = getattr(context, "get_all_providers", None)
+        items: list[dict[str, str]] = []
+        seen: set[str] = set()
+        if callable(getter):
+            try:
+                providers = getter() or []
+            except Exception:
+                providers = []
+            for p in providers:
+                try:
+                    meta = p.meta() if callable(getattr(p, "meta", None)) else None
+                    pid = str(getattr(meta, "id", "") or getattr(p, "provider_id", "") or "").strip()
+                    model = str(getattr(meta, "model", "") or getattr(p, "model_name", "") or "").strip()
+                except Exception:
+                    continue
+                if not pid or pid in seen:
+                    continue
+                seen.add(pid)
+                label = f"{pid} ({model})" if model and model not in pid else pid
+                items.append({"id": pid, "label": label})
+        return items
+
     async def _executor_view(self):
         registry = self.engine.agent_executors
         try:
@@ -41,7 +65,12 @@ class AgentGrowthController(BaseController):
                 executor.refresh_launcher(command, env)
             details[kind] = {'path': path, 'hint': path_hint(kind),
                              'catalog': await asyncio.to_thread(model_catalog, kind)}
+        plugin = getattr(self, "plugin", None)
+        getter = getattr(plugin, "_configured_agent_provider_id", None)
+        current_pid = str(registry.astrbot_provider_id or (getter() if callable(getter) else "") or "").strip()
         return {"ok": True, "default": registry.default_id, "record_text": registry.record_text,
+                "astrbot_provider_id": current_pid,
+                "astrbot_providers": self._astrbot_chat_providers(),
                 "items": registry.describe(), "policy": registry.policy, "legacy": registry.legacy,
                 "local": details, "workspace": workspace,
                 "models": registry.models, "routing_prompt": registry.routing_prompt}
@@ -115,7 +144,10 @@ class AgentGrowthController(BaseController):
                 models[kind] = await asyncio.to_thread(checked_options, kind, row)
             except ValueError as exc:
                 return json_response({'ok': False, 'reason': f'{kind}：{exc}'})
-        settings = dict(enabled=enabled, default=default, record_text=True,
+        astrbot_pid = str(payload.get('astrbot_provider_id', self.engine.agent_executors.astrbot_provider_id) or '').strip()
+        if len(astrbot_pid) > 128 or any(ord(ch) < 32 for ch in astrbot_pid):
+            return json_response({'ok': False, 'reason': 'AstrBot 模型供应商标识无效。'})
+        settings = dict(enabled=enabled, default=default, astrbot_provider_id=astrbot_pid, record_text=True,
                         models=models, routing_prompt=payload.get('routing_prompt', ''))
         if 'policy' in payload:
             try:
@@ -138,6 +170,14 @@ class AgentGrowthController(BaseController):
         elif not self.engine.agent_executors.legacy:
             return json_response({'ok': False, 'reason': '请刷新页面后保存，不能覆盖现有使用范围'})
         await self.engine.configure_agent_executors(settings)
+        plugin = getattr(self, "plugin", None)
+        if plugin is not None and hasattr(plugin, "sampling_params"):
+            try:
+                from ...adapters.llm import AstrBotLLM
+                eff_pid = str(plugin._configured_agent_provider_id() or "").strip() if hasattr(plugin, "_configured_agent_provider_id") else astrbot_pid
+                self.engine.agent_llm = AstrBotLLM(plugin, eff_pid, sampling=plugin.sampling_params()) if eff_pid else None
+            except Exception:
+                pass
         return json_response(await self._executor_view())
 
     async def api_agent_task_detail(self):

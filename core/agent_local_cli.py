@@ -14,7 +14,7 @@ from typing import Any, Callable
 import json
 
 from .agent_cli_discovery import local_command, path_hint
-from .agent_cli_models import codex_config, validate_effort
+from .agent_cli_models import codex_config, resolve_agy_model, validate_effort
 from .agent_tools import ARTIFACT_WRITE_TOOL, TIER_ARTIFACT, TIER_CODE
 from .ports import AgentRunResult, AgentStepRecord
 
@@ -91,7 +91,11 @@ def settings_from(value: Any) -> dict[str, Any]:
         except ValueError:
             enabled = []
             extra['policy'] = dispatch_policy({'access': 'owner', 'permission': 'read-only'}, [])
+    astrbot_pid = str(value.get('astrbot_provider_id') or '').strip()
+    if len(astrbot_pid) > 128 or any(ord(ch) < 32 for ch in astrbot_pid):
+        astrbot_pid = ''
     return {**extra, "enabled": enabled, "default": default if default in enabled else "astrbot",
+            "astrbot_provider_id": astrbot_pid,
             "record_text": True, "models": models, "routing_prompt": guidance}
 
 
@@ -219,12 +223,13 @@ def _agy_args(policy, model, effort, *, reflection=False):
         flags.extend(('--mode', 'accept-edits', '--sandbox'))
     else:
         flags.append('--sandbox')
-    if model:
-        if not isinstance(model, str) or model.startswith('-'):
+    actual_model, actual_effort = resolve_agy_model(model, effort)
+    if actual_model:
+        if not isinstance(actual_model, str) or actual_model.startswith('-'):
             raise ValueError('请检查 Antigravity 模型设置。')
-        flags.extend(('--model', model))
-    if effort:
-        flags.extend(('--effort', effort))
+        flags.extend(('--model', actual_model))
+    if actual_effort:
+        flags.extend(('--effort', actual_effort))
     return tuple(flags)
 
 

@@ -703,7 +703,8 @@ function agentEffortSlider(name, onChange) {
     const label = names[key] ? `${names[key]} · ${key}` : key || "客户端默认";
     input.setAttribute("aria-valuetext", label);
     readout.textContent = label;
-    root.style.setProperty("--effort-pos", `${ratio * 100}%`);
+    const pos = `calc(12px + (100% - 24px) * ${ratio})`;
+    root.style.setProperty("--effort-pos", pos);
     root.style.setProperty("--effort-hue", String(215 + Math.round(ratio * 49)));
     const power = !key || key === "off" || key === "none" ? 0 : ratio;
     flow.hidden = !power;
@@ -728,14 +729,15 @@ function agentEffortSlider(name, onChange) {
   function reset(levels, preferred) {
     // The slider index is presentation only. The API always receives the model's actual effort ID.
     values = ["", ...levels];
+    root.hidden = !levels.length;
     input.disabled = scale.hidden = !levels.length;
-    hint.hidden = !!levels.length;
+    hint.hidden = true;
     input.max = String(levels.length || 1);
     input.value = String(Math.max(0, values.indexOf(preferred)));
     ticks.replaceChildren();
     values.forEach((key, i) => {
       const tick = el("span", "", key ? names[key] || String(i) : "默认");
-      tick.style.left = `${100 * i / (levels.length || 1)}%`;
+      tick.style.left = `calc(12px + (100% - 24px) * ${i / (levels.length || 1)})`;
       ticks.append(tick);
     });
     paint();
@@ -840,14 +842,15 @@ function localExecutorFields(card, item, data, status) {
   }
   const scan = agentTraceButton("自动搜索", () => check(true));
   const probe = agentTraceButton(item.id === "codex" ? "测试执行器" : "测试模型连接", () => check(false));
+  probe.title = "测试会发送简短请求，可能产生少量用量";
   const row = el("div", "agent-executor-card-head");
   row.append(el("span", "muted", "当前路径"), scan);
   details.append(row, path, agentField("手动指定路径", manual), el("small", "muted", info.hint || ""));
   const settings = el("div", "agent-cli-options");
   settings.append(agentField("执行模型", model), custom, effort.root);
-  const connect = el("div", "agent-executor-connect-row");
+  const connect = el("div", "agent-executor-footer");
   connect.append(probe, feedback);
-  card.append(details, settings, el("small", "muted", "测试模型连接会发送简短请求，可能产生用量。"), connect);
+  card.append(settings, details, connect);
   return fields;
 }
 
@@ -1025,6 +1028,7 @@ function renderAgentExecutors(host, data) {
   const cards = el("div", "agent-executor-cards");
   const enabled = new Map();
   const modelSettings = new Map();
+  let astrbotProviderSelect = null;
   const select = el("select", "");
   select.setAttribute("aria-label", "默认执行器");
 
@@ -1037,13 +1041,13 @@ function renderAgentExecutors(host, data) {
     fillExecutorAvatar(avatar, item.id, item.name);
     titleWrap.append(avatar, el("h3", "", item.name));
     control.append(titleWrap);
-    const probeLabel = isHost ? (item.available ? "可用" : "不可用") :
-      (!item.detected ? "CLI 未检测到" : (item.enabled ? "待测试" : "已检测到，未启用"));
+    const probeLabel = isHost ? (item.available ? "内置可用" : "不可用") :
+      (!item.detected ? "未检测到" : (item.enabled ? "已启用" : "未启用"));
     const probeTone = isHost ? (item.available ? "ok" : "warn") :
-      (!item.detected ? "warn" : "muted");
+      (!item.detected ? "warn" : (item.enabled ? "ok" : "muted"));
     const status = el("span", `agent-status-pill ${probeTone}`, probeLabel);
-    control.append(status);
-    card.append(control);
+    const headActions = el("div", "agent-executor-head-actions");
+    headActions.append(status);
 
     const option = el("option", "", item.name);
     option.value = item.id;
@@ -1051,20 +1055,55 @@ function renderAgentExecutors(host, data) {
     select.appendChild(option);
 
     if (isHost) {
-      card.classList.add("agent-host-executor");
+      control.append(headActions);
+      card.append(control);
+      const providerSel = el("select", "");
+      providerSel.setAttribute("aria-label", "AstrBot 官方 Agent 模型供应商");
+      providerSel.add(new Option("跟随主模型（默认）", ""));
+      const currentPid = String(data.astrbot_provider_id || "").trim();
+      const providers = Array.isArray(data.astrbot_providers) ? data.astrbot_providers : [];
+      for (const p of providers) {
+        if (p?.id) providerSel.add(new Option(p.label || p.id, p.id));
+      }
+      if (currentPid && !providers.some(p => p?.id === currentPid)) {
+        providerSel.add(new Option(`${currentPid}（已保存）`, currentPid));
+      }
+      providerSel.value = currentPid;
+      const hostFeedback = el("p", "muted agent-executor-feedback");
+      const updateHostFeedback = () => {
+        hostFeedback.textContent = providerSel.value
+          ? `将使用指定供应商：${providerSel.value}`
+          : "留空时自动跟随插件主模型。";
+      };
+      updateHostFeedback();
+      providerSel.onchange = () => { updateHostFeedback(); markDirty("executors"); };
+      astrbotProviderSelect = providerSel;
+      const hostOptions = el("div", "agent-cli-options");
+      hostOptions.append(
+        agentField("模型供应商", providerSel),
+        el("p", "muted agent-host-desc", "内置官方执行器，直接复用 AstrBot 已配置的模型供应商与工具能力，无需额外安装 CLI。")
+      );
+      const hostFooter = el("div", "agent-executor-footer");
+      hostFooter.append(hostFeedback);
+      card.append(hostOptions, hostFooter);
     } else {
-      modelSettings.set(item.id, localExecutorFields(card, item, data, status));
       const enabledInput = { value: !!item.enabled };
       const toggle = uiSwitchControl(item.enabled, (value) => {
         enabledInput.value = value;
         markDirty("executors");
         option.disabled = !value;
         if (!value && select.value === item.id) select.value = "astrbot";
+        if (item.detected) {
+          status.textContent = value ? "已启用" : "未启用";
+          status.className = `agent-status-pill ${value ? "ok" : "muted"}`;
+        }
       });
+      toggle.title = "允许用于任务";
       enabled.set(item.id, enabledInput);
-      const enableRow = el("div", "agent-executor-enable");
-      enableRow.append(el("span", "", "允许用于任务"), toggle);
-      card.append(enableRow);
+      headActions.append(toggle);
+      control.append(headActions);
+      card.append(control);
+      modelSettings.set(item.id, localExecutorFields(card, item, data, status));
     }
     cards.appendChild(card);
   }
@@ -1167,7 +1206,9 @@ function renderAgentExecutors(host, data) {
       if ((active.length || access.value === "owner") && !confirm_owner) throw Error("请填写主人账号。");
       if (full && (!confirm_owner || !confirm_session.includes(":"))) throw Error("请先选择主人所在会话并填写主人账号。");
       const models = Object.fromEntries(Array.from(modelSettings, ([id, fields]) => [id, fields()]));
-      const payload = { enabled: active, default: select.value, confirm_full: full, confirm_session, confirm_owner,
+      const payload = { enabled: active, default: select.value,
+        astrbot_provider_id: astrbotProviderSelect ? astrbotProviderSelect.value : "",
+        confirm_full: full, confirm_session, confirm_owner,
         models, routing_prompt: routing.value.trim(),
         policy: { access: access.value, ids: ids.value.split(/[\s,，]+/).filter(Boolean), permission: permission.value } };
       if (payload.policy.ids.length > 500 || payload.policy.ids.some(id => Array.from(id).length > 128))
