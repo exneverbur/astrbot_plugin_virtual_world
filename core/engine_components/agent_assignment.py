@@ -819,22 +819,45 @@ async def _run_agent_task(
         ))
         if exec_names:
             exec_text = "、".join(exec_names)
-            if outcome.messages:
-                combined = " ".join(str(m or "") for m in outcome.messages).lower()
-                if not any(n.lower() in combined for n in exec_names):
-                    updated = f"{outcome.messages[-1]}（已交给 {exec_text} 执行）"
-                    outcome.messages[-1] = updated
-                    bindings = outcome.pending_speech_bindings.get(session_id) or []
-                    if bindings and bindings[-1] is not None:
-                        old_b = bindings[-1]
-                        new_b = _replace_dc(old_b, text=updated)
-                        bindings[-1] = new_b
-                        for idx, seg in enumerate(outcome.generated_speech):
-                            if seg is old_b:
-                                outcome.generated_speech[idx] = new_b
-                                break
-            else:
-                outcome.add_speech(f"已交给 {exec_text} 开始处理。")
+            combined = " ".join(str(m or "") for m in outcome.messages).lower()
+            if not any(n.lower() in combined for n in exec_names):
+                try:
+                    if outcome.messages:
+                        orig_last = str(outcome.messages[-1] or "").strip()
+                        natural = await supervision.notice(
+                            self,
+                            session_id,
+                            fact=(
+                                f"你原本准备说：「{orig_last}」。这件事已经实际交给 {exec_text} 去处理了。"
+                                f"请完全按你自己的口吻自然改写这一句，顺口提一下交给了 {exec_text}，"
+                                "保持短句、口语化，不要用括号标注，不要像客服或系统通知。"
+                            ),
+                        )
+                        if natural:
+                            outcome.messages[-1] = natural
+                            bindings = outcome.pending_speech_bindings.get(session_id) or []
+                            if bindings and bindings[-1] is not None:
+                                old_b = bindings[-1]
+                                new_b = _replace_dc(old_b, text=natural)
+                                bindings[-1] = new_b
+                                for idx, seg in enumerate(outcome.generated_speech):
+                                    if seg is old_b:
+                                        outcome.generated_speech[idx] = new_b
+                                        break
+                    else:
+                        natural = await supervision.notice(
+                            self,
+                            session_id,
+                            fact=(
+                                f"你已经接下「{goal[:80]}」并交给 {exec_text} 开始处理了。"
+                                f"请完全用你自己的口吻自然跟对方说一句已经安排上了，顺口提一句交给了 {exec_text}，"
+                                "不要像系统提示或客服，也不要承诺已经做完。"
+                            ),
+                        )
+                        if natural:
+                            outcome.add_speech(natural)
+                except Exception:
+                    pass
     if parent_task_id and parent_task_id == getattr(outcome, 'agent_report_id', ''):
         outcome.agent_report_delegated = True
     setattr(action, "_commitment_created", {"goal": goal, "task_id": task_id})

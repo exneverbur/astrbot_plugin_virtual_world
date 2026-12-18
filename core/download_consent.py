@@ -245,11 +245,15 @@ async def _answer(engine, session, user, body, quote_id, message_id, competing, 
             ))
             exec_text = '、'.join(exec_names)
             ack = supervision.short(result.get('ack'), 280)
-            if ack:
-                if exec_names and not any(n.lower() in ack.lower() for n in exec_names):
-                    ack = f'{ack}（已交给 {exec_text} 执行）'
+            if ack and (not exec_names or any(n.lower() in ack.lower() for n in exec_names)):
                 return dict(action='answered', ok=True, ack=ack)
-            fact = f'任务已入队，交由 {exec_text} 处理。还不能承诺已开始或已完成。' if exec_text else '任务已入队。还不能承诺已开始或已完成。'
+            if exec_text:
+                fact = (
+                    f'已同意并把任务交给 {exec_text} 入队处理。用你自己的口吻自然回应一句并顺口提一句交给了 {exec_text}，'
+                    '不要像系统通知或客服，也不要承诺已经完成。'
+                )
+            else:
+                fact = '任务已入队。还不能承诺已开始或已完成。'
     except Exception as exc:
         engine._log('warning',f'附件确认后未能提交：{type(exc).__name__}')
         fact = '附件或任务状态无法核实，未能确认提交，不能断言原图缺失或要求重新上传。'
