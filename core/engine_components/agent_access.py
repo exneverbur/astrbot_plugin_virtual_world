@@ -218,9 +218,16 @@ def agent_capability_summary(self: ActionAgentSubsystem) -> str:
 
     if not self.agent_action_enabled():
         return ""
-    return agent_capabilities.Capabilities.capture(
+    summary = agent_capabilities.Capabilities.capture(
         self.agent_allowed_tools(), self.agent_executors
     ).summary()
+    reg = getattr(self, "agent_executors", None)
+    default_id = str(getattr(reg, "default_id", "") or "").strip()
+    if default_id:
+        exec_labels = {"astrbot": "AstrBot", "codex": "Codex", "dsh": "DSH", "agy": "Antigravity"}
+        label = exec_labels.get(default_id, default_id)
+        summary = f"{summary}；当前默认执行器：{label}" if summary else f"当前默认执行器：{label}"
+    return summary
 
 
 def agent_task_busy(self: ActionAgentSubsystem, session_id: str) -> bool:

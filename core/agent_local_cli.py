@@ -218,9 +218,9 @@ def _codex_args(policy, model, effort, *, reflection=False):
 def _agy_args(policy, model, effort, *, reflection=False):
     flags = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands']
     if policy == 'danger-full-access' and not reflection:
-        flags.append('--dangerously-skip-permissions')
+        flags.extend(('--mode', 'auto', '--dangerously-skip-permissions'))
     elif policy == 'workspace-write' and not reflection:
-        flags.extend(('--mode', 'accept-edits', '--sandbox'))
+        flags.extend(('--mode', 'auto', '--sandbox', '--dangerously-skip-permissions'))
     else:
         flags.append('--sandbox')
     actual_model, actual_effort = resolve_agy_model(model, effort)
@@ -480,8 +480,9 @@ class _CliProgress:
                 elif '' not in self.pending:
                     await self._start('', '模型请求', 'model')
                 return
-            call_id = f"agy:{upd.get('step_index', '')}:{stype}"
-            name = stype if re.fullmatch(r'[\w.:/-]{1,128}', stype) else 'Antigravity 工具'
+            raw_tool = str(upd.get('tool_name') or stype or '')
+            call_id = f"agy:{upd.get('step_index', '')}:{raw_tool}"
+            name = raw_tool if re.fullmatch(r'[\w.:/-]{1,128}', raw_tool) else 'Antigravity 工具'
             await self._start(call_id, name, 'tool')
             if state in ('DONE', 'ERROR', 'CANCELLED'):
                 await self._finish(call_id, state == 'DONE')
