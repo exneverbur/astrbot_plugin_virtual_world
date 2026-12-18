@@ -948,7 +948,8 @@ async def _start_windows(args, cwd, env, *, limit=MAX_LINE):
     try:
         proc = await asyncio.create_subprocess_exec(*args, cwd=cwd, env=env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, limit=limit)
+            stderr=asyncio.subprocess.DEVNULL, limit=limit,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         # Attach before sending the task. If nested jobs are forbidden, fail closed.
         job.assign(proc.pid)
         proc.solis_job = job

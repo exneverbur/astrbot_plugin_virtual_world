@@ -5,10 +5,13 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 _AGY_CACHE: tuple[float, dict[str, list[str]]] = (0.0, {})
+_AGY_LOCK = threading.Lock()
+_AGY_LOADING = False
 _AGY_EFFORT_ORDER = ('none', 'low', 'medium', 'high', 'xhigh', 'max')
 _AGY_SUFFIX_RE = re.compile(r'^(.+)-(none|low|medium|high|xhigh|max)$')
 
@@ -141,21 +144,9 @@ def _agy_group_models(raw_ids: list[str]) -> dict[str, list[str]]:
     return choices
 
 
-def _agy():
-    global _AGY_CACHE
-    settings_path = Path.home() / '.gemini/antigravity-cli/settings.json'
+def _fetch_agy_models() -> dict[str, list[str]]:
+    global _AGY_CACHE, _AGY_LOADING
     try:
-        cfg = json.loads(_read(settings_path)) if settings_path.is_file() else {}
-    except (ValueError, RecursionError):
-        cfg = {}
-    raw_default = _identifier(cfg.get('model')) if isinstance(cfg, dict) else ''
-    m_def = _AGY_SUFFIX_RE.match(raw_default) if raw_default else None
-    default = m_def.group(1) if m_def else raw_default
-    now = time.monotonic()
-    choices: dict[str, list[str]] = {}
-    if _AGY_CACHE[1] and now < _AGY_CACHE[0]:
-        choices = {k: list(v) for k, v in _AGY_CACHE[1].items()}
-    else:
         from .agent_cli_discovery import local_command
         cmd, extra = local_command('agy')
         raw_ids: list[str] = []
@@ -176,18 +167,47 @@ def _agy():
                             raw_ids.append(model_id)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        if raw_ids:
-            choices = _agy_group_models(raw_ids)
-            _AGY_CACHE = (now + 60.0, {k: list(v) for k, v in choices.items()})
+        choices = _agy_group_models(raw_ids) if raw_ids else {}
+        if choices:
+            with _AGY_LOCK:
+                _AGY_CACHE = (time.monotonic() + 600.0, {k: list(v) for k, v in choices.items()})
+        return choices
+    finally:
+        with _AGY_LOCK:
+            _AGY_LOADING = False
+
+
+def _agy(*, refresh: bool = False):
+    global _AGY_LOADING
+    settings_path = Path.home() / '.gemini/antigravity-cli/settings.json'
+    try:
+        cfg = json.loads(_read(settings_path)) if settings_path.is_file() else {}
+    except (ValueError, RecursionError):
+        cfg = {}
+    raw_default = _identifier(cfg.get('model')) if isinstance(cfg, dict) else ''
+    m_def = _AGY_SUFFIX_RE.match(raw_default) if raw_default else None
+    default = m_def.group(1) if m_def else raw_default
+    now = time.monotonic()
+    choices: dict[str, list[str]] = {}
+    if refresh:
+        choices = _fetch_agy_models()
+    else:
+        with _AGY_LOCK:
+            exp, cached = _AGY_CACHE
+            if cached:
+                choices = {k: list(v) for k, v in cached.items()}
+            if (not cached or now >= exp) and not _AGY_LOADING:
+                _AGY_LOADING = True
+                threading.Thread(target=_fetch_agy_models, daemon=True).start()
     if not choices:
         choices = {
             'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
             'gemini-4-carbon': ['low', 'medium', 'high'],
             'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
-            'gemini-pro-orchestrator-neon': [],
-            'gemini-pro-orchestrator': [],
             'claude-opus-5-5': ['low', 'medium', 'high'],
             'claude-sonnet-5-5': ['low', 'medium', 'high'],
+            'gemini-pro-orchestrator-neon': [],
+            'gemini-pro-orchestrator': [],
         }
     if default:
         choices.setdefault(default, [m_def.group(2)] if m_def else [])
@@ -202,7 +222,7 @@ def resolve_agy_model(model: str, effort: str) -> tuple[str, str]:
         return '', effort
     if _AGY_SUFFIX_RE.match(model):
         return model, ''
-    _, choices = _agy()
+    _, choices = _agy(refresh=False)
     levels = choices.get(model)
     if levels:
         chosen = effort if effort in levels else ('medium' if 'medium' in levels else levels[0])
@@ -210,11 +230,11 @@ def resolve_agy_model(model: str, effort: str) -> tuple[str, str]:
     return model, effort
 
 
-def model_catalog(kind):
+def model_catalog(kind, *, refresh: bool = False):
     if kind == 'codex':
         default, choices = _codex()
     elif kind == 'agy':
-        default, choices = _agy()
+        default, choices = _agy(refresh=refresh)
     else:
         default, choices = _dsh()
     return {'default': default, 'choices': [{'id': k, 'efforts': v} for k, v in choices.items()]}

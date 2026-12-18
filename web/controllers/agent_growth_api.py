@@ -74,15 +74,16 @@ class AgentGrowthController(BaseController):
             workspace = str(local_workspace(self.engine._data_dir()))
         except (ValueError, RuntimeError, OSError):
             workspace = ''
-        details = {}
-        for kind in LOCAL_EXECUTORS:
+        async def _inspect_one(kind: str):
             executor = registry.resolve(kind)
             manual = registry.models[kind].get('cli_path', '')
-            path, command, env = await asyncio.to_thread(discover, kind, manual)
+            path, command, env = await asyncio.to_thread(discover, kind, manual, quick=True)
             if executor is not None and executor is registry.resolve(kind):
                 executor.refresh_launcher(command, env)
-            details[kind] = {'path': path, 'hint': path_hint(kind),
-                             'catalog': await asyncio.to_thread(model_catalog, kind)}
+            catalog = await asyncio.to_thread(model_catalog, kind, refresh=False)
+            return kind, {'path': path, 'hint': path_hint(kind), 'catalog': catalog}
+
+        details = dict(await asyncio.gather(*(_inspect_one(kind) for kind in LOCAL_EXECUTORS)))
         plugin = getattr(self, "plugin", None)
         getter = getattr(plugin, "_configured_agent_provider_id", None)
         current_pid = str(registry.astrbot_provider_id or (getter() if callable(getter) else "") or "").strip()
@@ -112,10 +113,10 @@ class AgentGrowthController(BaseController):
         try:
             registry = self.engine.agent_executors
             if payload.get('action') == 'discover':
-                path, _, _ = await asyncio.to_thread(discover, kind)
+                path, _, _ = await asyncio.to_thread(discover, kind, quick=False)
                 version = await asyncio.to_thread(probe_local_version, kind, path) if path else {
                     'ok': False, 'reason': '未检测到 CLI。' + path_hint(kind)}
-                return json_response({**version, 'path': path, 'catalog': await asyncio.to_thread(model_catalog, kind)})
+                return json_response({**version, 'path': path, 'catalog': await asyncio.to_thread(model_catalog, kind, refresh=True)})
             kwargs = {}
             if kind == 'codex':
                 try:

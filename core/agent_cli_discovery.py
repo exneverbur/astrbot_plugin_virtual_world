@@ -4,9 +4,15 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import subprocess
+import threading
+import time
+
+_STORE_CODEX_CACHE: tuple[float, tuple[Path, ...]] = (0.0, ())
+_STORE_CODEX_LOCK = threading.Lock()
+_STORE_CODEX_LOADING = False
 
 
-def _store_codex():
+def _query_store_codex() -> tuple[Path, ...]:
     system = Path(os.environ.get('SystemRoot', r'C:\Windows'))
     ps = system / 'System32/WindowsPowerShell/v1.0/powershell.exe'
     try:
@@ -19,12 +25,41 @@ def _store_codex():
         )
         location = found.stdout.decode('utf-8-sig').strip()
         if not found.returncode and location:
-            yield Path(location) / 'app/resources/codex.exe'
+            return (Path(location) / 'app/resources/codex.exe',)
     except (OSError, UnicodeError, subprocess.TimeoutExpired):
-        return
+        pass
+    return ()
 
 
-def _candidates(kind):
+def _refresh_store_codex() -> tuple[Path, ...]:
+    global _STORE_CODEX_CACHE, _STORE_CODEX_LOADING
+    try:
+        result = _query_store_codex()
+        with _STORE_CODEX_LOCK:
+            _STORE_CODEX_CACHE = (time.monotonic() + 600.0, result)
+        return result
+    finally:
+        with _STORE_CODEX_LOCK:
+            _STORE_CODEX_LOADING = False
+
+
+def _store_codex(*, quick: bool = False):
+    global _STORE_CODEX_LOADING
+    now = time.monotonic()
+    with _STORE_CODEX_LOCK:
+        exp, cached = _STORE_CODEX_CACHE
+        if now < exp:
+            yield from cached
+            return
+        if quick:
+            if not _STORE_CODEX_LOADING:
+                _STORE_CODEX_LOADING = True
+                threading.Thread(target=_refresh_store_codex, daemon=True).start()
+            return
+    yield from _refresh_store_codex()
+
+
+def _candidates(kind, *, quick: bool = False):
     override = os.getenv(f'SOLIS_{kind.upper()}_CLI', '').strip().strip('"')
     if override:
         yield Path(override)
@@ -41,7 +76,7 @@ def _candidates(kind):
         elif kind == 'agy':
             yield Path.home() / 'AppData/Local/agy/bin/agy.exe'
         else:
-            yield from _store_codex()
+            yield from _store_codex(quick=quick)
             # npm shims are scripts. Locate the bundled native binary instead.
             npm = Path(os.getenv('APPDATA') or Path.home() / 'AppData/Roaming') / 'npm/node_modules/@openai'
             for base in (npm, npm / 'codex/node_modules/@openai'):
@@ -103,10 +138,10 @@ def _launcher(kind, path, manual):
     return (str(resolved),), {}
 
 
-def discover(kind, manual=''):
+def discover(kind, manual='', *, quick: bool = False):
     if kind not in ('codex', 'dsh', 'agy'):
         raise ValueError('未知的本地执行器')
-    paths = [Path(manual)] if manual else _candidates(kind)
+    paths = [Path(manual)] if manual else _candidates(kind, quick=quick)
     for path in paths:
         try:
             command, env = _launcher(kind, path, bool(manual))
