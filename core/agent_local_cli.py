@@ -261,6 +261,15 @@ def probe_local_version(kind: str, manual='') -> dict[str, Any]:
     return _probe_version(kind, *local_command(kind, manual))
 
 
+def _windows_hidden_kwargs() -> dict[str, Any]:
+    if os.name != "nt":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = subprocess.SW_HIDE
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0), "startupinfo": si}
+
+
 def _probe_version(kind, command, extra):
     if not command:
         return {"ok": False, "reason": "CLI 不可用，请自动搜索或手动指定。" + path_hint(kind)}
@@ -268,7 +277,7 @@ def _probe_version(kind, command, extra):
         result = subprocess.run(
             (*command, "--version"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, timeout=8, env={**os.environ, **extra},
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **_windows_hidden_kwargs(),
         )
     except subprocess.TimeoutExpired:
         return {"ok": False, "reason": "启动超时，请检查本机 CLI。"}
@@ -950,7 +959,7 @@ async def _start_windows(args, cwd, env, *, limit=MAX_LINE):
         proc = await asyncio.create_subprocess_exec(*args, cwd=cwd, env=env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL, limit=limit,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            **_windows_hidden_kwargs())
         # Attach before sending the task. If nested jobs are forbidden, fail closed.
         job.assign(proc.pid)
         proc.solis_job = job
