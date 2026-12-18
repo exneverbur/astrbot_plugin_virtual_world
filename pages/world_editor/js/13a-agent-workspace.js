@@ -1112,18 +1112,23 @@ function renderAgentExecutors(host, data) {
   const world = ui.config.world;
   const agent = world.agent;
   const policy = data.policy;
-  const prefs = el("article", "card agent-trace-card");
-  const area = el("div", "agent-policy-fields");
+  const prefs = el("article", "card agent-trace-card agent-policy-card");
+  const prefsHead = el("div", "agent-policy-head");
+  const prefsTitle = el("div", "agent-policy-title");
+  prefsTitle.append(
+    el("h3", "", "调度与权限策略"),
+    el("p", "muted", "设置默认执行器、谁可以委托任务，以及本地执行器的文件系统权限。")
+  );
+  prefsHead.append(prefsTitle);
+
+  const rowPrimary = el("div", "agent-policy-grid-2");
+  const rowAccess = el("div", "agent-policy-grid-3");
   const owner = el("input", ""); owner.value = agent.owner_user_id || ""; owner.placeholder = "平台账号 ID";
-  const switches = el("div", "agent-trace-toolbar");
   // 共享字段只写入世界配置，归属全局设置的「高级能力」。
   function editWorld(fields) {
     Object.assign(ui.config.world.agent, fields);
     markDirty("world", "advanced");
   }
-  const master = uiSwitchControl(!!agent.enabled, enabled => editWorld({enabled}));
-  const send = uiSwitchControl(!!agent.file_send_enabled, value => editWorld({file_send_enabled:value}));
-  switches.append(el("strong", "", "启用后台任务"), master, el("span", "", "验收后发送成品"), send);
   owner.oninput = () => {
     editWorld({owner_user_id:owner.value.trim()});
     // 主人变更后重新校验本地权限，完全访问需确认新的绑定。
@@ -1135,11 +1140,8 @@ function renderAgentExecutors(host, data) {
     const current = ui.config.world.agent;
     owner.value = current.owner_user_id || "";
     approval.value = ownerApprovalModeOf(ui.config.world);
-    master.querySelector("input").checked = !!current.enabled;
-    send.querySelector("input").checked = !!current.file_send_enabled;
   }
   approval.onchange = () => editWorld({owner_approval_mode:approval.value, owner_approval_enabled:approval.value !== "off"});
-  switches.addEventListener("change", () => renderSettings());
   owner.addEventListener("change", () => renderSettings());
   approval.addEventListener("change", () => renderSettings());
   const permission = agentSelect("本地执行权限", agentPermissionNames, policy.permission);
@@ -1160,11 +1162,11 @@ function renderAgentExecutors(host, data) {
     el("small", "muted", "仅填写账号 ID 时适用于所有平台；多平台账号可填写 平台/ID。"));
   access.onchange = showList;
   showList();
-  area.append(agentField("主人账号", owner), agentField("默认执行器", select), agentField("可委托对象", access),
-    agentField("审批要求", approval), agentField("本地执行权限", permission));
+  rowPrimary.append(agentField("默认执行器", select), agentField("主人账号", owner));
+  rowAccess.append(agentField("可委托对象", access), agentField("审批要求", approval), agentField("本地执行权限", permission));
   const routing = el("textarea", "");
   routing.value = data.routing_prompt || "";
-  routing.rows = 4;
+  routing.rows = 3;
   routing.maxLength = 4000;
   routing.placeholder = "例如：代码实现优先使用 Codex；综合研究与网页/报告制作优先使用 Antigravity；资料整理和轻量脚本优先使用 DeepSeek Harness。这里只提供偏好，最终由她结合任务判断。";
   for (const control of [select, access, permission, contacts]) {
@@ -1173,28 +1175,27 @@ function renderAgentExecutors(host, data) {
   ids.oninput = routing.oninput = () => markDirty("executors");
   const routingField = agentField("执行器分配提示", routing);
   routingField.append(el("small", "muted", "这是给她的语义参考，不是按关键词强制匹配；未填写时沿用默认执行器。"));
-  const warning = el("p", "muted");
-  const workspace = el("div", "agent-workspace-path");
-  workspace.append(el("span", "", "本地任务根目录 · 每个任务使用以任务编号命名的子目录"),
-    el("code", "agent-path", data.workspace || "无法确定目录，请检查插件数据目录设置。"));
+  const warning = el("p", "agent-policy-banner");
+  const workspace = el("div", "agent-workspace-inline");
+  workspace.append(
+    el("span", "muted", "本地任务根目录"),
+    el("code", "agent-path", data.workspace || "无法确定目录，请检查插件数据目录设置。")
+  );
   const risk = "完全访问允许本地执行器以宿主账号权限在工作区外读写文件、运行命令，可能造成数据泄露或损失。仅主人任务可获得该权限，其他任务最高为标准工作区。";
   function updateRisk() {
     const full = permission.value === "danger-full-access";
     workspace.hidden = permission.value === "read-only";
-    warning.className = full ? "alert agent-risk" : "muted";
+    warning.className = full ? "alert agent-risk agent-policy-banner" : "muted agent-policy-banner";
     const grant = policy.full_scope;
     const bound = grant ? ` 当前授权范围：${grant.platform} / ${grant.owner}。` : "";
     warning.textContent = full ? risk + bound + " 保存时会绑定当前会话与主人账号。" :
       permission.value === "read-only" ? "只读权限：本地执行器仅返回结果，不写入任务文件。" :
-        "标准工作区权限：任务在独立目录中处理文件。";
+        "标准工作区权限：每个任务在以任务编号命名的独立子目录中运行。";
   }
   permission.onchange = updateRisk;
   updateRisk();
-  prefs.append(switches, area, list, routingField, warning, workspace,
-    el("p", "muted agent-executor-note", "每轮实际提示词与可见回复自动记录，可能包含私人资料。仅管理员可查看；保留 7 天，每个任务最多 200 条。"));
 
-  const actions = el("div", "agent-trace-toolbar");
-  const result = el("p", "muted", "");
+  const result = el("p", "muted agent-policy-result", "");
   result.setAttribute("role", "status");
   ui.agent.executorForm = {
     syncWorld,
@@ -1233,8 +1234,15 @@ function renderAgentExecutors(host, data) {
     } catch (error) { result.textContent = String(error.message || error); }
     finally { purge.disabled = false; }
   });
-  actions.append(purge);
-  prefs.append(actions, result);
+  const maintenance = el("div", "agent-policy-footer");
+  const maintenanceInfo = el("div", "agent-policy-footer-info");
+  maintenanceInfo.append(
+    workspace,
+    el("small", "muted", "每轮实际提示词与可见回复自动保留 7 天（每任务最多 200 条），仅管理员可查看。"),
+    result
+  );
+  maintenance.append(maintenanceInfo, purge);
+  prefs.append(prefsHead, rowPrimary, rowAccess, list, warning, routingField, maintenance);
   host.replaceChildren(hero, cards, prefs);
 }
 

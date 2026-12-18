@@ -2659,7 +2659,6 @@ button.bg-delete-btn,
   .agent-effort-knob, .agent-effort-fill, .agent-effort-ticks span::before { display:none; }
 }
 .agent-path { display:block; word-break:break-all; white-space:normal; overflow-wrap:anywhere; user-select:all; padding:9px 11px; background:var(--bg-inset); border:1px solid var(--line); border-radius:var(--r-sm); font-size:.84rem; line-height:1.55; }
-.agent-cli-manual summary { cursor:pointer; color:var(--accent); font-size:.9rem; }
 .agent-cli-manual .agent-executor-card-head, .agent-cli-manual .agent-path, .agent-workspace-path code { margin:8px 0; }
 .agent-cli-manual small { display:block; margin-top:6px; line-height:1.55; }
 .agent-workspace-path { margin:12px 0; font-size:.9rem; }
@@ -2790,6 +2789,20 @@ button.bg-delete-btn,
 .agent-cli-manual > summary::after { content:"展开"; font-size:.78rem; font-weight:500; color:var(--muted); }
 .agent-cli-manual[open] > summary::after { content:"收起"; }
 .agent-cli-manual[open] > summary { margin-bottom:10px; padding-bottom:8px; border-bottom:1px solid var(--line); }
+.agent-policy-card { display: grid; gap: 16px; }
+.agent-policy-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.agent-policy-title { display: grid; gap: 4px; }
+.agent-policy-title p { margin: 0; font-size: .86rem; }
+.agent-policy-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.agent-policy-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+@media (max-width: 760px) { .agent-policy-grid-2, .agent-policy-grid-3 { grid-template-columns: 1fr; } }
+.agent-policy-banner { margin: 0; padding: 10px 12px; border-radius: var(--r-sm); background: var(--bg-inset); font-size: .85rem; line-height: 1.5; }
+.agent-policy-footer { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding-top: 14px; border-top: 1px solid var(--line); }
+.agent-policy-footer-info { display: grid; gap: 6px; min-width: 0; flex: 1 1 280px; }
+.agent-workspace-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: .85rem; }
+.agent-workspace-inline[hidden] { display: none; }
+.agent-policy-result { margin: 0; font-size: .84rem; }
+.agent-policy-result:empty { display: none; }
 .agent-executor-footer { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-top:auto; padding-top:12px; border-top:1px solid var(--line); }
 .agent-executor-connect-row { display:grid; justify-items:start; gap:8px; }
 .agent-executor-feedback { margin:0; font-size:.84rem; line-height:1.4; flex:1 1 140px; }
