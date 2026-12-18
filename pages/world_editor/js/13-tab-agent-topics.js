@@ -46,12 +46,17 @@ function agentReadyRows(agent) {
   return checks
     .map((item) => {
       const row = item && typeof item === "object" ? item : {};
-      const title = String(row.title || row.code || "").trim();
-      if (!title) return null;
+      const code = String(row.code || "").trim();
+      const title = String(row.title || code || "").trim();
+      if (!title || code === "tools" || title === "放行的工具宿主里有") return null;
       const detail = String(row.detail || "").trim();
       const fix = String(row.fix || "").trim();
-      if (row.ok === true) return [title, `✅ 满足${detail ? `：${detail}` : ""}`];
-      return [title, `⚠ ${detail || "还没满足"}${fix ? `｜${fix}` : ""}`];
+      return {
+        title,
+        ok: row.ok === true,
+        detail: row.ok === true ? (detail || "已满足") : (detail || "尚未满足"),
+        fix: row.ok === true ? "" : fix,
+      };
     })
     .filter(Boolean);
 }
@@ -289,36 +294,49 @@ function agentFactCards(agent) {
   kpiWrap.appendChild(kpiGrid);
   cards.push(kpiWrap);
 
-  // 2) 就绪检查卡（全部就绪收成一行绿条；缺项时逐条列出修法）
-  const checks = Array.isArray(ready.checks) ? ready.checks : [];
-  const readyCard = el("div", "card agent-card agent-card-wide");
-  readyCard.appendChild(el("h2", "", "运行前提检查"));
-  if (ready.ok === true) {
+  // 2) 就绪检查卡（清爽结构化清单，去掉冗余提示语）
+  const readyItems = agentReadyRows(info);
+  const allReady = readyItems.length ? readyItems.every((r) => r.ok) : ready.ok === true;
+  const readyCard = el("div", "card agent-card agent-card-wide agent-ready-card");
+  const readyHead = el("div", "agent-card-head-row");
+  readyHead.appendChild(el("h2", "", "运行前提检查"));
+  readyHead.appendChild(
+    el(
+      "span",
+      `agent-status-pill ${allReady ? "ok" : "warn"}`,
+      allReady ? `全部就绪 (${readyItems.length})` : `待处理 ${readyItems.filter((r) => !r.ok).length} 项`,
+    ),
+  );
+  readyCard.appendChild(readyHead);
+  if (allReady) {
     const okBox = el("div", "agent-ready-banner is-ok");
     okBox.appendChild(
       el(
         "div",
         "agent-ready-item",
-        `✅ 所有运行前提均已就绪（共检查 ${checks.length || 1} 项，总开关与模型均可用）`,
+        `所有运行前提均已就绪（共检查 ${readyItems.length || 1} 项，总开关与模型均可用）`,
       ),
     );
     readyCard.appendChild(okBox);
   } else {
-    const warnBox = el("div", "agent-ready-banner is-warn");
-    const rows = agentReadyRows(info);
-    if (rows.length) {
-      rows.forEach(([title, text]) => {
-        const row = el("div", "agent-ready-item");
-        row.appendChild(el("strong", "", title));
-        row.appendChild(el("span", "", text));
-        warnBox.appendChild(row);
+    const listBox = el("div", "agent-ready-list");
+    if (readyItems.length) {
+      readyItems.forEach((item) => {
+        const row = el("div", `agent-ready-row ${item.ok ? "is-ok" : "is-warn"}`);
+        const left = el("div", "agent-ready-row-main");
+        left.appendChild(el("span", `agent-ready-dot ${item.ok ? "ok" : "warn"}`));
+        left.appendChild(el("strong", "agent-ready-row-title", item.title));
+        const body = el("div", "agent-ready-row-body");
+        body.appendChild(el("span", "agent-ready-row-detail", item.detail));
+        if (item.fix) body.appendChild(el("span", "agent-ready-row-fix", item.fix));
+        const badge = el("span", `agent-status-pill ${item.ok ? "ok" : "warn"}`, item.ok ? "已满足" : "待处理");
+        row.append(left, body, badge);
+        listBox.appendChild(row);
       });
     } else {
-      warnBox.appendChild(el("div", "agent-ready-item", "⚠ 当前尚未满足运行条件或总开关未开启"));
+      listBox.appendChild(el("div", "agent-ready-row is-warn", "当前尚未满足运行条件或总开关未开启"));
     }
-    const readyNote = String(ready.note || "").trim();
-    if (readyNote) warnBox.appendChild(el("p", "muted", readyNote));
-    readyCard.appendChild(warnBox);
+    readyCard.appendChild(listBox);
   }
   cards.push(readyCard);
 
@@ -1016,8 +1034,15 @@ function agentSkillsPanel(rows) {
         String(item.summary || "").trim() ||
         (triggers.length ? `适用：${triggers.join("、")}` : String(item.note || "").trim());
       if (descText) top.appendChild(el("p", "agent-skill-desc", descText));
+      const metaParts = [];
+      if (!official && Number(item.created_at) > 0) {
+        metaParts.push(`创建于 ${formatStamp(item.created_at)}`);
+      }
       if (caps.length) {
-        top.appendChild(el("div", "agent-item-sub", `依赖工具：${caps.join("、")}`));
+        metaParts.push(`依赖工具：${caps.join("、")}`);
+      }
+      if (metaParts.length) {
+        top.appendChild(el("div", "agent-item-sub agent-skill-meta", metaParts.join(" · ")));
       }
       skillCard.appendChild(top);
 
@@ -1106,6 +1131,7 @@ function openSkillDetail(item) {
         sec.appendChild(el("p", "", val));
         wrap.appendChild(sec);
       };
+      if (Number(skill.created_at) > 0) addSec("创建时间", formatStamp(skill.created_at));
       if (triggers.length) addSec("适用场景", triggers.join("、"));
       addSec("不要使用", skill.when_not);
       if (steps.length) {

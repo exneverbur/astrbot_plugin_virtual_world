@@ -2824,3 +2824,164 @@ button.bg-delete-btn,
 .agent-install-actions { display:flex; justify-content:flex-end; align-items:center; flex-wrap:wrap; gap:8px; }
 .agent-install-actions > :first-child { margin-right:auto; }
 .log-category-filter { display:grid; gap:8px; }
+
+
+/* ── v4.0.0 Agent 管理页 / 工作中心 / 成长中心 精修视觉 ── */
+.agent-ready-card .agent-card-head-row { margin-bottom: 12px; }
+.agent-ready-list { display: grid; gap: 8px; }
+.agent-ready-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 210px) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--bg-inset, #f8fafc);
+  transition: border-color .15s ease, background .15s ease;
+}
+.agent-ready-row.is-warn {
+  border-color: color-mix(in srgb, var(--warn, #d97706) 35%, var(--line));
+  background: color-mix(in srgb, var(--warn, #d97706) 6%, var(--card, #fff));
+}
+.agent-ready-row-main { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.agent-ready-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.agent-ready-dot.ok { background: #16a34a; box-shadow: 0 0 0 3px #16a34a22; }
+.agent-ready-dot.warn { background: #d97706; box-shadow: 0 0 0 3px #d9770624; }
+.agent-ready-row-title { font-size: .88rem; color: var(--text); }
+.agent-ready-row-body { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-width: 0; font-size: .85rem; }
+.agent-ready-row-detail { color: var(--text-2); overflow-wrap: anywhere; }
+.agent-ready-row-fix { color: var(--warn, #b45309); font-size: .82rem; }
+@media (max-width: 720px) {
+  .agent-ready-row { grid-template-columns: 1fr auto; }
+  .agent-ready-row-body { grid-column: 1 / -1; }
+}
+
+/* 高级管理 KPI 与技术参数 */
+.agent-kpi-grid { gap: 14px; }
+.agent-kpi {
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: linear-gradient(180deg, var(--card, #fff), var(--bg-inset, #f8fafc));
+  transition: transform .16s ease, border-color .16s ease, box-shadow .16s ease;
+}
+.agent-kpi:hover {
+  transform: translateY(-1px);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  box-shadow: 0 6px 18px #0f172a0d;
+}
+.agent-tech-details {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--card, #fff);
+  padding: 12px 16px;
+}
+.agent-tech-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: .9rem;
+  color: var(--text-2);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.agent-tech-details > summary::-webkit-details-marker { display: none; }
+.agent-tech-details > summary::after { content: "展开诊断"; font-size: .78rem; font-weight: 500; color: var(--muted); }
+.agent-tech-details[open] > summary::after { content: "收起"; }
+.agent-tech-details[open] > summary { margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.agent-tech-block {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px;
+  background: var(--bg-inset, #f8fafc);
+}
+
+/* 工作中心精修 */
+#agent-work { display: grid; gap: 16px; }
+#agent-work .agent-card {
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  box-shadow: 0 2px 10px #0f172a06;
+}
+#agent-work .agent-item-list { display: grid; gap: 10px; margin-top: 8px; }
+#agent-work .agent-item-row {
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--bg-inset, #f8fafc);
+  transition: border-color .16s ease, box-shadow .16s ease, transform .14s ease;
+}
+#agent-work .agent-item-row:hover {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  box-shadow: 0 4px 14px #0f172a0b;
+  transform: translateY(-1px);
+}
+
+/* 成长中心精修（分段导航 + 经验轨迹 + 技能卡片 + 知识卡） */
+#agent-learning { display: grid; gap: 14px; }
+.growth-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--bg-inset, #f1f5f9);
+  border: 1px solid var(--line);
+  width: fit-content;
+}
+.growth-nav .ui-filter-pill {
+  border: 0;
+  background: transparent;
+  border-radius: 9px;
+  padding: 6px 14px;
+  font-weight: 500;
+  transition: background .15s ease, color .15s ease, box-shadow .15s ease;
+}
+.growth-nav .ui-filter-pill.on {
+  background: var(--card, #fff);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 4px #0f172a14;
+}
+.growth-content { display: grid; gap: 14px; }
+.growth-event, .growth-card {
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--bg-inset, #f8fafc);
+  padding: 13px 15px;
+  transition: border-color .15s ease;
+}
+.growth-event:hover, .growth-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
+}
+.agent-skill-grid { gap: 14px; }
+.agent-skill-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 15px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: linear-gradient(180deg, var(--card, #fff), var(--bg-inset, #f8fafc));
+  transition: border-color .16s ease, box-shadow .16s ease, transform .14s ease;
+}
+.agent-skill-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  box-shadow: 0 6px 18px #0f172a0c;
+  transform: translateY(-1px);
+}
+.agent-skill-meta {
+  margin-top: 6px;
+  font-size: .8rem;
+  color: var(--muted);
+}
+.agent-skill-foot {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}

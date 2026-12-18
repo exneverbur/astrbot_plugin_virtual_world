@@ -15,10 +15,7 @@ from .defaults import (
 AGENT_SECTION_TASK_LIMIT = 10
 
 
-AGENT_READY_NOTE = (
-    "不用在 AstrBot 里另开 Agent 或工具开关：这里放行的工具由插件直接调用，"
-    "只要求模型能按步骤回答。"
-)
+AGENT_READY_NOTE = ""
 
 
 def empty_agent_section() -> dict[str, Any]:
@@ -274,21 +271,6 @@ def readiness(section: dict[str, Any], world_agent: Any, port: Any) -> dict[str,
             has_context,
             "有：工具会借用最近这条消息" if has_context else "刚启动，还没收到过消息",
             "等群里有人说一句再让她办：工具要借一条真实消息当上下文",
-        )
-    catalog_block = section.get("tool_catalog")
-    catalog_block = (
-        catalog_block if isinstance(catalog_block, dict) else {}
-    )
-    total = int(catalog_block.get("total") or 0)
-    known = int(catalog_block.get("known") or 0)
-    if total > 0:
-        # 一条都没放行时不摆这一行：否则"放行 0 个"被标成满足，看着像假的
-        ready_check(
-            "tools",
-            "放行的工具宿主里有",
-            known > 0,
-            f"放行 {total} 个，宿主里找到 {known} 个",
-            "放行的工具一个都没注册：装对应插件，或换一个能用的动作",
         )
     failed = [row["code"] for row in checks if not row["ok"]]
     return {

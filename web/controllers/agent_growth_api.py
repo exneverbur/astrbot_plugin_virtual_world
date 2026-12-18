@@ -28,26 +28,44 @@ from .base import BaseController, _main_override
 class AgentGrowthController(BaseController):
     def _astrbot_chat_providers(self) -> list[dict[str, str]]:
         context = getattr(self, "context", None)
+        if context is None:
+            context = getattr(getattr(self, "plugin", None), "context", None)
+        providers: list[Any] = []
         getter = getattr(context, "get_all_providers", None)
-        items: list[dict[str, str]] = []
-        seen: set[str] = set()
         if callable(getter):
             try:
-                providers = getter() or []
+                providers = list(getter() or [])
             except Exception:
                 providers = []
-            for p in providers:
-                try:
-                    meta = p.meta() if callable(getattr(p, "meta", None)) else None
-                    pid = str(getattr(meta, "id", "") or getattr(p, "provider_id", "") or "").strip()
-                    model = str(getattr(meta, "model", "") or getattr(p, "model_name", "") or "").strip()
-                except Exception:
-                    continue
-                if not pid or pid in seen:
-                    continue
-                seen.add(pid)
-                label = f"{pid} ({model})" if model and model not in pid else pid
-                items.append({"id": pid, "label": label})
+        if not providers and context is not None:
+            pm = getattr(context, "provider_manager", None)
+            providers = list(getattr(pm, "provider_insts", None) or [])
+        items: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for p in providers:
+            pid = ""
+            model = ""
+            try:
+                meta = p.meta() if callable(getattr(p, "meta", None)) else None
+                pid = str(getattr(meta, "id", "") or "").strip()
+                model = str(getattr(meta, "model", "") or "").strip()
+            except Exception:
+                pass
+            cfg = getattr(p, "provider_config", None)
+            if isinstance(cfg, dict):
+                if not pid:
+                    pid = str(cfg.get("id") or "").strip()
+                if not model:
+                    model = str(cfg.get("model") or "").strip()
+            if not pid:
+                pid = str(getattr(p, "provider_id", "") or "").strip()
+            if not model:
+                model = str(getattr(p, "model_name", "") or "").strip()
+            if not pid or pid in seen:
+                continue
+            seen.add(pid)
+            label = f"{pid} ({model})" if model and model not in pid else pid
+            items.append({"id": pid, "label": label})
         return items
 
     async def _executor_view(self):

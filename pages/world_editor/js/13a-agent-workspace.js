@@ -1071,9 +1071,13 @@ function renderAgentExecutors(host, data) {
       providerSel.value = currentPid;
       const hostFeedback = el("p", "muted agent-executor-feedback");
       const updateHostFeedback = () => {
-        hostFeedback.textContent = providerSel.value
-          ? `将使用指定供应商：${providerSel.value}`
-          : "留空时自动跟随插件主模型。";
+        if (!providers.length) {
+          hostFeedback.textContent = "未读取到供应商列表，请重载插件后刷新页面。";
+        } else {
+          hostFeedback.textContent = providerSel.value
+            ? `将使用指定供应商：${providerSel.value}`
+            : `留空时自动跟随插件主模型（已读取 ${providers.length} 个可用供应商）。`;
+        }
       };
       updateHostFeedback();
       providerSel.onchange = () => { updateHostFeedback(); markDirty("executors"); };
