@@ -769,6 +769,51 @@ def _missing_builtin_items(raw: dict[str, Any]) -> list[MigrationItem]:
     ]
 
 
+LEGACY_MEDIA_BUILTIN_IDS: tuple[str, ...] = (
+    "selfie",
+    "take_photo",
+    "leg_photo",
+    "change_clothes",
+)
+
+
+def _legacy_media_action_items(raw: dict[str, Any]) -> list[MigrationItem]:
+    """旧版默认启用过依赖外部指令的内置拍照/换衣动作；现已默认停用，改为推荐扩展接管。"""
+
+    actions = raw.get("actions")
+    if not isinstance(actions, list):
+        return []
+    active: list[tuple[str, str]] = []
+    for entry in actions:
+        if not isinstance(entry, dict):
+            continue
+        aid = str(entry.get("id") or "")
+        if aid in LEGACY_MEDIA_BUILTIN_IDS and bool(entry.get("enabled")):
+            active.append((aid, str(entry.get("name") or aid)))
+    if not active:
+        return []
+    labels = [name for _, name in active]
+    return [
+        MigrationItem(
+            id="actions:disable_legacy_media_builtins",
+            title="内置动作默认项调整",
+            field_path="actions.legacy_media_disabled",
+            before="已启用：" + "、".join(labels),
+            after="默认停用：" + "、".join(labels),
+            reversible=True,
+            kind=KIND_GROUP,
+            label=f"停用 {len(active)} 个旧内置摄影与换装动作",
+            note=(
+                "自拍、拍照、拍腿的照片、换一套衣服已调整为默认停用，推荐交由"
+                "「虚拟世界: 魔法衣橱」等扩展动作统一接管，避免重复触发；"
+                "如需继续使用旧外部指令，可在动作页重新开启或点击跳过。"
+            ),
+            writes={f"actions[id={aid}].enabled": False for aid, _ in active},
+            default_on=True,
+        )
+    ]
+
+
 def _default_bond_items(raw: dict[str, Any]) -> list[MigrationItem]:
     """老存档的默认关系还是「陌生人」、而且不是用户亲手选的。"""
 
@@ -1047,6 +1092,7 @@ def detect_all(
             + _genre_items(raw_world)
             + _action_items(raw_world)
             + _missing_builtin_items(raw_world)
+            + _legacy_media_action_items(raw_world)
             + _default_bond_items(raw_world)
             + _profile_items(raw_world)
             + _search_items(raw_world)

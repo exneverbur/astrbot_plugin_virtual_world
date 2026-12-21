@@ -1697,7 +1697,7 @@ function storageCard(world) {
 function extensionsCard() {
   const section = settingsSection(
     "扩展",
-    "装了哪些扩展包，以及它们各自的配置。字段由扩展包自己声明，这里只照着画。",
+    "装了哪些扩展包，以及它们各自的配置。",
     "没装扩展时这里是空的；装了之后改完点卡片上的「保存」才生效。",
   );
   // 扩展的值不写在 world.json 里：别让它们点亮「有未保存的改动」

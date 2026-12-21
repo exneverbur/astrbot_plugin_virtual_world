@@ -2562,7 +2562,8 @@ DEFAULT_WORLD: dict[str, Any] = {
             "on_complete": {
                 "trigger": "llm_followup",
                 "prompt_hint": (
-                    "可以自然提剧名和看到第几集，但别报清单、别念进度条"
+                    "刚看完一集，用你自己的口吻自然聊聊这一集里印象最深的一两处具体剧情、人物反应或反转吐槽"
+                    "（可以顺带提剧名和刚看完第几集，但别干巴巴只报集数、别报清单、别念进度条）"
                 ),
                 "effects_per_minute": {"boredom": "-0.004", "curiosity": "-0.0006"},
             },
@@ -2846,9 +2847,9 @@ DEFAULT_WORLD: dict[str, Any] = {
             # 做成持续动作的话要等"上网中"结束才调用工具，群里要等好几分钟才看得到结果。
             "category": "instant",
             "llm_level": "tool",
-            # 不带默认工具：本机装了哪个搜索工具由用户自己挑，
-            # 没选时这一步会被跳过并在日志与编辑器横幅里写明。
-            "tool_names": [],
+            # 默认跟随「全局设置 → 联网搜索」里配好的工具；
+            # 若全局也没配，这一步会被跳过并在日志与编辑器横幅里写明。
+            "tool_names": ["@global_search"],
             "tool_fallbacks": [],
             # 检索流水线：多查询 → 结果归一化成证据 →（可选）读正文 → 按证据讲
             "tool_flow": "search",

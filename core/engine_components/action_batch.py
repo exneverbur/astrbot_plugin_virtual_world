@@ -132,7 +132,19 @@ async def _available_definition(
             return None
         photo_act = getattr(self, "_photo_action_id", lambda: "")()
         if has_am_fn(state, "lock_photo") and definition.id in {
-            x for x in (photo_act, "take_photo", "selfie", "photo") if x
+            x
+            for x in (
+                photo_act,
+                "take_photo",
+                "selfie",
+                "photo",
+                "wardrobe_take_photo",
+                "wardrobe_selfie",
+                "wardrobe_leg_photo",
+                "photo_with_target",
+                "wardrobe_try_image",
+            )
+            if x
         }:
             am = get_am_fn(state, "lock_photo") or {}
             reason = str(am.get("label") or "这会儿没法拍照")

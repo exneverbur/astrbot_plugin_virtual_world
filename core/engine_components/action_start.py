@@ -18,7 +18,13 @@ if TYPE_CHECKING:
 
 
 async def _extension_start(
-    self: ActionAgentSubsystem, state: WorldState, outcome: TickOutcome, definition: ActionDef, action: PlannedAction,
+    self: ActionAgentSubsystem,
+    state: WorldState,
+    outcome: TickOutcome,
+    definition: ActionDef,
+    action: PlannedAction,
+    *,
+    depth: int = 0,
 ) -> bool:
     # 扩展要的会话是**这一轮实际回话的会话**，不是"状态所属会话"：
     # 状态是整组共用的一份（``state.session_id`` 常是主页那个会话），扩展拿它去发卡
@@ -77,6 +83,26 @@ async def _extension_start(
         )
     if note:
         outcome.add_speech(note, outcome.home())
+    take_fu = getattr(self.extensions, "take_followups", None)
+    followups = list(take_fu() or ()) if callable(take_fu) else []
+    if (
+        followups
+        and not bool(getattr(self, "_silent_followup", False))
+        and getattr(self, "llm", None) is not None
+        and int(getattr(outcome, "_ext_continuations", 0)) < 1
+        and depth <= int(getattr(self.world.limits, "max_action_chain_depth", 5) or 5)
+    ):
+        detail, hint = followups[0]
+        outcome._ext_continuations = int(getattr(outcome, "_ext_continuations", 0)) + 1
+        node = self.node(getattr(state, "node_id", "")) or self.node(self.default_node_id())
+        eff_hint = hint or (
+            f"她刚执行了「{definition.name or definition.id}」并看到了上面的内部信息。"
+            "现在根据这些信息直接继续后续动作或自然回应对方，不要把内部清单原文念出来。"
+        )
+        try:
+            await self._llm_followup(state, node, outcome, eff_hint, detail, depth=depth + 1)
+        except Exception as exc:
+            self._log("debug", f"扩展动作续接失败（{definition.id}）：{exc}")
     return True
 
 
@@ -364,7 +390,7 @@ async def _start_action(
     from_plan: bool = False,
     skip_drowsy: bool = False,
 ) -> None:
-    if not await _extension_start(self, state, outcome, definition, action):
+    if not await _extension_start(self, state, outcome, definition, action, depth=depth):
         return
     if not definition.available_in(state.node_id):
         outcome.notes.append(

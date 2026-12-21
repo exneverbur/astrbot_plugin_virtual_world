@@ -57,6 +57,7 @@ class ExtensionManager:
         self.events = EventBus()
         self.web_gateway = ExtensionWebGateway()
         self._post_turn_outbox: dict[str, list[StagedOutbound]] = {}
+        self._pending_followups: list[tuple[str, str]] = []
 
     # ---------------- Bus Binding & Registration ----------------
 
@@ -490,6 +491,10 @@ class ExtensionManager:
                         res = ""
                     else:
                         self._apply_sync_effects(ctx)
+                        if ctx.effects.followups:
+                            for fu in list(ctx.effects.followups):
+                                self._pending_followups.append((fu.detail, fu.hint))
+                            ctx.effects.followups.clear()
                         if ctx.state is not None and ctx.effects.events:
                             for ev in list(ctx.effects.events):
                                 self._schedule_coro(self.log(ctx.state, ev.kind, ev.detail))
@@ -515,6 +520,12 @@ class ExtensionManager:
             if note:
                 return note
         return ""
+
+    def take_followups(self) -> list[tuple[str, str]]:
+        """Pop staged extension follow-up continuations produced by the last action."""
+        items = list(self._pending_followups)
+        self._pending_followups.clear()
+        return items
 
     def hidden_actions(self, state: Any, session_id: str = "") -> set[str]:
         picked: set[str] = set()
@@ -983,7 +994,30 @@ class ExtensionManager:
         except Exception as exc:
             self._warn(f"扩展发图失败：{type(exc).__name__}: {exc}")
             return False
-        return self._receipt_ok(receipt, sid)
+        ok = self._receipt_ok(receipt, sid)
+        if not ok:
+            return False
+        engine = self._engine()
+        if engine is not None and hasattr(engine, "session_state"):
+            try:
+                async with engine.session_state(sid) as fresh:
+                    fresh.note_chat(
+                        user_id="__self__",
+                        name=fresh.bot_current_nickname or fresh.bot_base_nickname or "她",
+                        text="[图片]",
+                        now=engine._now(),
+                        keep=engine.chat_history_limit(),
+                        is_self=True,
+                        images=[target],
+                        origin=sid,
+                    )
+                    try:
+                        engine._tag_chat_origin(fresh, sid)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        return True
 
     async def card(
         self,
@@ -1026,7 +1060,11 @@ class ExtensionManager:
     def _model_channel(self, slot: str = "") -> Any:
         key = str(slot or "").strip().lower()
         engine = self._engine()
-        if not key or engine is None or key not in MODEL_SLOTS:
+        if engine is None:
+            return self.llm()
+        if key in ("llm", "main"):
+            return getattr(engine, "llm", None) or self.llm()
+        if not key or key not in MODEL_SLOTS:
             return self.llm()
         return getattr(engine, f"{key}_llm", None) or self.llm()
 
@@ -1087,6 +1125,50 @@ class ExtensionManager:
             return str(getattr(state, "node_id", "") or "")
         return str(getattr(n, "name", "") or getattr(n, "id", "") or "")
 
+    def recent_user_image(self, state: Any, session_id: str = "") -> str:
+        """Return latest non-self, non-meme image source/path in this session's chat history."""
+        if state is None:
+            return ""
+        engine = self._engine()
+        sid = str(session_id or getattr(state, "session_id", "") or "").strip()
+        if engine is not None and hasattr(engine, "chat_window"):
+            try:
+                rows = list(engine.chat_window(state, sid) or [])
+            except Exception:
+                rows = list(getattr(state, "recent_chat", None) or [])
+        else:
+            rows = list(getattr(state, "recent_chat", None) or [])
+        state_sid = str(getattr(state, "session_id", "") or "").strip()
+
+        def _pick(strict_origin: bool) -> str:
+            for item in reversed(rows):
+                if not isinstance(item, dict):
+                    continue
+                if bool(item.get("is_self")):
+                    continue
+                if str(item.get("image_kind") or "") == "meme":
+                    continue
+                origin = str(item.get("origin") or state_sid).strip()
+                if strict_origin and sid and origin and origin != sid:
+                    continue
+                refs = [str(v or "").strip() for v in (item.get("images") or [])]
+                ids = [str(v or "").strip() for v in (item.get("media_ids") or [])]
+                for idx in range(max(len(refs), len(ids)) - 1, -1, -1):
+                    ref = refs[idx] if idx < len(refs) else ""
+                    mid = ids[idx] if idx < len(ids) else ""
+                    if mid and engine is not None and hasattr(engine, "media_file_source"):
+                        try:
+                            local_src = str(engine.media_file_source(mid) or "").strip()
+                            if local_src:
+                                return local_src
+                        except Exception:
+                            pass
+                    if ref:
+                        return ref
+            return ""
+
+        return _pick(strict_origin=True) or _pick(strict_origin=False)
+
     def nodes(self) -> list[dict[str, str]]:
         world = getattr(self._engine(), "world", None)
         picked: list[dict[str, str]] = []
@@ -1098,6 +1180,34 @@ class ExtensionManager:
                 }
             )
         return picked
+
+    def is_home_zone(self, node_id: str = "", *, state: Any = None) -> bool:
+        world = getattr(self._engine(), "world", None)
+        if world is None or not hasattr(world, "is_home_zone"):
+            return False
+        nid = str(node_id or (getattr(state, "node_id", "") if state is not None else "") or "").strip()
+        if not nid:
+            return False
+        try:
+            return bool(world.is_home_zone(nid))
+        except Exception:
+            return False
+
+    def home_node_ids(self) -> list[str]:
+        world = getattr(self._engine(), "world", None)
+        if world is None or not hasattr(world, "home_zone_id") or not hasattr(world, "nodes_in_zone"):
+            return []
+        try:
+            hz = world.home_zone_id()
+            if not hz:
+                return []
+            return [
+                str(getattr(n, "id", "")).strip()
+                for n in (world.nodes_in_zone(hz) or [])
+                if str(getattr(n, "id", "")).strip()
+            ]
+        except Exception:
+            return []
 
     def pronoun(self) -> str:
         world = getattr(self._engine(), "world", None)
@@ -1381,9 +1491,72 @@ class ExtensionManager:
                     engine._tag_chat_origin(fresh, sid)
                 except Exception:
                     pass
+                try:
+                    await self.log(
+                        fresh,
+                        "extension_say",
+                        {"text": body[:240], "note": body[:240], "origin": sid},
+                    )
+                except Exception:
+                    pass
         except Exception:
             return True
         return True
+
+    async def followup_say(
+        self,
+        session_id: str,
+        *,
+        hint: str,
+        detail: str = "",
+        image_path: str = "",
+    ) -> bool:
+        """Run SOLIS's native ``_llm_followup`` pipeline so background actions speak in full persona."""
+        engine = self._engine()
+        sid = str(session_id or "").strip()
+        if engine is None or not sid or not hasattr(engine, "_llm_followup"):
+            return False
+        if "." in (__package__ or ""):
+            from ..core.engine_components._base import TickOutcome  # noqa: PLC0415
+        else:
+            from core.engine_components._base import TickOutcome  # type: ignore[no-redef]
+
+        speeches: list[tuple[str, str]] = []
+        try:
+            async with engine.session_state(sid) as live:
+                node = engine.node(getattr(live, "node_id", "")) or engine.node(engine.default_node_id())
+                outcome = TickOutcome(sid)
+                outcome.speech_home = sid
+                outcome.speech_kind = "reply"
+                img_urls = [str(image_path).strip()] if str(image_path or "").strip() else None
+                await engine._llm_followup(
+                    live,
+                    node,
+                    outcome,
+                    str(hint or "").strip(),
+                    str(detail or "").strip(),
+                    image_urls=img_urls,
+                    depth=1,
+                )
+                for item in list(getattr(outcome, "speeches", None) or []):
+                    if isinstance(item, tuple) and len(item) >= 2:
+                        t_sid, txt = str(item[0] or sid), str(item[1] or "").strip()
+                    elif isinstance(item, dict):
+                        t_sid = str(item.get("session_id") or sid)
+                        txt = str(item.get("text") or "").strip()
+                    else:
+                        t_sid, txt = sid, str(getattr(item, "text", item) or "").strip()
+                    if txt:
+                        speeches.append((t_sid or sid, txt))
+        except Exception as exc:
+            logger.warning("[vw-ext] 原生续说 followup_say 失败：%s", exc)
+            return False
+
+        delivered = False
+        for target_sid, txt in speeches:
+            if await self.say(None, txt, session_id=target_sid):
+                delivered = True
+        return delivered
 
     def snapshot(self, state: Any = None) -> dict[str, Any]:
         items: list[dict[str, Any]] = []

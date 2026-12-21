@@ -275,6 +275,11 @@ def resolve_tools(self: ActionAgentSubsystem, definition: ActionDef, node_id: st
     if GLOBAL_SEARCH_TOOL in names:
         # 只声明"我要联网搜索"：具体工具名由全局配置一处决定
         return self.global_search_tools(definition, node_id)
+    if not names and str(getattr(definition, "tool_flow", "") or "").strip() == "search":
+        # 旧世界配置里 search_web 的 tool_names 为空时，自动回落跟随全局联网搜索工具
+        global_tools = self.global_search_tools(definition, node_id)
+        if global_tools:
+            return global_tools
     result: list[str] = []
     for name in names:
         chosen = self.resolve_tool(definition.id, node_id, name)

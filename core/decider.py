@@ -649,7 +649,12 @@ class Decider:
         if action is None or not action.enabled:
             return False
         if action.llm_level == "tool":
-            return bool(action.tool_list())
+            if action.tool_list():
+                return True
+            if str(getattr(action, "tool_flow", "") or "").strip() == "search":
+                global_names = getattr(getattr(self.world, "search", None), "tool_names", None) or []
+                return bool(global_names)
+            return False
         return True
 
     def _search_topic(self, action_id: str = "search_web") -> str:

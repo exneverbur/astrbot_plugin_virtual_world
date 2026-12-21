@@ -243,6 +243,7 @@ class Candidate:
     relocate: bool = True
     llm_level: str = "template"
     tool_names: tuple[str, ...] = ()
+    tool_flow: str = ""
     trigger_command: str = ""
     quota: dict[str, int] = field(default_factory=dict)
     target_type: str = "none"
@@ -589,16 +590,24 @@ def check_candidate(candidate: Candidate, facts: Facts) -> list[str]:
                 f"（allowed_targets={'/'.join(candidate.allowed_targets)}）"
             )
 
-    # 工具能力：工具型动作必须至少配了一个工具（老代码里 action_usable 就是这个口径）。
+    # 工具能力：工具型动作必须至少配了一个工具（老代码里 action_usable 就是这个口径）；
+    # 联网检索型动作（tool_flow == "search"）留空或声明 @global_search 时自动跟随全局联网搜索工具。
     if candidate.tool_names or candidate.llm_level == "tool":
-        if not candidate.tool_names:
+        uses_global_search = "@global_search" in candidate.tool_names or (
+            not candidate.tool_names and candidate.tool_flow == "search"
+        )
+        if not candidate.tool_names and not uses_global_search:
             reasons.append("工具型动作没有配置任何工具（tool_names 为空），执行不了")
         elif facts.available_tools is not None:
-            usable = [name for name in candidate.tool_names if name in facts.available_tools]
-            if not usable:
-                reasons.append(
-                    f"需要的工具都不可用（{'/'.join(candidate.tool_names)}）"
-                )
+            if uses_global_search:
+                if not facts.available_tools:
+                    reasons.append("需要的全局联网搜索工具不可用（当前没有可用工具）")
+            else:
+                usable = [name for name in candidate.tool_names if name in facts.available_tools]
+                if not usable:
+                    reasons.append(
+                        f"需要的工具都不可用（{'/'.join(candidate.tool_names)}）"
+                    )
 
     if candidate.trigger_command and facts.available_commands is not None:
         if candidate.trigger_command not in facts.available_commands:
@@ -780,6 +789,7 @@ def build_candidates(
             relocate=relocate,
             llm_level=str(_declared(definition, "llm_level", "template") or "template"),
             tool_names=tool_names,
+            tool_flow=str(_declared(definition, "tool_flow", "") or "").strip(),
             trigger_command=str(_declared(definition, "trigger_command", "") or "").strip(),
             quota=_declared_quota(definition),
             target_type=str(_declared(definition, "target_type", "none") or "none"),

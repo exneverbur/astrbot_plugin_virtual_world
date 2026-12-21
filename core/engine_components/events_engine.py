@@ -3272,17 +3272,42 @@ class EventsSubsystem(EngineComponent):
         )
 
     def _photo_action_id(self) -> str:
-        """事件出图用哪个动作：按配置里的顺序挑第一个启用、且带指令的。"""
+        """事件出图用哪个动作：优先按配置顺序挑内置/扩展拍照动作，内置停用或被扩展接管时自动兼容扩展拍照动作。"""
+
+        action_map = self.world.action_map()
+        ext_mgr = getattr(self, "extensions", None)
+        owned_by_ext = (
+            set(ext_mgr.owned_actions())
+            if ext_mgr is not None and hasattr(ext_mgr, "owned_actions")
+            else set()
+        )
+        hidden_ids: set[str] = set()
+        if ext_mgr is not None and hasattr(ext_mgr, "hidden_actions"):
+            try:
+                hidden_ids = set(ext_mgr.hidden_actions(None) or ())
+            except Exception:
+                hidden_ids = set()
+
+        def _usable(act_id: str) -> str:
+            action = action_map.get(str(act_id).strip())
+            if action is None or not action.enabled or action.id in hidden_ids:
+                return ""
+            if (
+                action.id not in owned_by_ext
+                and str(getattr(action, "llm_level", "")) == "command"
+                and not str(getattr(action, "trigger_command", "") or "").strip()
+            ):
+                return ""
+            return action.id
 
         for name in list(getattr(self.world.events, "photo_actions", []) or []):
-            action = self.world.action_map().get(str(name).strip())
-            if action is None or not action.enabled:
-                continue
-            if str(getattr(action, "llm_level", "")) == "command" and not str(
-                getattr(action, "trigger_command", "") or ""
-            ).strip():
-                continue
-            return action.id
+            picked = _usable(name)
+            if picked:
+                return picked
+        for ext_photo_id in ("wardrobe_take_photo", "wardrobe_selfie", "wardrobe_leg_photo"):
+            picked = _usable(ext_photo_id)
+            if picked:
+                return picked
         return ""
 
     async def photo_now(

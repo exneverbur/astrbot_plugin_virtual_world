@@ -123,11 +123,20 @@ class HostSDK:
     def nodes(self) -> list[dict[str, str]]:
         return self._manager.nodes()
 
+    def is_home_zone(self, node_id: str = "", *, state: Any = None) -> bool:
+        return self._manager.is_home_zone(node_id=node_id, state=state)
+
+    def home_node_ids(self) -> list[str]:
+        return self._manager.home_node_ids()
+
     def node(self, state: Any) -> Any:
         return self._manager.node(state)
 
     def place_text(self, state: Any) -> str:
         return self._manager.place_text(state)
+
+    def recent_user_image(self, state: Any, session_id: str = "") -> str:
+        return self._manager.recent_user_image(state, session_id=session_id)
 
     def pronoun(self) -> str:
         return self._manager.pronoun()
@@ -169,6 +178,38 @@ class HostSDK:
 
     async def say(self, session_id: str, text: str, *, state: Any = None) -> bool:
         return await self._manager.say(state, _keep_paragraphs(text), session_id=session_id)
+
+    async def followup_say(
+        self,
+        session_id: str,
+        *,
+        hint: str,
+        detail: str = "",
+        image_path: str = "",
+    ) -> bool:
+        """Trigger SOLIS's native ``_llm_followup`` reply pipeline from a background task."""
+        return await self._manager.followup_say(
+            session_id,
+            hint=hint,
+            detail=detail,
+            image_path=image_path,
+        )
+
+    async def log_event(
+        self,
+        session_id: str,
+        kind: str,
+        detail: dict[str, Any] | None = None,
+        *,
+        state: Any = None,
+    ) -> None:
+        """Write an extension event record into SOLIS ``event_log``."""
+        live = state
+        if live is None and session_id:
+            live = await self.get_state(session_id)
+        if live is None:
+            return
+        await self._manager.log(live, kind, detail)
 
     async def send_image(self, session_id: str, source: str) -> bool:
         return await self._manager.image(session_id, source)

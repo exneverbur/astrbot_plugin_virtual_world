@@ -32,6 +32,12 @@ class StagedEventLog:
 
 
 @dataclass
+class StagedFollowup:
+    detail: str
+    hint: str = ""
+
+
+@dataclass
 class StagedOutbound:
     kind: str  # "say" | "image" | "card"
     session_id: str
@@ -53,6 +59,7 @@ class StagedEffects:
     sleep_delays: list[tuple[float | int | None, str]] = field(default_factory=list)
     sleep_relief: float = 0.0
     self_notes: list[str] = field(default_factory=list)
+    followups: list[StagedFollowup] = field(default_factory=list)
 
 
 class TurnContext:
@@ -165,6 +172,14 @@ class TurnContext:
         body = " ".join(str(text or "").split())
         if body:
             self._effects.self_notes.append(body)
+
+    def followup(self, detail: str, *, hint: str = "") -> None:
+        """Stage a bounded same-turn LLM continuation with private inspection results."""
+        body = str(detail or "").strip()
+        if body:
+            self._effects.followups.append(
+                StagedFollowup(detail=body[:2400], hint=str(hint or "").strip()[:400])
+            )
 
     def queue_say(self, text: str, *, session_id: str = "") -> None:
         """Stage an outbound message to be sent safely after the state lock releases."""
