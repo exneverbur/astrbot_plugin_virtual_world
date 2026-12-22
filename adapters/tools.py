@@ -87,15 +87,37 @@ class AstrBotTools:
 
     @staticmethod
     def _builtin_tools(manager) -> list[Any]:
-        """AstrBot 的内置工具列表；老版本没有这个接口时返回空。"""
+        """AstrBot 的内置工具列表（兼容 v4.20-v4.29 iter_builtin_tools 与 v4.30+ 运行时电脑工具）。"""
 
+        picked: list[Any] = []
+        seen: set[str] = set()
         iterator = getattr(manager, "iter_builtin_tools", None)
-        if not callable(iterator):
-            return []
-        try:
-            return list(iterator() or [])
-        except Exception:
-            return []
+        if callable(iterator):
+            try:
+                for t in iterator() or ():
+                    name = str(getattr(t, "name", "") or "").strip()
+                    if name and name not in seen:
+                        seen.add(name)
+                        picked.append(t)
+            except Exception:
+                pass
+        if not picked:
+            try:
+                from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
+
+                getter = getattr(FunctionToolExecutor, "_get_runtime_computer_tools", None)
+                if callable(getter):
+                    for rt in ("local", "sandbox"):
+                        raw = getter(rt, None)
+                        items = list(raw.values()) if isinstance(raw, dict) else list(raw or ())
+                        for t in items:
+                            name = str(getattr(t, "name", "") or "").strip()
+                            if name and name not in seen:
+                                seen.add(name)
+                                picked.append(t)
+            except Exception:
+                pass
+        return picked
 
     def _manager(self):
         try:

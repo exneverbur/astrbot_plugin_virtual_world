@@ -116,6 +116,40 @@ _SEARCH_CONFIG = {
 }
 
 
+def _import_computer_tools_util() -> Any:
+    """Import AstrBot computer_tools.util across v4.20-v4.29 and v4.30+."""
+    try:
+        from astrbot.core.astr_agent_runtime.tools.computer_tools import util as mod
+
+        return mod
+    except ImportError:
+        from astrbot.core.tools.computer_tools import util as mod
+
+        return mod
+
+
+def _runtime_computer_tools_v430(settings: Mapping[str, Any] | None) -> list[Any]:
+    """Load dynamic runtime computer-use tools introduced in AstrBot v4.30+."""
+    cfg = settings or {}
+    runtime = str(cfg.get("computer_use_runtime") or "").strip()
+    if runtime not in ("local", "sandbox"):
+        return []
+    try:
+        from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
+
+        getter = getattr(FunctionToolExecutor, "_get_runtime_computer_tools", None)
+        if not callable(getter):
+            return []
+        sandbox_cfg = cfg.get("sandbox")
+        booter = sandbox_cfg.get("booter") if isinstance(sandbox_cfg, Mapping) else None
+        raw = getter(runtime, booter)
+        if isinstance(raw, Mapping):
+            return list(raw.values())
+        return list(raw or ())
+    except Exception:
+        return []
+
+
 def _blocked_computer_tools(settings: Mapping[str, Any], run_context: Any) -> set[str]:
     """按宿主对当前角色的实际许可缩减工具，不改变事件角色或宿主设置。"""
     admin_only = settings.get("computer_use_require_admin", True) and (
@@ -126,8 +160,8 @@ def _blocked_computer_tools(settings: Mapping[str, Any], run_context: Any) -> se
     denied = set(_HOST_COMPUTER_TOOL_NAMES - local_exec - local_files) if admin_only else set()
     if settings.get("computer_use_runtime") == "local":
         try:
-            from astrbot.core.tools.computer_tools.util import get_local_permission_policy
-            policy = get_local_permission_policy(run_context)
+            util_mod = _import_computer_tools_util()
+            policy = util_mod.get_local_permission_policy(run_context)
             if policy.filesystem_scope == "none":
                 denied.update(local_files)
             if not policy.allow_execution:
@@ -145,31 +179,38 @@ def _collect_host_tools(
     manager: Any, allowed: Mapping[str, str], skip: set[str], *, computer_enabled: bool,
     settings: Mapping[str, Any] | None = None,
 ) -> list[Any]:
-    """从 AstrBot FunctionToolManager 挑出当前允许且可用的宿主 / 插件 / MCP 工具。"""
+    """从 AstrBot FunctionToolManager（及 v4.30+ 运行时电脑工具）挑出当前允许且可用的宿主 / 插件 / MCP 工具。"""
 
-    if manager is None:
+    if manager is None and not computer_enabled:
         return []
     found: list[Any] = []
     seen = set(skip)
-    candidates: list[Any] = list(getattr(manager, "func_list", None) or ())
-    iterator = getattr(manager, "iter_builtin_tools", None)
+    candidates: list[Any] = list(getattr(manager, "func_list", None) or ()) if manager is not None else []
+    iterator = getattr(manager, "iter_builtin_tools", None) if manager is not None else None
     if callable(iterator):
         try:
             candidates.extend(list(iterator() or ()))
         except Exception:
             pass
+    if computer_enabled:
+        candidates.extend(_runtime_computer_tools_v430(settings))
     for tool in candidates:
         tname = str(getattr(tool, "name", "") or "").strip()
         if not tname or tname in seen or tname not in allowed:
             continue
-        if not computer_enabled and (
-            tname in _HOST_COMPUTER_TOOL_NAMES
-            or type(tool).__module__.startswith("astrbot.core.tools.computer_tools.")
-        ):
+        tmod = str(type(tool).__module__ or "")
+        is_computer_mod = (
+            tmod.startswith("astrbot.core.tools.computer_tools.")
+            or tmod.startswith("astrbot.core.astr_agent_runtime.tools.computer_tools.")
+        )
+        if not computer_enabled and (tname in _HOST_COMPUTER_TOOL_NAMES or is_computer_mod):
             continue
         # 只过滤 AstrBot 内置搜索。第三方同名工具可能使用自己的配置。
-        if (type(tool).__module__ == "astrbot.core.tools.web_search_tools"
-                and tname in _SEARCH_CONFIG and not (settings or {}).get(_SEARCH_CONFIG[tname])):
+        is_builtin_search_mod = tmod in (
+            "astrbot.core.tools.web_search_tools",
+            "astrbot.core.astr_agent_runtime.tools.web_search_tools",
+        )
+        if is_builtin_search_mod and tname in _SEARCH_CONFIG and not (settings or {}).get(_SEARCH_CONFIG[tname]):
             continue
         if not bool(getattr(tool, "active", True)):
             continue
@@ -217,17 +258,28 @@ class AstrBotAgentRunner:
         self._active_runners: dict[str, Any] = {}
 
     async def workspace_for_session(self, session_id: str):
-        """Use the same host workspace as the local computer tools."""
-        from astrbot.core.tools.computer_tools.util import workspace_root
-        from astrbot.core.workspace import resolve_workspace_root_for_umo
+        """Use the same host workspace as the local computer tools (v4.20-v4.30+ compatible)."""
+        from pathlib import Path
+        import tempfile
 
         db = getattr(self.plugin.context, "_db", None)
         if db is not None:
             try:
+                from astrbot.core.workspace import resolve_workspace_root_for_umo
+
                 return await resolve_workspace_root_for_umo(session_id, db)
             except Exception:
                 pass
-        return workspace_root(session_id)
+        try:
+            util_mod = _import_computer_tools_util()
+            return util_mod.workspace_root(session_id)
+        except Exception:
+            pass
+        # Fallback when AstrBot v4.30+ relocates internal workspace helpers
+        safe_sid = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(session_id or "default"))[:64]
+        base = Path(getattr(self.plugin, "data_dir", None) or tempfile.gettempdir()) / "agent_workspaces" / (safe_sid or "default")
+        base.mkdir(parents=True, exist_ok=True)
+        return base
 
     def request_stop(self, task_id: str) -> bool:
         runner = self._active_runners.get(str(task_id or ""))
@@ -286,13 +338,24 @@ class AstrBotAgentRunner:
         if not provider_id:
             return AgentRunResult(ok=False, used_official_runner=False, error="no_provider")
 
-        from astrbot.core.agent.hooks import BaseAgentRunHooks
-        from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
-        from astrbot.core.agent.tool import ToolSet
-        from astrbot.core.astr_agent_context import AgentContextWrapper, AstrAgentContext
-        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
-        from astrbot.core.provider.entities import ProviderRequest
-        from astrbot.core.provider.provider import Provider
+        try:
+            from astrbot.core.agent.hooks import BaseAgentRunHooks
+            from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
+            from astrbot.core.agent.tool import ToolSet
+            from astrbot.core.astr_agent_context import AgentContextWrapper, AstrAgentContext
+            try:
+                from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
+            except ImportError:
+                from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+            from astrbot.core.provider.entities import ProviderRequest
+            from astrbot.core.provider.provider import Provider
+        except ImportError as exc:
+            return AgentRunResult(
+                ok=False,
+                used_official_runner=False,
+                error=f"astrbot_agent_api_incompatible:{exc}",
+                final_text="当前 AstrBot 版本的内置 Agent 接口与本插件不兼容，请在设置中切换其他本地执行器或更新插件。",
+            )
 
         prov = await context.provider_manager.get_provider_by_id(provider_id)
         if not prov or not isinstance(prov, Provider):
@@ -378,11 +441,10 @@ class AstrBotAgentRunner:
             system_prompt=final_sys,
         )
         with contextlib.suppress(Exception):
-            from astrbot.core.tools.computer_tools.util import (
-                LOCAL_NETWORK_POLICY_NOTICE,
-                get_local_permission_policy,
-                is_local_runtime,
-            )
+            util_mod = _import_computer_tools_util()
+            LOCAL_NETWORK_POLICY_NOTICE = util_mod.LOCAL_NETWORK_POLICY_NOTICE
+            get_local_permission_policy = util_mod.get_local_permission_policy
+            is_local_runtime = util_mod.is_local_runtime
 
             if (
                 any(
@@ -530,8 +592,11 @@ class AstrBotAgentRunner:
                 # 不保留旧系统提示或工具对象，下一轮按实时授权重新绑定。
                 dialogue.clear()
                 try:
-                    from astrbot.core.agent.message import dump_messages_with_checkpoints
-                    messages = dump_messages_with_checkpoints([
+                    try:
+                        from astrbot.core.agent.message import dump_messages_with_checkpoints as _dump_msgs
+                    except ImportError:
+                        from astrbot.core.agent.message import dump_messages as _dump_msgs
+                    messages = _dump_msgs([
                         m for m in run_context.messages if m.role != 'system' and not getattr(m, '_no_save', False)
                     ])
                     dialogue.update(provider=provider_id, messages=messages)
