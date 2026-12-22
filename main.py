@@ -1984,6 +1984,16 @@ class VirtualWorldPlugin(Star):
         user_text = (getattr(req, "prompt", "") or "").strip() or (
             event.get_message_str() or ""
         )
+        # 意图路由软唤醒时会在消息链头插一个虚拟 At(self_id)，AstrBot 新版会把它拼成 @<self_id> 前缀；
+        # 这里剔掉该假 @，避免出现「@2829449702... ［这条没 @ 你］」自相矛盾。
+        if _is_soft_wake(event):
+            _self_id = str(getattr(event, "get_self_id", lambda: "")() or "").strip()
+            if _self_id:
+                user_text = re.sub(
+                    rf"^(?:@{re.escape(_self_id)}|\[At:{re.escape(_self_id)}\])\s*",
+                    "",
+                    user_text,
+                ).strip()
         # 宿主「只 @ 了一下」时把一段人机提示当用户输入塞进 prompt：先剔掉，
         # 免得她照着那段话发问（用户 m00001）。
         user_text = self._clean_user_text(user_text)

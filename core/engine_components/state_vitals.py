@@ -2192,9 +2192,7 @@ class StateVitalsSubsystem(EngineComponent):
                 energy = float(getattr(state, "energy", 0.6))
             except (TypeError, ValueError):
                 energy = 0.6
-            busy = bool(getattr(state, "current_action", None)) or bool(
-                getattr(state, "current_plan", None)
-            )
+            busy, _ = self._is_action_genuinely_busy(state)
             stamps = self._agency_history_stamps(state)
             # 频率窗口由这里筛：纯函数只认"窗口里那几次"，它自己拿不到 now
             recent = self._agency_recent_stamps(state, now)
@@ -2289,6 +2287,51 @@ class StateVitalsSubsystem(EngineComponent):
                 lines.append(content)
         return " ".join(lines)
 
+    def _lookup_action_cfg(self, action_type: str) -> Any:
+        name = str(action_type or "").strip()
+        if not name:
+            return None
+        world = getattr(self, "world", None)
+        actions_map = getattr(world, "actions", None)
+        if isinstance(actions_map, dict):
+            return actions_map.get(name)
+        if isinstance(actions_map, list):
+            for item in actions_map:
+                if getattr(item, "id", None) == name or (isinstance(item, dict) and item.get("id") == name):
+                    return item
+        return None
+
+    def _is_action_genuinely_busy(self, state: WorldState) -> tuple[bool, str]:
+        cur_act = getattr(state, "current_action", None)
+        cur_plan = getattr(state, "current_plan", None)
+        act_type = str(
+            (cur_act.get("type") if isinstance(cur_act, dict) else getattr(cur_act, "type", ""))
+            if cur_act
+            else ""
+        ).strip()
+        cfg = self._lookup_action_cfg(act_type) if act_type else None
+        return agency_rules.is_action_genuinely_busy(cur_act, cur_plan, cfg)
+
+    def _is_agency_exempt_action(self, action_type: str) -> bool:
+        """联网搜索与所有瞬时轻动作（duration_ticks<=0 或 tool_flow=='search'）不受 agency 裁剪。"""
+        name = str(action_type or "").strip()
+        if not name:
+            return False
+        if name == "search_web":
+            return True
+        cfg = self._lookup_action_cfg(name)
+        if cfg is not None:
+            flow = (cfg.get("tool_flow") if isinstance(cfg, dict) else getattr(cfg, "tool_flow", "")) or ""
+            if str(flow).strip().lower() == "search":
+                return True
+            duration = cfg.get("duration_ticks", 0) if isinstance(cfg, dict) else getattr(cfg, "duration_ticks", 0)
+            try:
+                if int(duration or 0) <= 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        return False
+
     def _agency_apply(
         self,
         parsed: Any,
@@ -2299,6 +2342,7 @@ class StateVitalsSubsystem(EngineComponent):
         """按决定裁 ``parsed.actions``；返回 (留下了哪些类型, 剔掉了哪些类型)。
 
         ``comply`` 一个动作都不动（回归口径：照做路径与改动之前逐条相同）。
+        联网搜索类动作始终豁免，不被事后裁剪。
         """
 
         actions = list(getattr(parsed, "actions", None) or [])
@@ -2306,7 +2350,12 @@ class StateVitalsSubsystem(EngineComponent):
             return [], []
         types = [str(getattr(item, "type", "") or "") for item in actions]
         keep, drop = agency_rules.agency_keep_indexes(types, decision.mode)
-        if extra_notes is not None and decision.note:
+        if drop:
+            exempt = [idx for idx in drop if self._is_agency_exempt_action(types[idx])]
+            if exempt:
+                keep = sorted(set(keep) | set(exempt))
+                drop = [idx for idx in drop if idx not in exempt]
+        if extra_notes is not None and decision.note and drop:
             extra_notes.append(decision.note)
         if len(keep) == len(actions):
             return list(types), []

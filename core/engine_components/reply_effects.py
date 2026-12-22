@@ -169,18 +169,9 @@ async def _execute(
         agency_before = self._agency_action_signature(actions)
         agency_kept: list[str] = []
         agency_dropped: list[str] = []
-        if decision.mode != "comply":
-            agency_extra: list[str] = []
-            agency_kept, agency_dropped = self._agency_apply(
-                parsed, decision, extra_notes=agency_extra
-            )
-            # 只从**已经算好的**这一轮动作里剔掉被没收的那些（按对象身份比）：
-            # 前面"被吵醒"之类的闸可能已经减过一次，从 parsed 重建会把它们放回来。
-            actions = self._agency_visible_actions(parsed, actions)
-            if agency_extra:
-                outcome.notes.append(
-                    f"自主选择（{decision.mode}）：{'；'.join(agency_extra)}"
-                )
+        # 自主节奏已改为事前提示（OutputFormatLayer.agency_pacing_layer）由主模型同源决定台词与动作，
+        # 不再事后静默没收模型已经决定并口头答应执行的动作，避免“嘴上答应马上做、手上却没动”的割裂。
+        # 这里仅对非瞬时/非搜索的重动作做观测记账，保留完整事件流与承诺能力。
         agency_after = self._agency_action_signature(actions)
         # 只有"这一句真的在让她做事"（有点任务味）或者"她这轮没照做"才留流水：
         # 普通闲聊每轮都记一条，卡片会被"照做/没请求"刷满，反而看不出她的选择。

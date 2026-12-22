@@ -676,16 +676,17 @@ async def _run_agent_task(
     if contract.get('retry_of'):
         prior = await self.db.call('get_agent_task', contract['retry_of'])
         prior_cp = agent_ledger.checkpoint_of(prior)
-        if (not prior or prior.get('session_id') != session_id or prior_cp.get('requested_by') != requester
-                or agent_ledger.executor_id_of(prior) != executor_id):
-            await report(False, '重试来源或执行器不一致，请重新明确委托。')
+        if not prior or prior.get('session_id') != session_id or prior_cp.get('requested_by') != requester:
+            await report(False, '重试来源不一致，请重新明确委托。')
             return
+        same_executor = agent_ledger.executor_id_of(prior) == executor_id
         if executor_id in LOCAL_EXECUTORS:
             role = 'owner' if self.is_owner(requester) else 'member'
             permission = self.agent_executors.permission(role, prior_cp)
             if not self.agent_executors.legacy:
                 allowed = self.agent_executors.local_tools(executor_id, role, prior_cp)
-        allowed = agent_ledger.scoped_tools(prior, allowed)
+        if same_executor:
+            allowed = agent_ledger.scoped_tools(prior, allowed)
         prior_constraints = list(getattr(agent_ledger.brief_from_row(prior), 'constraints', ()))
         original = prior_cp.get('commission') or prior['goal']
         goal = f'原委托：{original}。本轮要求（以本轮变更为准）：{goal}'

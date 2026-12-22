@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, replace
@@ -59,6 +60,80 @@ def _task_history(task: Mapping[str, Any]) -> list[str]:
     return history
 
 
+_FORMAT_CHANGE_RE = re.compile(
+    r"(?:改|换|转|变|输出|导出|做成|写成|保存|交付物(?:改|换)?)(?:成|为|作)?\s*(?:一个|一份|成|为)?\s*"
+    r"(\.?html?|网页版?|\.?svg|\.?png|\.?jpe?g|\.?webp|\.?pdf|\.?docx?|\.?xlsx?|\.?pptx?|\.?md|markdown|\.?txt|\.?json|\.?csv|\.?mp3|\.?wav)",
+    re.IGNORECASE,
+)
+
+_FORMAT_ALIAS_TO_EXT: dict[str, str] = {
+    "html": ".html",
+    "htm": ".html",
+    "网页": ".html",
+    "网页版": ".html",
+    "svg": ".svg",
+    "png": ".png",
+    "jpg": ".jpg",
+    "jpeg": ".jpeg",
+    "webp": ".webp",
+    "pdf": ".pdf",
+    "doc": ".docx",
+    "docx": ".docx",
+    "xls": ".xlsx",
+    "xlsx": ".xlsx",
+    "ppt": ".pptx",
+    "pptx": ".pptx",
+    "md": ".md",
+    "markdown": ".md",
+    "txt": ".txt",
+    "json": ".json",
+    "csv": ".csv",
+    "mp3": ".mp3",
+    "wav": ".wav",
+}
+
+
+def _override_outputs_from_amendments(outputs: list[str], contract: Mapping[str, Any], handoff: str) -> list[str]:
+    """当返工/补充明确要求更换交付物格式（如「交付物改成html」）时，同步更新交付清单，避免提示词与验收打架。"""
+    if not outputs:
+        return outputs
+    sources: list[str] = []
+    for item in (contract.get("amendments") or ()):
+        if isinstance(item, dict):
+            t = str(item.get("text") or item.get("amend") or "").strip()
+            if t:
+                sources.append(t)
+        elif isinstance(item, str) and item.strip():
+            sources.append(item.strip())
+    if handoff:
+        sources.append(handoff)
+    if not sources:
+        return outputs
+    new_ext = ""
+    for src in reversed(sources):
+        matches = list(_FORMAT_CHANGE_RE.finditer(src))
+        if matches:
+            token = matches[-1].group(1).lstrip(".").lower()
+            mapped = _FORMAT_ALIAS_TO_EXT.get(token)
+            if mapped:
+                new_ext = mapped
+                break
+    if not new_ext:
+        return outputs
+    updated: list[str] = []
+    for item in outputs:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        if s.startswith("."):
+            updated.append(new_ext)
+        elif Path(s).suffix:
+            updated.append(str(Path(s).with_suffix(new_ext)))
+        else:
+            updated.append(s)
+    return list(dict.fromkeys(updated)) or outputs
+
+
 async def _execution_prompts(
     self: VirtualWorldEngine, state: WorldState, task: Mapping[str, Any], *, task_id: str,
     task_dir: Path | None, brief: agent_ledger.TaskBrief | None, goal_text: str, local_executor: bool,
@@ -66,7 +141,7 @@ async def _execution_prompts(
     native_write: bool = False,
 ) -> _Prompts:
     contract = agent_ledger.checkpoint_of(task)
-    outputs = contract.get('outputs') or []
+    outputs = _override_outputs_from_amendments(list(contract.get('outputs') or []), contract, handoff)
     sys_parts: list[str] = [
         "你是负责完成本次委托的后台执行器。只返回工作结果和核验依据；不得直接联系用户或发送附件。",
         "按任务规模选择最短可验证路径。优先使用附件和已核实的交接资料，除非过期、冲突或有缺口，不重新调研。按关键问题选权威来源，能合并的查询合并，证据足够就停；不要逐页穷举、反复抓取失败链接或例行试写。查不到的标明不确定。权限不足或服务未配置时不要重试同一能力。以工具实际回执为准，绝不编造。",

@@ -503,13 +503,14 @@ class AstrBotAgentRunner:
         follow_up_notices: list[str] = []
 
         class _VWProgressRunner(ToolLoopAgentRunner):
-            def _consume_follow_up_notice(self) -> str:
-                notice = super()._consume_follow_up_notice()
+            def _consume_follow_up_notice(self, *args, **kwargs) -> str:
+                fn = getattr(super(), "_consume_follow_up_notice", None)
+                notice = fn(*args, **kwargs) if callable(fn) else ""
                 if notice and on_text is not None:
                     follow_up_notices.append(notice)
                 return notice
 
-            async def _iter_llm_responses_with_fallback(self):
+            async def _iter_llm_responses_with_fallback(self, *args, **kwargs):
                 # Record the logical request once, including any host-side retries.
                 nonlocal model_round, initial_prompt_recorded
                 model_round += 1
@@ -519,7 +520,7 @@ class AstrBotAgentRunner:
                 while follow_up_notices:
                     await on_text("prompt", model_round, follow_up_notices.pop(0))
                 key, stamp = await begin("model", "模型请求")
-                async with contextlib.aclosing(super()._iter_llm_responses_with_fallback()) as responses:
+                async with contextlib.aclosing(super()._iter_llm_responses_with_fallback(*args, **kwargs)) as responses:
                     async for response in responses:
                         if not response.is_chunk:
                             ok = response.role != "err"

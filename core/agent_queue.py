@@ -232,10 +232,10 @@ async def control(component, session, user, text):
     if action == 'amend':
         from .agent_dispatch import origin_request
         raw = origin_request(session) if window else origin_request(session) or text
-        proposed = raw if answer.get('whole') is True else answer.get('amend')
+        proposed = raw if answer.get('whole') is True else (answer.get('amend') or raw)
         amend = supervision.short(proposed, 4000)
-        if proposed and (not amend or amend not in raw):
-            return await clarify('没能核实本次修改的原文，尚未改动。结合语境确认修改范围，不要求对方复述整段话。')
+        if not amend and proposed:
+            amend = supervision.short(raw, 4000)
         try:
             from . import download_consent
             try:

@@ -182,6 +182,72 @@ def window_count(recent_modes: Sequence[float] | None, now: float | None = None)
     return len([item for item in rows if 0 <= float(now) - item <= AGENCY_WINDOW_SECONDS])
 
 
+def is_action_genuinely_busy(
+    current_action: Any,
+    current_plan: Any,
+    action_cfg: Any = None,
+) -> tuple[bool, str]:
+    """基于动作通用结构属性判断是否真的“正忙”（自动适配内置与用户自定义动作）。
+
+    返回 ``(is_busy, label)``：
+    - 有进行中的多步计划 → 真忙；
+    - 动作显式标了 ``interruptible == False`` → 真忙；
+    - 瞬时动作（``duration_ticks <= 0``）→ 不算忙；
+    - 休息/恢复精力类动作（``energy_delta > 0``，如瘫着、晒太阳、自定义放空）→ 不算忙；
+    - 其他 ``duration_ticks > 0`` 的持续动作 → 真忙。
+    """
+
+    if current_plan:
+        plan_name = str(
+            (current_plan.get("goal") if isinstance(current_plan, dict) else getattr(current_plan, "goal", ""))
+            or "手头的计划"
+        ).strip()
+        return True, plan_name[:24]
+    if not current_action:
+        return False, ""
+    act_type = str(
+        current_action.get("type") if isinstance(current_action, dict) else getattr(current_action, "type", "")
+    ).strip()
+    if not act_type:
+        return False, ""
+    if action_cfg is not None:
+        interruptible = (
+            action_cfg.get("interruptible")
+            if isinstance(action_cfg, dict)
+            else getattr(action_cfg, "interruptible", True)
+        )
+        duration = (
+            action_cfg.get("duration_ticks", 0)
+            if isinstance(action_cfg, dict)
+            else getattr(action_cfg, "duration_ticks", 0)
+        )
+        energy_delta = (
+            action_cfg.get("energy_delta", 0.0)
+            if isinstance(action_cfg, dict)
+            else getattr(action_cfg, "energy_delta", 0.0)
+        )
+        label = str(
+            (action_cfg.get("name") if isinstance(action_cfg, dict) else getattr(action_cfg, "name", ""))
+            or act_type
+        ).strip()
+        if interruptible is False:
+            return True, label
+        try:
+            dur_val = int(duration or 0)
+        except (TypeError, ValueError):
+            dur_val = 0
+        if dur_val <= 0:
+            return False, ""
+        try:
+            ed_val = float(energy_delta or 0.0)
+        except (TypeError, ValueError):
+            ed_val = 0.0
+        if ed_val > 0.0:
+            return False, ""
+        return True, label
+    return True, act_type
+
+
 def trigger_reason(*, energy: float, busy: bool, own_intention: str) -> str:
     """她有"自己的一步"的理由；三条都不成立就返回空串（必须照做）。"""
 

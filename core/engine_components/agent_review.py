@@ -552,6 +552,92 @@ async def _run_reflect_skills(
     )
 
 
+_VISUAL_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+_VISUAL_IMAGE_MAX_BYTES = 15 * 1024 * 1024
+
+
+async def _collect_task_visual_images(
+    self: ActionAgentSubsystem,
+    task_id: str,
+    session_id: str,
+    cp: Mapping[str, Any],
+    *,
+    max_images: int = 2,
+) -> list[str]:
+    """收集本轮后台任务产出的图片供多模态主模型亲眼查看（不自动外发）。
+
+    优先取正式登记的图片产物；不足时再兜底扫描本轮任务目录根部及 ``intermediate/``
+    里最新生成的截图/图片（按修改时间倒序，最多 ``max_images`` 张）。
+    """
+
+    if not task_id or max_images <= 0:
+        return []
+    found: list[str] = []
+    seen_resolved: set[str] = set()
+    candidate_dirs: list[Path] = []
+
+    def _try_add(path_obj: Path) -> bool:
+        try:
+            if not path_obj.is_file():
+                return False
+            if path_obj.suffix.lower() not in _VISUAL_IMAGE_EXTS:
+                return False
+            size = path_obj.stat().st_size
+            if size <= 0 or size > _VISUAL_IMAGE_MAX_BYTES:
+                return False
+            resolved = str(path_obj.resolve())
+            if resolved in seen_resolved:
+                return False
+            seen_resolved.add(resolved)
+            found.append(resolved)
+            return True
+        except OSError:
+            return False
+
+    try:
+        rows = await self.db.call("list_agent_artifacts", task_id=task_id, session_id=session_id, limit=50)
+    except Exception:
+        rows = []
+    for row in rows or ():
+        raw_path = str((row or {}).get("path") or "").strip()
+        if not raw_path:
+            continue
+        p = Path(raw_path)
+        if p.parent not in candidate_dirs:
+            candidate_dirs.append(p.parent)
+        _try_add(p)
+        if len(found) >= max_images:
+            return found
+
+    cp_dir = str((cp or {}).get("task_dir") or "").strip()
+    if cp_dir:
+        d = Path(cp_dir)
+        if d not in candidate_dirs:
+            candidate_dirs.insert(0, d)
+
+    extra_candidates: list[tuple[float, int, Path]] = []
+    for base_dir in candidate_dirs:
+        for scan_dir in (base_dir, base_dir / "intermediate"):
+            try:
+                if not scan_dir.is_dir():
+                    continue
+                for child in scan_dir.iterdir():
+                    if not child.is_file() or child.suffix.lower() not in _VISUAL_IMAGE_EXTS:
+                        continue
+                    st = child.stat()
+                    if 0 < st.st_size <= _VISUAL_IMAGE_MAX_BYTES:
+                        extra_candidates.append((st.st_mtime, st.st_size, child))
+            except OSError:
+                continue
+    # 优先选原图/大图且较新的截图（避免先挑到极小的局部裁剪碎图）
+    extra_candidates.sort(key=lambda item: (item[1] >= 120_000, item[0], item[1]), reverse=True)
+    for _, _, child in extra_candidates:
+        _try_add(child)
+        if len(found) >= max_images:
+            break
+    return found
+
+
 async def _agent_tell_result(
     self: ActionAgentSubsystem,
     state: WorldState,
@@ -740,12 +826,26 @@ async def _agent_tell_result(
             if cp.get('plan') or not quality['message']:
                 await self._finish_agent_review(outcome, task, ok=ok)
                 return
+        visual_images: list[str] = []
+        if ok and has_task and task_id:
+            try:
+                visual_images = await _collect_task_visual_images(self, task_id, state.session_id, cp)
+            except Exception:
+                visual_images = []
+        followup_hint = hint
+        if visual_images:
+            followup_hint = (
+                f"{hint}\n"
+                f"（本轮任务产出的 {len(visual_images)} 张图片已直接附带给你亲眼查看，"
+                "你可以结合画面细节与文字报告自然回复；这些图片仅供你查看，不会自动发到群里。）"
+            )
         await self._llm_followup(
             state,
             self.node(state.node_id) or self.node(self.default_node_id()),
             outcome,
-            hint,
+            followup_hint,
             tool_result,
+            image_urls=visual_images or None,
             depth=max(1, int(depth or 0) + 1),
             execution_id=exec_id,
             agent_review=has_task,

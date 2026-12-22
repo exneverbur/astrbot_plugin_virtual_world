@@ -691,6 +691,48 @@ class OutputFormatLayer(PromptLayerComponent):
         )
 
     @staticmethod
+    def agency_pacing_layer(state: Any, world: Any = None) -> str:
+        """事前自主节奏提示：仅在真忙或精力偏低时出现，让台词与行动同源一致，不再事后删动作。"""
+        from .. import agency as agency_rules
+
+        cur_act = getattr(state, "current_action", None)
+        cur_plan = getattr(state, "current_plan", None)
+        act_type = str(
+            (cur_act.get("type") if isinstance(cur_act, dict) else getattr(cur_act, "type", ""))
+            if cur_act
+            else ""
+        ).strip()
+        cfg = None
+        if act_type and world is not None:
+            actions_map = getattr(world, "actions", None)
+            if isinstance(actions_map, dict):
+                cfg = actions_map.get(act_type)
+            elif isinstance(actions_map, list):
+                for item in actions_map:
+                    if getattr(item, "id", None) == act_type or (isinstance(item, dict) and item.get("id") == act_type):
+                        cfg = item
+                        break
+        busy, busy_label = agency_rules.is_action_genuinely_busy(cur_act, cur_plan, cfg)
+        try:
+            energy = float(getattr(state, "energy", 0.6))
+        except (TypeError, ValueError):
+            energy = 0.6
+        low_energy = energy < agency_rules.AGENCY_LOW_ENERGY
+        if not busy and not low_energy:
+            return ""
+        reasons: list[str] = []
+        if busy and busy_label:
+            reasons.append(f"手头正忙着「{busy_label}」")
+        if low_energy:
+            reasons.append("这会儿精力偏低")
+        state_desc = "、".join(reasons)
+        return (
+            "# 你眼下的节奏\n"
+            f"你眼下{state_desc}：如果对方让你办费时费神的差事，可以按你的性子自然商量等会儿再办、先反问确认、或只先做一部分；"
+            "若决定等会儿再办就别在动作里立刻启动它，保持嘴上说的和实际行动一致。顺手就能办的小事（查资料、拍张照、简短答复等）照常直接办。"
+        )
+
+    @staticmethod
     def reminder_layer(mode: str = "actions", *, multi_session: bool = False) -> str:
         """最末尾的几句提醒。
 

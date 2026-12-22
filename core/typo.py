@@ -269,6 +269,7 @@ _PINYIN_GROUPS: tuple[tuple[str, str], ...] = (
     ("bi", "比笔闭鼻避必毕"), ("chuan", "穿传船串喘"), ("dai", "带戴呆代待袋"),
     ("na", "拿"), ("fang", "放房方防访芳"), ("zou", "走"), ("ting", "停"),
     ("deng", "等"), ("dao", "到"), ("le", "了"), ("ba", "吧"),
+    ("jing", "劲静净境镜经精"), ("gan", "感干敢赶"), ("cuo", "错措"), ("zheng", "正整"),
 )
 
 COMMON_PINYIN: dict[str, str] = {}
@@ -313,25 +314,30 @@ def inject_pinyin_slip(
     min_length: int = 8,
     rng: random.Random | None = None,
 ) -> tuple[str, str] | None:
-    """模拟打字没选词直接回车，把一句结尾或中后段 2~4 字变成拼音简拼混拼。"""
+    """模拟打字没选词直接回车：只把整句最末尾 2~4 个连续汉字变成拼音（绝不在句中变拼音后又恢复汉字）。"""
 
     clean = str(text or "").strip()
     if not _is_liveliness_eligible(clean, min_length=min_length):
         return None
     protected = _protected_indices(clean)
     picker = rng if rng is not None else random
+    # 跳过句末纯标点/空白，定位整句最后一个有效汉字的结束位置
+    tail_end = len(clean)
+    while tail_end > 0 and clean[tail_end - 1] in "。！？!?~～…，,、. ":
+        tail_end -= 1
+    if tail_end < 3:
+        return None
+    # 仅允许从句尾向前截取 2~4 个连续汉字，且不跨过空格/标点、不截掉整句开头
     spans: list[tuple[int, int]] = []
-    n = len(clean)
-    for start in range(max(1, n // 3), max(2, n - 1)):
-        for length in (2, 3, 4):
-            end = start + length
-            if end > n:
-                continue
-            if any(idx in protected for idx in range(start, end)):
-                continue
-            segment = clean[start:end]
-            if all(ch in COMMON_PINYIN for ch in segment):
-                spans.append((start, end))
+    for length in (2, 3, 4):
+        start = tail_end - length
+        if start < max(2, tail_end // 3):
+            continue
+        if any(idx in protected for idx in range(start, tail_end)):
+            continue
+        segment = clean[start:tail_end]
+        if all(ch in COMMON_PINYIN for ch in segment):
+            spans.append((start, tail_end))
     if not spans:
         return None
     start, end = picker.choice(spans)
@@ -349,8 +355,10 @@ def inject_pinyin_slip(
     pinyin_chunk = "".join(parts)
     if not pinyin_chunk or len(pinyin_chunk) < 2:
         return None
-    quirked = clean[:start] + pinyin_chunk + clean[end:]
-    return quirked, segment
+    # 误触回车直接发送时，拼音即为整条消息的末尾（不保留未打出的句末标点）
+    quirked = clean[:start] + pinyin_chunk
+    fix_segment = clean[start:]
+    return quirked, fix_segment
 
 
 def split_half_message(

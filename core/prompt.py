@@ -428,6 +428,9 @@ class PromptBuilder:
         intention_block = self.intention_layer(state)
         if intention_block:
             layers.append(intention_block)
+        pacing_block = OutputFormatLayer.agency_pacing_layer(state, self.world)
+        if pacing_block:
+            layers.append(pacing_block)
         layers.append(
             self.reminder_layer(mode, multi_session=bool(session_directory))
         )

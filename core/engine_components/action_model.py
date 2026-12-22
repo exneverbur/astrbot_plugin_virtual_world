@@ -154,9 +154,19 @@ async def _ask_llm(
             "finish_reason": str(finish_reason)[:40],
         }
 
-    # Agent 规划必须走它自己的模型端口（P0-4）：以前这里和写回复共用 self.llm，
-    # 于是"配置里选了 Agent 模型"其实从没生效过。
-    port = self.agent_llm if (call_kind == "agent_plan" and self.agent_llm is not None) else self.llm
+    # Agent 规划走 agent_llm；任务合同/控制/验收等结构化判断（无图、非对外口吻 notice）优先走辅助模型 helper_llm，
+    # 未配置时自动回退主模型 self.llm，既提速又节省主模型开销。
+    if call_kind == "agent_plan" and self.agent_llm is not None:
+        port = self.agent_llm
+    elif (
+        call_kind == "vw_supervision"
+        and stage != "notice"
+        and not image_urls
+        and getattr(self, "helper_llm", None) is not None
+    ):
+        port = self.helper_llm
+    else:
+        port = self.llm
     if port is None:
         note(False, "没有可用的模型")
         self._trace_call(
